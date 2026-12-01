@@ -194,11 +194,19 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     let geo_dir = cfg.geo_path();
     let (proxy_v4_raw, proxy_v6_raw) = collect_cidrs(&cfg.proxy_subnets, &geo_dir, &cfg.remote_subnet_lists);
     let (direct_v4_raw, direct_v6_raw) = collect_cidrs(&cfg.direct_subnets, &geo_dir, &[]);
+    let smart_mode = cfg.scope == "all_lan" && cfg.routing_mode == "smart";
+    let (smart_v4_raw, smart_v6_raw) = if smart_mode {
+        collect_cidrs(&["geoip:ru".to_string()], &geo_dir, &[])
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let proxy_v4 = merge_v4(&proxy_v4_raw);
     let proxy_v6 = if cfg.ipv4_only { Vec::new() } else { merge_v6(&proxy_v6_raw) };
     let direct_v4 = merge_v4(&direct_v4_raw);
     let direct_v6 = if cfg.ipv4_only { Vec::new() } else { merge_v6(&direct_v6_raw) };
+    let smart_v4 = merge_v4(&smart_v4_raw);
+    let smart_v6 = if cfg.ipv4_only { Vec::new() } else { merge_v6(&smart_v6_raw) };
 
     let mut srv_v4_raw = Vec::new();
     let mut srv_v6_raw = Vec::new();
@@ -307,6 +315,12 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     s += &nft_set("direct_nets6", "ipv6_addr", "flags interval; ", &direct_v6);
     s += &nft_set("proxy_nets4", "ipv4_addr", "flags interval; ", &proxy_v4);
     s += &nft_set("proxy_nets6", "ipv6_addr", "flags interval; ", &proxy_v6);
+    if !smart_v4.is_empty() {
+        s += &nft_set("smart_direct4", "ipv4_addr", "flags interval; ", &smart_v4);
+    }
+    if !smart_v6.is_empty() {
+        s += &nft_set("smart_direct6", "ipv6_addr", "flags interval; ", &smart_v6);
+    }
     s += "\tset dns_proxy4 { type ipv4_addr; flags timeout; }\n";
     s += "\tset dns_proxy6 { type ipv6_addr; flags timeout; }\n";
 
@@ -399,6 +413,23 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
             s += "\t\tether saddr @dev_sel_mac jump selective_rules\n";
             s += "\t\tip saddr @dev_sel_ip4 jump selective_rules\n";
             s += "\t\tip6 saddr @dev_sel_ip6 jump selective_rules\n";
+            if smart_mode {
+                // Explicit user proxy subnets still take priority over geoip:ru direct bypass
+                s += "\t\tip daddr @proxy_nets4 jump to_proxy\n";
+                s += "\t\tip daddr @dns_proxy4 jump to_proxy\n";
+                if !cfg.ipv4_only {
+                    s += "\t\tip6 daddr @proxy_nets6 jump to_proxy\n";
+                    s += "\t\tip6 daddr @dns_proxy6 jump to_proxy\n";
+                }
+                // Kernel-level bypass for Russian IPs (geoip:ru) -> full HWNAT speed, zero CPU overhead
+                if !smart_v4.is_empty() {
+                    s += "\t\tip daddr @smart_direct4 return\n";
+                }
+                if !smart_v6.is_empty() {
+                    s += "\t\tip6 daddr @smart_direct6 return\n";
+                }
+            }
+            s += "\t\tfib daddr type { unreachable, prohibit, blackhole } return\n";
             s += "\t\tjump to_rules\n";
         }
         _ => {
@@ -425,6 +456,14 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
         s += "\t\tth dport 53 return\n";
         match cfg.scope.as_str() {
             "all_lan" => {
+                if smart_mode {
+                    if !smart_v4.is_empty() {
+                        s += "\t\tip daddr @smart_direct4 return\n";
+                    }
+                    if !smart_v6.is_empty() {
+                        s += "\t\tip6 daddr @smart_direct6 return\n";
+                    }
+                }
                 s += &format!("\t\tmeta mark set meta mark | {rules_mark:#x}\n");
             }
             _ => {
@@ -526,5 +565,27 @@ mod tests {
         assert!(dm.contains("nftset=/youtube.com/4#inet#rynet#dns_proxy4,6#inet#rynet#dns_proxy6"));
         assert!(dm.contains("nftset=/discord.gg/4#inet#rynet#dns_proxy4,6#inet#rynet#dns_proxy6"));
         assert!(!dm.contains("geosite") && !dm.contains("rm"));
+    }
+
+    #[test]
+    fn smart_ru_mode_bypasses_geoip_ru_in_nftables() {
+        let dir = std::env::temp_dir().join(format!("rynet_smart_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("geoip-ru.list"), "77.88.44.0/24\n77.88.45.0/24\n2a02:6b8::/32\n").unwrap();
+        let mut cfg = RuntimeConfig::default();
+        cfg.scope = "all_lan".into();
+        cfg.routing_mode = "smart".into();
+        cfg.geo_dir = dir.to_string_lossy().into_owned();
+        cfg.proxy_subnets = vec!["91.108.56.0/22".into()];
+        let nft = generate_nftables(&cfg);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(nft.contains("set smart_direct4"), "missing smart_direct4 set");
+        assert!(nft.contains("77.88.44.0/23"), "adjacent RU CIDRs should be merged");
+        assert!(nft.contains("set smart_direct6"), "missing smart_direct6 set");
+        assert!(nft.contains("ip daddr @smart_direct4 return"));
+        assert!(nft.contains("ip6 daddr @smart_direct6 return"));
+        assert!(nft.contains("ip daddr @proxy_nets4 jump to_proxy"));
+        assert!(nft.find("ip daddr @proxy_nets4 jump to_proxy").unwrap() < nft.find("ip daddr @smart_direct4 return").unwrap());
     }
 }

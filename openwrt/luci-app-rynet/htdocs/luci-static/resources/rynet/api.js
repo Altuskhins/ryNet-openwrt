@@ -87,9 +87,14 @@ return baseclass.extend({
 		return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 	},
 
-	scopeLabel: function(scope) {
+	scopeLabel: function(scope, routingMode) {
 		if (scope === 'devices_only') return 'Только выбранные устройства';
-		if (scope === 'all_lan') return 'Весь LAN-трафик';
+		if (scope === 'all_lan') {
+			if (routingMode === 'smart') return 'Зарубежка → VPN, Россия → напрямую';
+			if (routingMode === 'global') return 'Весь LAN-трафик (Global)';
+			if (routingMode === 'subscription') return 'Весь LAN-трафик (Подписка)';
+			return 'Весь LAN-трафик';
+		}
 		return 'Выборочный (Подсети + SNI)';
 	},
 

@@ -47,13 +47,13 @@ return view.extend({
 		var remoteDomLists = api.arrayToLines(uci.get('rynet', 'rules', 'remote_domain_lists'));
 		var remoteSubLists = api.arrayToLines(uci.get('rynet', 'rules', 'remote_subnet_lists'));
 
-		// Scope selector cards
+		// Scope selector cards (4 clear one-click modes, including RU-direct / Foreign-proxy)
+		var uiMode = (scope === 'all_lan' && routingMode === 'smart') ? 'smart_ru' : scope;
 		var scopeCards = {};
 		var routingModeWrap = E('div', { 'class': 'rynet-row' });
 		var routingModeSel = E('select', { 'class': 'cbi-input-select' }, [
 			E('option', { 'value': 'subscription', 'selected': routingMode === 'subscription' ? '' : null }, 'Из подписки (routing / Happ)'),
-			E('option', { 'value': 'smart', 'selected': routingMode === 'smart' ? '' : null }, 'Умный (RU напрямую, остальное в VPN)'),
-			E('option', { 'value': 'global', 'selected': routingMode === 'global' ? '' : null }, 'Глобальный (всё в VPN)'),
+			E('option', { 'value': 'global', 'selected': routingMode === 'global' ? '' : null }, 'Глобальный (вообще всё в VPN)'),
 			E('option', { 'value': 'direct', 'selected': routingMode === 'direct' ? '' : null }, 'По умолчанию напрямую (только свои правила)')
 		]);
 		routingModeWrap.appendChild(E('span', { 'class': 'rynet-note' }, 'Режим движка для «Весь LAN-трафик»:'));
@@ -61,15 +61,15 @@ return view.extend({
 
 		function updateScopeUI() {
 			Object.keys(scopeCards).forEach(function(k) {
-				scopeCards[k].className = 'rynet-scope-opt' + (k === scope ? ' is-selected' : '');
+				scopeCards[k].className = 'rynet-scope-opt' + (k === uiMode ? ' is-selected' : '');
 			});
-			routingModeWrap.style.display = (scope === 'all_lan') ? '' : 'none';
+			routingModeWrap.style.display = (uiMode === 'all_lan') ? '' : 'none';
 		}
 
 		function makeScopeCard(id, title, desc) {
 			var el = E('div', {
 				'class': 'rynet-scope-opt',
-				'click': function() { scope = id; updateScopeUI(); }
+				'click': function() { uiMode = id; updateScopeUI(); }
 			}, [E('strong', {}, title), E('span', {}, desc)]);
 			scopeCards[id] = el;
 			return el;
@@ -146,10 +146,12 @@ return view.extend({
 			'class': 'btn cbi-button-apply',
 			'click': function() {
 				btnSave.disabled = true;
-				btnSave.textContent = 'Применение…';
+				btnSave.textContent = (uiMode === 'smart_ru') ? 'Загрузка RU-баз и применение…' : 'Применение…';
+				var saveScope = (uiMode === 'smart_ru') ? 'all_lan' : uiMode;
+				var saveMode = (uiMode === 'smart_ru') ? 'smart' : ((uiMode === 'all_lan') ? routingModeSel.value : 'direct');
 				api.saveRouting(
-					scope,
-					routingModeSel.value,
+					saveScope,
+					saveMode,
 					routerChk.checked ? '1' : '0',
 					sniChk.checked ? '1' : '0',
 					sniPortsIn.value.trim() || '80 443',
@@ -182,9 +184,10 @@ return view.extend({
 			E('div', { 'class': 'rynet-card' }, [
 				E('div', { 'class': 'rynet-card-title' }, 'Режим охвата трафика'),
 				E('div', { 'class': 'rynet-scope-grid' }, [
-					makeScopeCard('selective', 'Выборочный (Подсети + SNI)', 'Через VPN идут только указанные подсети и SNI-домены. Остальной трафик и устройства остаются напрямую в ядре (HWNAT).'),
-					makeScopeCard('devices_only', 'Только выбранные устройства', 'Роутер и обычные устройства вообще не перехватываются. VPN работает только для устройств из вкладки «Устройства».'),
-					makeScopeCard('all_lan', 'Весь LAN-трафик', 'Весь трафик локальной сети проходит через движок ryNet (правила подписки / Smart / Global), кроме исключённых устройств.')
+					makeScopeCard('selective', 'Выборочный (Подсети + SNI)', 'В VPN идут только указанные ниже подсети и SNI-домены. Остальной трафик остаётся напрямую в ядре.'),
+					makeScopeCard('smart_ru', 'Зарубежка → VPN, Россия → напрямую', 'В одну кнопку: вся зарубежка идёт через VPN, а РФ-подсети (geoip:ru), .ru/.рф, банки, Яндекс, ВК и торренты — напрямую. Базы RU автозагружаются в /tmp.'),
+					makeScopeCard('devices_only', 'Только выбранные устройства', 'Роутер и обычные клиенты не перехватываются. VPN работает только для устройств из вкладки «Устройства».'),
+					makeScopeCard('all_lan', 'Весь LAN-трафик (Подписка / Global)', 'Весь трафик сети идёт через движок ryNet по правилам подписки или в глобальном режиме, кроме исключённых устройств.')
 				]),
 				routingModeWrap,
 				E('div', { 'class': 'rynet-row', 'style': 'margin-top:6px' }, [

@@ -477,6 +477,24 @@ pub async fn update_geo_and_remote_lists(
     protect: Option<Protect>,
     proxy: Option<&Proxy>,
 ) -> serde_json::Value {
+    sync_geo_and_remote_lists(cfg, protect, proxy, false).await
+}
+
+/// Ensure required geo/remote files exist in RAM geo_dir (downloads only missing/empty files).
+pub async fn ensure_missing_geo(cfg: &crate::config::RuntimeConfig, protect: Option<Protect>) -> serde_json::Value {
+    sync_geo_and_remote_lists(cfg, protect, None, true).await
+}
+
+fn file_nonempty(p: &std::path::Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
+}
+
+async fn sync_geo_and_remote_lists(
+    cfg: &crate::config::RuntimeConfig,
+    protect: Option<Protect>,
+    proxy: Option<&Proxy>,
+    only_missing: bool,
+) -> serde_json::Value {
     let dir = cfg.geo_path();
     let _ = std::fs::create_dir_all(&dir);
     let ua = vec![("User-Agent", format!("ryNet/{} (OpenWrt)", env!("CARGO_PKG_VERSION")))];
@@ -490,12 +508,15 @@ pub async fn update_geo_and_remote_lists(
             continue;
         }
         let key = rv_rules::mihomo::rule_set_key(u);
+        let path = dir.join(format!("geosite-{key}.list"));
+        if only_missing && file_nonempty(&path) {
+            continue;
+        }
         match http_get(u, &ua, protect.clone(), proxy).await {
             Ok(r) if (200..300).contains(&r.status) => {
                 let text = String::from_utf8_lossy(&r.body);
                 let (domains, _) = rv_rules::mihomo::parse_rule_set(&text, Some("domain"));
                 let content = domains.join("\n") + "\n";
-                let path = dir.join(format!("geosite-{key}.list"));
                 if std::fs::write(&path, content).is_ok() {
                     updated.push(format!("domains:{u} ({} entries)", domains.len()));
                 }
@@ -512,12 +533,15 @@ pub async fn update_geo_and_remote_lists(
             continue;
         }
         let key = rv_rules::mihomo::rule_set_key(u);
+        let path = dir.join(format!("geoip-{key}.list"));
+        if only_missing && file_nonempty(&path) {
+            continue;
+        }
         match http_get(u, &ua, protect.clone(), proxy).await {
             Ok(r) if (200..300).contains(&r.status) => {
                 let text = String::from_utf8_lossy(&r.body);
                 let (_, ips) = rv_rules::mihomo::parse_rule_set(&text, Some("ipcidr"));
                 let content: String = ips.iter().map(|(ip, len)| format!("{ip}/{len}\n")).collect();
-                let path = dir.join(format!("geoip-{key}.list"));
                 if std::fs::write(&path, content).is_ok() {
                     updated.push(format!("subnets:{u} ({} cidrs)", ips.len()));
                 }
@@ -548,6 +572,10 @@ pub async fn update_geo_and_remote_lists(
         }
     }
     for (kind, name) in refs {
+        let path = dir.join(format!("{kind}-{name}.list"));
+        if only_missing && file_nonempty(&path) {
+            continue;
+        }
         let urls = [
             format!("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/{kind}/{name}.list"),
             format!("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/{kind}/{name}.list"),
@@ -556,7 +584,6 @@ pub async fn update_geo_and_remote_lists(
         for u in &urls {
             match http_get(u, &ua, protect.clone(), proxy).await {
                 Ok(r) if r.status == 200 && !r.body.is_empty() => {
-                    let path = dir.join(format!("{kind}-{name}.list"));
                     if std::fs::write(&path, &r.body).is_ok() {
                         updated.push(format!("{kind}:{name}"));
                         ok = true;

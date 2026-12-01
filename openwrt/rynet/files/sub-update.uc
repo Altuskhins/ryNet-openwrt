@@ -57,3 +57,14 @@ if (changed) {
 if (activeUpdated && main.enabled === '1') {
 	system('/etc/init.d/rynet reload >/dev/null 2>&1');
 }
+
+// Periodically refresh RAM geo lists (e.g. geoip:ru / geosite:category-ru in smart mode) every 24h
+if (main.enabled === '1' && main.routing_mode === 'smart') {
+	const stamp = '/tmp/rynet/geo/.updated';
+	const p = popen(`[ ! -f ${stamp} ] || [ $(( $(date +%s) - $(cat ${stamp} 2>/dev/null || echo 0) )) -ge 86400 ] && echo 1 || echo 0`);
+	const needGeo = p ? (trim(p.read('all') || '') === '1') : false;
+	if (p) p.close();
+	if (needGeo) {
+		system('ucode /usr/share/rynet/uci2json.uc > /tmp/rynet/geo_input.json 2>/dev/null && /usr/bin/rynetd geo --config /tmp/rynet/geo_input.json >/dev/null 2>&1 && date +%s > /tmp/rynet/geo/.updated && /etc/init.d/rynet reload >/dev/null 2>&1');
+	}
+}

@@ -47,10 +47,16 @@ return view.extend({
 			});
 		}
 
+		function modeKey(s) {
+			if (s && s.scope === 'all_lan' && s.routing_mode === 'smart') return 'smart_ru';
+			return (s && s.scope) || 'selective';
+		}
+
 		var scopeSelect = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { 'value': 'selective', 'selected': st.scope === 'selective' ? '' : null }, 'Выборочный (Подсети + SNI)'),
-			E('option', { 'value': 'devices_only', 'selected': st.scope === 'devices_only' ? '' : null }, 'Только выбранные устройства'),
-			E('option', { 'value': 'all_lan', 'selected': st.scope === 'all_lan' ? '' : null }, 'Весь LAN-трафик')
+			E('option', { 'value': 'selective', 'selected': modeKey(st) === 'selective' ? '' : null }, 'Выборочный (Подсети + SNI)'),
+			E('option', { 'value': 'smart_ru', 'selected': modeKey(st) === 'smart_ru' ? '' : null }, 'Зарубежка → VPN, Россия → напрямую'),
+			E('option', { 'value': 'devices_only', 'selected': modeKey(st) === 'devices_only' ? '' : null }, 'Только выбранные устройства'),
+			E('option', { 'value': 'all_lan', 'selected': modeKey(st) === 'all_lan' ? '' : null }, 'Весь LAN-трафик (Подписка / Global)')
 		]);
 		var routerChk = E('input', { 'type': 'checkbox', 'checked': st.include_router ? '' : null });
 
@@ -77,7 +83,7 @@ return view.extend({
 			dotEl.className = 'rynet-dot ' + (st.running ? (st.nft_active ? 'is-on' : 'is-warn') : '');
 			titleEl.textContent = st.running ? 'ryNet активен' : 'ryNet остановлен';
 			subEl.textContent = st.running
-				? (api.scopeLabel(st.scope) + ' · ' + (st.include_router ? 'Роутер + LAN' : 'Только LAN (роутер мимо VPN)') + (st.nft_active ? ' · TPROXY OK' : ' · nftables не активен'))
+				? (api.scopeLabel(st.scope, st.routing_mode) + ' · ' + (st.include_router ? 'Роутер + LAN' : 'Только LAN (роутер мимо VPN)') + (st.nft_active ? ' · TPROXY OK' : ' · nftables не активен'))
 				: (st.active_server ? ('Выбран: ' + st.active_server) : 'Выберите сервер во вкладке «Подписки и серверы»');
 
 			statTraffic.textContent = '↓ ' + api.fmtBytes(st.down_bytes) + '  ↑ ' + api.fmtBytes(st.up_bytes);
@@ -95,7 +101,7 @@ return view.extend({
 			statRes.textContent = ramMb;
 			statResSub.textContent = 'Flash /overlay свободно: ' + ovAvail + ' МБ · /tmp: ' + tmpAvail + ' МБ';
 
-			scopeSelect.value = st.scope || 'selective';
+			scopeSelect.value = modeKey(st);
 			routerChk.checked = !!st.include_router;
 		}
 
@@ -160,14 +166,25 @@ return view.extend({
 		var btnApplyQuick = E('button', {
 			'class': 'btn cbi-button-apply',
 			'click': function() {
+				var sel = scopeSelect.value;
+				var saveScope = (sel === 'smart_ru') ? 'all_lan' : sel;
+				var saveMode = (sel === 'smart_ru') ? 'smart' : ((sel === 'all_lan') ? (st.routing_mode === 'global' ? 'global' : 'subscription') : 'direct');
+				btnApplyQuick.disabled = true;
+				btnApplyQuick.textContent = (sel === 'smart_ru') ? 'Загрузка RU-баз…' : 'Применение…';
 				api.saveRouting(
-					scopeSelect.value, undefined, routerChk.checked ? '1' : '0',
+					saveScope, saveMode, routerChk.checked ? '1' : '0',
 					undefined, undefined, undefined, undefined, undefined,
 					undefined, undefined, undefined, undefined, undefined, undefined, undefined
 				).then(function(res) {
+					btnApplyQuick.disabled = false;
+					btnApplyQuick.textContent = 'Применить режим';
 					if (res && res.error) ui.addNotification(null, E('p', res.error), 'danger');
 					else ui.addNotification(null, E('p', 'Режим маршрутизации обновлён'), 'info');
 					return api.status().then(applyStatus);
+				}).catch(function(e) {
+					btnApplyQuick.disabled = false;
+					btnApplyQuick.textContent = 'Применить режим';
+					ui.addNotification(null, E('p', '' + e), 'danger');
 				});
 			}
 		}, 'Применить режим');

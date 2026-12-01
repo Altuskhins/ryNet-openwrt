@@ -195,12 +195,12 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
     };
 
     let mut cfg: RuntimeConfig = serde_json::from_str(&raw).map_err(|e| format!("parse input json: {e}"))?;
-    // Resolve active VPN server IP(s) so nftables bypasses them cleanly
+    // Resolve active VPN server IP(s) and auto-populate missing geo/remote lists in /tmp
     let rt = build_rt()?;
     rt.block_on(async {
         rv_net::set_system_servers(system_dns);
+        let protect = protect_mark(cfg.effective_outbound_mark());
         if let Ok(profile) = cfg.load_profile() {
-            let protect = protect_mark(cfg.effective_outbound_mark());
             let mut ips: Vec<IpAddr> = Vec::new();
             for ob in &profile.outbounds {
                 if let Some((host, _)) = ob.kind.server() {
@@ -223,6 +223,7 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
             }
             cfg.server_ips = ips;
         }
+        let _ = tokio::time::timeout(Duration::from_secs(10), sub::ensure_missing_geo(&cfg, Some(protect))).await;
     });
 
     if let Some(p) = Path::new(&out_runtime).parent() {
