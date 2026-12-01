@@ -27,6 +27,7 @@
 					"updateSubMeta",
 					"saveLocalLinks",
 					"selectServer",
+					"reselectAuto",
 					"pingServers",
 					"saveRouting",
 					"saveCustomRules",

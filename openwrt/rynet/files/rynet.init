@@ -112,10 +112,21 @@ prepare_config() {
 		log_msg "No active subscription selected"
 		return 1
 	fi
-	sub_file="/etc/rynet/subs/${active_sub}.txt"
-	if [ ! -s "$sub_file" ]; then
-		log_msg "Subscription file missing or empty: $sub_file"
-		return 1
+	if [ "$active_sub" = "__auto_all__" ]; then
+		local found_any=0 f
+		for f in /etc/rynet/subs/*.txt; do
+			[ -s "$f" ] && { found_any=1; break; }
+		done
+		if [ "$found_any" != "1" ]; then
+			log_msg "No non-empty subscription files found for auto-all mode"
+			return 1
+		fi
+	else
+		sub_file="/etc/rynet/subs/${active_sub}.txt"
+		if [ ! -s "$sub_file" ]; then
+			log_msg "Subscription file missing or empty: $sub_file"
+			return 1
+		fi
 	fi
 
 	ucode /usr/share/rynet/uci2json.uc > "$INPUT_JSON" || return 1

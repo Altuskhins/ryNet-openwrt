@@ -80,6 +80,14 @@ return view.extend({
 			E('option', { 'value': 'debug', 'selected': g('log_level', 'info') === 'debug' ? '' : null }, 'debug'),
 			E('option', { 'value': 'warn', 'selected': g('log_level', 'info') === 'warn' ? '' : null }, 'warn')
 		]);
+		var curAutoInt = '' + g('auto_interval_secs', '300');
+		var autoIntSel = E('select', { 'class': 'cbi-input-select' }, [
+			E('option', { 'value': '60', 'selected': curAutoInt === '60' ? '' : null }, 'Каждую 1 мин'),
+			E('option', { 'value': '180', 'selected': curAutoInt === '180' ? '' : null }, 'Каждые 3 мин'),
+			E('option', { 'value': '300', 'selected': curAutoInt === '300' ? '' : null }, 'Каждые 5 мин (по умолч.)'),
+			E('option', { 'value': '900', 'selected': curAutoInt === '900' ? '' : null }, 'Каждые 15 мин'),
+			E('option', { 'value': '0', 'selected': curAutoInt === '0' ? '' : null }, 'Только при старте и сбое')
+		]);
 
 		var chainSel = E('select', { 'class': 'cbi-input-select' });
 		chainSel.appendChild(E('option', { 'value': '' }, 'Выкл (без цепочки)'));
@@ -120,6 +128,7 @@ return view.extend({
 					fragment_interval: fragIntIn.value.trim() || '10-20',
 					server_dns: srvDnsVal,
 					custom_dns: customDnsIn.value.trim(),
+					auto_interval_secs: autoIntSel.value || '300',
 					socks_enabled: socksChk.checked ? '1' : '0',
 					socks_listen: socksListenIn.value.trim() || '127.0.0.1',
 					socks_port: socksPortIn.value || '10808',
@@ -191,6 +200,7 @@ return view.extend({
 						E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Свой DNS для трафика / движка (IP, tls://, https:// — опционально)'), customDnsIn])
 					]),
 					E('div', { 'class': 'rynet-row' }, [
+						E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Интервал перепроверки автовыбора'), autoIntSel]),
 						E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Цепочка (первый хоп перед основным сервером)'), chainSel])
 					]),
 					E('div', { 'class': 'rynet-row' }, [E('label', { 'class': 'rynet-switch' }, [fragChk, 'Фрагментация TLS ClientHello']) ]),

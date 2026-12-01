@@ -23,7 +23,8 @@ return baseclass.extend({
 	saveLocalLinks: rpc.declare({ object: 'luci.rynet', method: 'saveLocalLinks', params: ['text'], expect: {} }),
 	listServers: rpc.declare({ object: 'luci.rynet', method: 'listServers', params: ['sub_id'], expect: {} }),
 	selectServer: rpc.declare({ object: 'luci.rynet', method: 'selectServer', params: ['sub_id', 'server'], expect: {} }),
-	pingServers: rpc.declare({ object: 'luci.rynet', method: 'pingServers', params: ['sub_id', 'server', 'mode'], expect: {} }),
+	reselectAuto: rpc.declare({ object: 'luci.rynet', method: 'reselectAuto', expect: {} }),
+	pingServers: rpc.declare({ object: 'luci.rynet', method: 'pingServers', params: ['sub_id', 'server', 'mode', 'servers'], expect: {} }),
 	listDevices: rpc.declare({ object: 'luci.rynet', method: 'listDevices', expect: {} }),
 	saveDevices: rpc.declare({ object: 'luci.rynet', method: 'saveDevices', params: ['devices'], expect: {} }),
 	saveRouting: rpc.declare({

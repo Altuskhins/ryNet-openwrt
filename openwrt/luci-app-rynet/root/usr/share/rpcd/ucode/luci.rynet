@@ -80,6 +80,16 @@ const methods = {
 				enabled: main.enabled === '1',
 				active_sub: main.active_sub || '',
 				active_server: main.active_server || '',
+				auto_mode: (main.active_server === '__auto__' || main.active_sub === '__auto_all__'),
+				auto_checking: false,
+				auto_interval_secs: int(main.auto_interval_secs || '300') || 300,
+				resolved_sub: '',
+				resolved_sub_name: '',
+				resolved_server: '',
+				resolved_ms: null,
+				auto_alive: 0,
+				auto_total: 0,
+				auto_checked_at: 0,
 				scope: main.scope || 'selective',
 				routing_mode: main.routing_mode || 'direct',
 				include_router: main.include_router === '1',
@@ -376,6 +386,7 @@ const methods = {
 			return {
 				active_sub: main.active_sub || '',
 				active_server: main.active_server || '',
+				auto_mode: (main.active_server === '__auto__' || main.active_sub === '__auto_all__'),
 				servers: items
 			};
 		}
@@ -387,7 +398,17 @@ const methods = {
 			const subId = req.args?.sub_id || '';
 			const server = req.args?.server || '';
 			if (!validId(subId) || !length(server)) return { error: 'Invalid server selection' };
-			if (!access(`${SUBS_DIR}/${subId}.txt`)) return { error: 'Subscription file not found' };
+			if (subId === '__auto_all__') {
+				const uciCheck = cursor();
+				uciCheck.load('rynet');
+				let hasAny = access(`${SUBS_DIR}/local.txt`) ? true : false;
+				uciCheck.foreach('rynet', 'subscription', s => {
+					if (s.enabled !== '0' && access(`${SUBS_DIR}/${s['.name']}.txt`)) hasAny = true;
+				});
+				if (!hasAny) return { error: 'Нет ни одной подписки для автовыбора' };
+			} else if (!access(`${SUBS_DIR}/${subId}.txt`)) {
+				return { error: 'Subscription file not found' };
+			}
 			const uci = cursor();
 			uci.load('rynet');
 			uci.set('rynet', 'main', 'active_sub', subId);
@@ -402,18 +423,45 @@ const methods = {
 		}
 	},
 
+	reselectAuto: {
+		call: function() {
+			if (!access(CONTROL_SOCK)) {
+				return { error: 'Служба ryNet не запущена' };
+			}
+			const r = runCmd(`${PROG} ctl reselect 2>&1`);
+			const parsed = parseJsonSafe(r.out, null);
+			if (r.code !== 0 || !parsed) {
+				return { error: trim(r.out) || 'Не удалось перевыбрать сервер' };
+			}
+			return parsed;
+		}
+	},
+
 	pingServers: {
-		args: { sub_id: 'string', server: 'string', mode: 'string' },
+		args: { sub_id: 'string', server: 'string', mode: 'string', servers: [] },
 		call: function(req) {
 			const subId = req.args?.sub_id || '';
 			if (!validId(subId)) return { error: 'Invalid sub_id' };
 			const f = `${SUBS_DIR}/${subId}.txt`;
 			if (!access(f)) return { error: 'Subscription file missing' };
 			const mode = match(req.args?.mode || '', /^(tcp|proxy|icmp)$/) ? req.args.mode : 'proxy';
-			const srvArg = (req.args?.server && length(req.args.server) > 0) ? `--server ${sh(req.args.server)}` : '';
 			const main = readMain();
 			const mark = (main.bypass_zapret !== '0') ? '0x400002d0' : (main.fwmark_outbound || '0x2d0');
-			const r = runCmd(`${PROG} ping --file ${sh(f)} ${srvArg} --mode ${mode} --timeout 5000 --parallel 8 --mark ${sh(mark)} 2>&1`);
+			const srvDns = main.server_dns || 'auto';
+			const batch = (type(req.args?.servers) === 'array') ? filter(req.args.servers, x => type(x) === 'string' && length(trim(x)) > 0) : [];
+			let srvArg = '';
+			let batchFile = '';
+			if (length(batch) > 0) {
+				mkdir('/tmp/rynet', 0o755);
+				batchFile = `/tmp/rynet/ping_batch_${time()}_${length(batch)}.txt`;
+				const capped = slice(batch, 0, 16);
+				writefile(batchFile, join('\n', capped) + '\n');
+				srvArg = `--servers-file ${sh(batchFile)}`;
+			} else if (req.args?.server && length(req.args.server) > 0) {
+				srvArg = `--server ${sh(req.args.server)}`;
+			}
+			const r = runCmd(`${PROG} ping --file ${sh(f)} ${srvArg} --mode ${mode} --timeout 3500 --parallel 8 --server-dns ${sh(srvDns)} --mark ${sh(mark)} 2>&1`);
+			if (length(batchFile) > 0) unlink(batchFile);
 			const parsed = parseJsonSafe(r.out, null);
 			if (r.code !== 0 || !parsed) {
 				return { error: trim(r.out) || 'Ping failed' };
@@ -648,7 +696,7 @@ const methods = {
 				'lan_ifaces', 'tproxy_proxy_port', 'tproxy_rules_port', 'fwmark_tproxy',
 				'fwmark_outbound', 'fwmark_direct', 'bypass_zapret', 'route_table',
 				'ipv4_only', 'socks_enabled', 'socks_listen', 'socks_port', 'server_dns', 'custom_dns',
-				'fragment', 'fragment_length', 'fragment_interval', 'send_hwid', 'hwid',
+				'auto_interval_secs', 'fragment', 'fragment_length', 'fragment_interval', 'send_hwid', 'hwid',
 				'sub_client', 'log_level', 'chain_sub', 'chain_server'
 			];
 			const uci = cursor();

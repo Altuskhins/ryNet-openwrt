@@ -9,7 +9,8 @@ return view.extend({
 		return Promise.all([
 			api.listSubs(),
 			api.listServers(''),
-			api.getLocalLinks()
+			api.getLocalLinks(),
+			api.status()
 		]);
 	},
 
@@ -17,28 +18,66 @@ return view.extend({
 		var subsInfo = data[0] || {};
 		var srvInfo = data[1] || {};
 		var localInfo = data[2] || {};
+		var statusInfo = data[3] || {};
 		var subs = subsInfo.subs || [];
 		var servers = srvInfo.servers || [];
 		var pings = {};
 		var selectedSub = '';
 		var collapsedGroups = {};
+		var sortByPing = false;
+		var pingRunId = 0;
+		var pingRunning = false;
 
 		var subsContainer = E('div', { 'class': 'rynet-grid-2' });
+		var autoBarEl = E('div', { 'style': 'margin-bottom:12px' });
 		var subTabsEl = E('div', { 'class': 'rynet-sub-tabs' });
 		var srvGroupsEl = E('div', { 'class': 'rynet-sub-groups' });
 		var serversCardEl = null;
-		var searchInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'Поиск сервера…', 'style': 'max-width:240px' });
+		var searchInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'Поиск сервера…', 'style': 'max-width:220px' });
 		var pingModeSel = E('select', { 'class': 'cbi-input-select' }, [
 			E('option', { 'value': 'proxy' }, 'Пинг через прокси (HTTP 204)'),
 			E('option', { 'value': 'tcp' }, 'TCP-пинг до сервера')
 		]);
+		var sortPingChk = E('input', { 'type': 'checkbox' });
+		var btnStopPing = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button-negative',
+			'style': 'display:none',
+			'click': function() {
+				pingRunId++;
+				pingRunning = false;
+				btnStopPing.style.display = 'none';
+				btnPingAll.disabled = false;
+				btnPingAll.textContent = 'Пинг всех';
+			}
+		}, 'Стоп');
+
+		function activeSubId() {
+			return statusInfo.active_sub || srvInfo.active_sub || '';
+		}
+
+		function activeServerName() {
+			return statusInfo.active_server || srvInfo.active_server || '';
+		}
+
+		function isAutoMode() {
+			return activeServerName() === '__auto__' || activeSubId() === '__auto_all__';
+		}
 
 		function buildGroups() {
 			var order = [];
 			var byId = {};
+			var aSub = activeSubId();
+			var aAuto = isAutoMode();
+			var resSub = statusInfo.resolved_sub || '';
 			subs.forEach(function(s) {
 				var host = (s.url || '').replace(/^https?:\/\//i, '').split('/')[0];
-				var g = { id: s.id, name: s.name || host || s.id, items: [], hasActive: false };
+				var g = {
+					id: s.id,
+					name: s.name || host || s.id,
+					items: [],
+					hasActive: (aAuto && (aSub === s.id || (aSub === '__auto_all__' && resSub === s.id)))
+				};
 				byId[s.id] = g;
 				order.push(g);
 			});
@@ -46,7 +85,12 @@ return view.extend({
 				var sid = srv.sub_id || 'local';
 				if (!byId[sid]) {
 					var label = sid === 'local' ? 'Свои серверы' : (srv.sub_name || sid);
-					var g = { id: sid, name: label, items: [], hasActive: false };
+					var g = {
+						id: sid,
+						name: label,
+						items: [],
+						hasActive: (aAuto && (aSub === sid || (aSub === '__auto_all__' && resSub === sid)))
+					};
 					byId[sid] = g;
 					order.push(g);
 				}
@@ -57,13 +101,97 @@ return view.extend({
 		}
 
 		function reloadAll() {
-			return Promise.all([api.listSubs(), api.listServers('')]).then(function(res) {
+			return Promise.all([api.listSubs(), api.listServers(''), api.status()]).then(function(res) {
 				subs = (res[0] && res[0].subs) || [];
-				servers = (res[1] && res[1].servers) || [];
+				srvInfo = res[1] || {};
+				servers = srvInfo.servers || [];
+				statusInfo = res[2] || {};
 				renderSubs();
+				renderAutoBar();
 				renderServerTabs();
 				renderServers();
 			});
+		}
+
+		function selectAuto(subId, label) {
+			api.selectServer(subId, '__auto__').then(function(r) {
+				if (r && r.error) {
+					ui.addNotification(null, E('p', r.error), 'danger');
+				} else {
+					ui.addNotification(null, E('p', 'Включён автовыбор: ' + label + '. Идёт подбор самого быстрого сервера…'), 'info');
+				}
+				return reloadAll().then(function() {
+					window.setTimeout(reloadAll, 2500);
+				});
+			});
+		}
+
+		function renderAutoBar() {
+			autoBarEl.innerHTML = '';
+			if (servers.length < 2) {
+				autoBarEl.style.display = 'none';
+				return;
+			}
+			autoBarEl.style.display = '';
+
+			var autoAllActive = activeSubId() === '__auto_all__' && activeServerName() === '__auto__';
+			var anyAuto = isAutoMode();
+			var infoText;
+			if (anyAuto) {
+				var scopeTxt = autoAllActive ? 'все подписки' : ('подписка «' + (statusInfo.resolved_sub_name || activeSubId()) + '»');
+				if (statusInfo.resolved_server) {
+					var msTxt = (statusInfo.resolved_ms != null) ? (' · ' + statusInfo.resolved_ms + ' мс') : '';
+					var aliveTxt = (statusInfo.auto_total > 0) ? (' · ' + (statusInfo.auto_alive || 0) + '/' + statusInfo.auto_total + ' живых') : '';
+					infoText = '⚡ Автовыбор (' + scopeTxt + '): сейчас ' + statusInfo.resolved_server + msTxt + aliveTxt;
+				} else {
+					infoText = '⚡ Автовыбор (' + scopeTxt + '): подбор лучшего сервера…';
+				}
+			} else {
+				infoText = 'Автоматически выбирает сервер с минимальным пингом и сам переключается при сбое (как в ryNet).';
+			}
+
+			var actions = [];
+			var btnAutoAll = E('button', {
+				'type': 'button',
+				'class': 'btn ' + (autoAllActive ? 'cbi-button-positive' : 'cbi-button-apply'),
+				'disabled': autoAllActive ? '' : null,
+				'click': function() { selectAuto('__auto_all__', 'все подписки'); }
+			}, autoAllActive ? '⚡ Авто (все) активен' : '⚡ Автовыбор (все подписки)');
+			actions.push(btnAutoAll);
+
+			if (anyAuto && statusInfo.running) {
+				var btnResel = E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button-action',
+					'click': function() {
+						btnResel.disabled = true;
+						btnResel.textContent = 'Подбор…';
+						api.reselectAuto().then(function(r) {
+							btnResel.disabled = false;
+							btnResel.textContent = 'Перевыбрать сейчас';
+							if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
+							else if (r && r.resolved_server) ui.addNotification(null, E('p', 'Выбран лучший: ' + r.resolved_server + ' (' + r.resolved_ms + ' мс)'), 'info');
+							return reloadAll();
+						}).catch(function(e) {
+							btnResel.disabled = false;
+							btnResel.textContent = 'Перевыбрать сейчас';
+							ui.addNotification(null, E('p', '' + e), 'danger');
+						});
+					}
+				}, 'Перевыбрать сейчас');
+				actions.push(btnResel);
+			}
+
+			autoBarEl.appendChild(E('div', {
+				'class': 'rynet-row',
+				'style': 'padding:10px 12px;border-radius:8px;border:1px solid ' + (anyAuto ? '#2563eb' : 'var(--rn-card-border)') + ';background:' + (anyAuto ? 'rgba(37,99,235,0.08)' : 'rgba(128,128,128,0.04)')
+			}, [
+				E('div', { 'style': 'flex:1 1 260px' }, [
+					E('div', { 'style': 'font-weight:600;font-size:13px' }, anyAuto ? '⚡ Авто-лучший сервер (балансер)' : 'Авто-лучший сервер'),
+					E('div', { 'class': 'rynet-note', 'style': 'margin-top:2px' }, infoText)
+				]),
+				E('div', { 'class': 'rynet-actions' }, actions)
+			]));
 		}
 
 		function renderServerTabs() {
@@ -100,23 +228,79 @@ return view.extend({
 			});
 		}
 
-		function pingGroup(subId, btnEl) {
-			var origText = btnEl.textContent;
-			btnEl.disabled = true;
-			btnEl.textContent = 'Пингуем…';
-			return api.pingServers(subId, '', pingModeSel.value).then(function(r) {
-				btnEl.disabled = false;
-				btnEl.textContent = origText;
-				if (r && r.results) {
-					Object.keys(r.results).forEach(function(name) {
-						pings[subId + '::' + name] = r.results[name];
-					});
-					renderServers();
+		// Chunked sequential ping (6 servers per RPC call) so rpcd never hits its 30s timeout
+		// and latency badges stream into the UI in real time even with 50-100+ servers.
+		function runChunkedPing(plan, triggerBtn, origLabel) {
+			var BATCH_SIZE = 6;
+			var chunks = [];
+			var total = 0;
+			plan.forEach(function(entry) {
+				var names = entry.names || [];
+				total += names.length;
+				for (var i = 0; i < names.length; i += BATCH_SIZE) {
+					chunks.push({ subId: entry.subId, names: names.slice(i, i + BATCH_SIZE) });
 				}
-			}).catch(function() {
-				btnEl.disabled = false;
-				btnEl.textContent = origText;
 			});
+			if (total === 0) return;
+
+			var myRun = ++pingRunId;
+			pingRunning = true;
+			var mode = pingModeSel.value;
+			var done = 0;
+			btnPingAll.disabled = true;
+			btnStopPing.style.display = '';
+			if (triggerBtn && triggerBtn !== btnPingAll) triggerBtn.disabled = true;
+
+			function updateLabel() {
+				var txt = 'Пинг ' + done + '/' + total + '…';
+				btnPingAll.textContent = txt;
+				if (triggerBtn && triggerBtn !== btnPingAll) triggerBtn.textContent = txt;
+			}
+			updateLabel();
+
+			var idx = 0;
+			function nextChunk() {
+				if (myRun !== pingRunId || idx >= chunks.length) {
+					if (myRun === pingRunId) {
+						pingRunning = false;
+						btnStopPing.style.display = 'none';
+						btnPingAll.disabled = false;
+						btnPingAll.textContent = 'Пинг всех';
+						if (triggerBtn && triggerBtn !== btnPingAll) {
+							triggerBtn.disabled = false;
+							triggerBtn.textContent = origLabel;
+						}
+					}
+					return;
+				}
+				var ch = chunks[idx++];
+				api.pingServers(ch.subId, '', mode, ch.names).then(function(r) {
+					if (myRun !== pingRunId) return;
+					if (r && r.results) {
+						Object.keys(r.results).forEach(function(name) {
+							pings[ch.subId + '::' + name] = r.results[name];
+						});
+					} else {
+						ch.names.forEach(function(name) {
+							pings[ch.subId + '::' + name] = { error: (r && r.error) || 'таймаут' };
+						});
+					}
+					done += ch.names.length;
+					updateLabel();
+					renderServers();
+					nextChunk();
+				}).catch(function() {
+					if (myRun !== pingRunId) return;
+					ch.names.forEach(function(name) {
+						pings[ch.subId + '::' + name] = { error: 'таймаут' };
+					});
+					done += ch.names.length;
+					updateLabel();
+					renderServers();
+					nextChunk();
+				});
+			}
+			nextChunk();
 		}
 
 		function renderSubs() {
@@ -206,6 +390,7 @@ return view.extend({
 		function buildServerRow(s) {
 			var key = s.sub_id + '::' + s.remarks;
 			var p = pings[key];
+			var isResolvedAuto = isAutoMode() && statusInfo.resolved_sub === s.sub_id && statusInfo.resolved_server === s.remarks;
 			var pEl;
 			if (!p) {
 				pEl = E('span', { 'class': 'rynet-badge rynet-badge-muted' }, '—');
@@ -230,7 +415,7 @@ return view.extend({
 
 			var btnOnePing = E('button', {
 				'class': 'btn cbi-button-neutral',
-				'disabled': !s.supported ? '' : null,
+				'disabled': (!s.supported || pingRunning) ? '' : null,
 				'click': function() {
 					btnOnePing.disabled = true;
 					api.pingServers(s.sub_id, s.remarks, pingModeSel.value).then(function(r) {
@@ -245,13 +430,29 @@ return view.extend({
 				}
 			}, 'Пинг');
 
-			return E('tr', { 'class': s.active ? 'is-active' : '' }, [
-				E('td', {}, E('strong', {}, s.remarks || '—')),
+			var nameCell = [E('strong', {}, s.remarks || '—')];
+			if (isResolvedAuto) {
+				nameCell.push(E('span', { 'class': 'rynet-badge rynet-badge-direct', 'style': 'margin-left:6px' }, '⚡ Авто'));
+			}
+
+			return E('tr', { 'class': (s.active || isResolvedAuto) ? 'is-active' : '' }, [
+				E('td', {}, nameCell),
 				E('td', {}, E('span', { 'class': 'rynet-badge rynet-badge-muted' }, s.kind || '?')),
 				E('td', { 'class': 'rynet-mono' }, s.address ? (s.address + ':' + s.port) : '—'),
 				E('td', {}, pEl),
 				E('td', {}, E('div', { 'class': 'rynet-actions' }, [btnOnePing, btnSel]))
 			]);
+		}
+
+		function sortGroupItems(items) {
+			if (!sortByPing) return items;
+			return items.slice().sort(function(a, b) {
+				var pa = pings[a.sub_id + '::' + a.remarks];
+				var pb = pings[b.sub_id + '::' + b.remarks];
+				var va = (pa && pa.ms !== undefined) ? pa.ms : (pa ? 999999 : 500000);
+				var vb = (pb && pb.ms !== undefined) ? pb.ms : (pb ? 999999 : 500000);
+				return va - vb;
+			});
 		}
 
 		function renderServers() {
@@ -275,7 +476,7 @@ return view.extend({
 						name: g.name,
 						totalCount: g.items.length,
 						hasActive: g.hasActive,
-						items: matched
+						items: sortGroupItems(matched)
 					});
 				}
 			});
@@ -284,6 +485,9 @@ return view.extend({
 				srvGroupsEl.appendChild(E('div', { 'class': 'rynet-note', 'style': 'padding:8px 2px' }, 'Серверы не найдены.'));
 				return;
 			}
+
+			var curSub = activeSubId();
+			var curSrv = activeServerName();
 
 			visibleGroups.forEach(function(g) {
 				var tbody = E('tbody', {}, g.items.map(buildServerRow));
@@ -300,16 +504,36 @@ return view.extend({
 					])
 				]);
 
+				var hdrActions = [];
+				if (g.totalCount >= 2) {
+					var subAutoActive = (curSub === g.id && curSrv === '__auto__');
+					var btnSubAuto = E('button', {
+						'type': 'button',
+						'class': 'btn ' + (subAutoActive ? 'cbi-button-positive' : 'cbi-button-apply'),
+						'style': 'padding:2px 9px;font-size:12px',
+						'disabled': subAutoActive ? '' : null,
+						'click': function(ev) {
+							ev.preventDefault();
+							ev.stopPropagation();
+							selectAuto(g.id, g.name);
+						}
+					}, subAutoActive ? '⚡ Авто активен' : '⚡ Авто');
+					hdrActions.push(btnSubAuto);
+				}
+
 				var btnGroupPing = E('button', {
 					'type': 'button',
 					'class': 'btn cbi-button-neutral',
 					'style': 'padding:2px 9px;font-size:12px',
+					'disabled': pingRunning ? '' : null,
 					'click': function(ev) {
 						ev.preventDefault();
 						ev.stopPropagation();
-						pingGroup(g.id, btnGroupPing);
+						var names = g.items.filter(function(x) { return x.supported; }).map(function(x) { return x.remarks; });
+						runChunkedPing([{ subId: g.id, names: names }], btnGroupPing, 'Пинг');
 					}
 				}, 'Пинг');
+				hdrActions.push(btnGroupPing);
 
 				var countText = (q && g.items.length !== g.totalCount)
 					? (g.items.length + ' из ' + g.totalCount)
@@ -331,7 +555,7 @@ return view.extend({
 				var groupEl = E('details', detailsAttrs, [
 					E('summary', { 'class': 'rynet-sub-group-hdr' }, [
 						E('div', { 'class': 'rynet-sub-group-left' }, leftBadges),
-						E('div', { 'class': 'rynet-actions' }, [btnGroupPing])
+						E('div', { 'class': 'rynet-actions' }, hdrActions)
 					]),
 					tableWrap
 				]);
@@ -396,45 +620,40 @@ return view.extend({
 		var btnPingAll = E('button', {
 			'class': 'btn cbi-button-action',
 			'click': function() {
-				var subIds = [];
-				if (selectedSub) {
-					subIds.push(selectedSub);
-				} else {
-					servers.forEach(function(s) { if (subIds.indexOf(s.sub_id) === -1) subIds.push(s.sub_id); });
-				}
-				if (subIds.length === 0) return;
-				btnPingAll.disabled = true;
-				btnPingAll.textContent = 'Пингуем…';
-				Promise.all(subIds.map(function(sid) {
-					return api.pingServers(sid, '', pingModeSel.value).then(function(r) {
-						if (r && r.results) {
-							Object.keys(r.results).forEach(function(name) {
-								pings[sid + '::' + name] = r.results[name];
-							});
-						}
-					});
-				})).then(function() {
-					btnPingAll.disabled = false;
-					btnPingAll.textContent = 'Пинг всех';
-					renderServers();
-				}).catch(function() {
-					btnPingAll.disabled = false;
-					btnPingAll.textContent = 'Пинг всех';
+				var groups = buildGroups();
+				var plan = [];
+				groups.forEach(function(g) {
+					if (selectedSub && g.id !== selectedSub) return;
+					var names = g.items.filter(function(x) { return x.supported; }).map(function(x) { return x.remarks; });
+					if (names.length > 0) plan.push({ subId: g.id, names: names });
 				});
+				runChunkedPing(plan, btnPingAll, 'Пинг всех');
 			}
 		}, 'Пинг всех');
 
 		searchInput.addEventListener('input', renderServers);
+		sortPingChk.addEventListener('change', function() {
+			sortByPing = !!sortPingChk.checked;
+			renderServers();
+		});
 
 		renderSubs();
+		renderAutoBar();
 		renderServerTabs();
 		renderServers();
 
 		serversCardEl = E('div', { 'class': 'rynet-card' }, [
 			E('div', { 'class': 'rynet-card-title' }, [
 				E('span', {}, 'Серверы по подпискам'),
-				E('div', { 'class': 'rynet-actions' }, [searchInput, pingModeSel, btnPingAll])
+				E('div', { 'class': 'rynet-actions' }, [
+					searchInput,
+					pingModeSel,
+					E('label', { 'class': 'rynet-switch', 'style': 'font-size:12px' }, [sortPingChk, 'Сорт. по пингу']),
+					btnPingAll,
+					btnStopPing
+				])
 			]),
+			autoBarEl,
 			subTabsEl,
 			srvGroupsEl
 		]);

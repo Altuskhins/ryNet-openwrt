@@ -1,3 +1,4 @@
+mod auto;
 mod config;
 mod control;
 mod nft;
@@ -13,13 +14,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rv_core::engine::{Engine, Options};
+use rv_core::engine::{Engine, Failing, Options};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use crate::config::{DEFAULT_CONTROL_SOCK, DEFAULT_SUBS_DIR, RuntimeConfig};
+use crate::auto::AutoHandle;
+use crate::config::{AutoCandidate, DEFAULT_CONTROL_SOCK, DEFAULT_SUBS_DIR, RuntimeConfig};
 use crate::control::{DaemonState, LogBuffers, RingLayer};
 use crate::protect::{protect_mark, system_dns};
 
@@ -36,19 +38,30 @@ fn effective_system_dns() -> Vec<IpAddr> {
     if custom.is_empty() { system_dns() } else { custom }
 }
 
-fn build_engine(cfg: &RuntimeConfig, logs: &Arc<LogBuffers>) -> Result<(Rc<Engine>, String), String> {
+fn build_engine_from_profile(
+    cfg: &RuntimeConfig,
+    profile: &rv_config::Profile,
+    routing_file: &str,
+    logs: &Arc<LogBuffers>,
+    on_failing: Option<Failing>,
+) -> Result<(Rc<Engine>, String), String> {
     let mut sys_dns: Vec<SocketAddr> = cfg.custom_system_dns_addrs();
     {
         let mut guard = CUSTOM_SYSTEM_DNS.lock().unwrap_or_else(|e| e.into_inner());
         *guard = sys_dns.iter().map(SocketAddr::ip).collect();
     }
     rv_net::set_system_servers(effective_system_dns);
-    let profile = cfg.load_profile()?;
-    let protocol = rv_core::describe::kind(&profile);
+    let protocol = rv_core::describe::kind(profile);
     let geo = rv_core::geo::load_dir(&cfg.geo_path());
     if sys_dns.is_empty() {
         sys_dns = system_dns().into_iter().map(|ip| SocketAddr::new(ip, 53)).collect();
     }
+    let has_native_balancers = profile
+        .routing
+        .as_ref()
+        .and_then(|r| r.get("balancers"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
     let opts = Options {
         user_rules: cfg.build_user_rules(),
         routing: cfg.effective_routing_mode(),
@@ -57,21 +70,38 @@ fn build_engine(cfg: &RuntimeConfig, logs: &Arc<LogBuffers>) -> Result<(Rc<Engin
         ipv4_only: cfg.ipv4_only,
         owner: None,
         log_apps: false,
-        sub_routing: cfg.sub_routing_json(),
-        on_failing: None,
+        sub_routing: cfg.sub_routing_json_for(routing_file),
+        on_failing,
         dns: cfg.custom_dns.clone(),
-        background: false,
+        background: has_native_balancers,
         sniff_override_dest: cfg.sni_override_dest,
         block_quic_matched: cfg.quic_mode == "block_matched",
         direct_protect: Some(protect_mark(cfg.effective_direct_mark())),
         on_route: Some(logs.route_hook()),
     };
     let proxy_protect = protect_mark(cfg.effective_outbound_mark());
-    let engine = Rc::new(Engine::new(&profile, &geo, Some(proxy_protect), &opts).map_err(|e| e.to_string())?);
+    let engine = Rc::new(Engine::new(profile, &geo, Some(proxy_protect), &opts).map_err(|e| e.to_string())?);
     for w in &engine.warnings {
         tracing::warn!("routing warning: {w}");
     }
     Ok((engine, protocol))
+}
+
+fn build_engine(cfg: &RuntimeConfig, logs: &Arc<LogBuffers>, auto: &AutoHandle) -> Result<(Rc<Engine>, String), String> {
+    let profile = cfg.load_profile()?;
+    let hook = cfg.is_auto().then(|| auto.failing_hook());
+    build_engine_from_profile(cfg, &profile, &cfg.sub_routing_file, logs, hook)
+}
+
+fn build_engine_for_candidate(
+    cfg: &RuntimeConfig,
+    cand: &AutoCandidate,
+    logs: &Arc<LogBuffers>,
+    auto: &AutoHandle,
+) -> Result<(Rc<Engine>, String), String> {
+    let mut profile = cand.profile.clone();
+    cfg.apply_tune(&mut profile)?;
+    build_engine_from_profile(cfg, &profile, &cand.routing_file, logs, Some(auto.failing_hook()))
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
@@ -96,7 +126,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let rt = build_rt()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
-        let (eng, protocol) = build_engine(&cfg, &logs)?;
+        let auto_handle = AutoHandle::new();
+        let (eng, protocol) = build_engine(&cfg, &logs, &auto_handle)?;
         if eng.has_balancers() {
             let e = eng.clone();
             tokio::task::spawn_local(e.watch_balancers());
@@ -120,6 +151,14 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             last_sample: (now, 0, 0),
             up_bps: 0,
             down_bps: 0,
+            auto_checking: cfg.is_auto(),
+            resolved_sub: String::new(),
+            resolved_sub_name: String::new(),
+            resolved_server: String::new(),
+            resolved_ms: None,
+            auto_alive: 0,
+            auto_total: 0,
+            auto_checked_at: 0,
         }));
 
         let reply_mark = cfg.effective_direct_mark();
@@ -158,13 +197,26 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             }
         }
 
+        let logs_a = logs.clone();
+        let auto_b = auto_handle.clone();
+        let cand_builder: auto::CandidateBuilder = Rc::new(move |c: &RuntimeConfig, cand: &AutoCandidate| {
+            build_engine_for_candidate(c, cand, &logs_a, &auto_b)
+        });
+        tokio::task::spawn_local(auto::run_auto_loop(
+            auto_handle.clone(),
+            shared.clone(),
+            state.clone(),
+            cand_builder,
+        ));
+
         let logs_r = logs.clone();
+        let auto_r = auto_handle.clone();
         let rebuild: Rc<dyn Fn(&RuntimeConfig) -> Result<(Rc<Engine>, String), String>> =
-            Rc::new(move |new_cfg: &RuntimeConfig| build_engine(new_cfg, &logs_r));
+            Rc::new(move |new_cfg: &RuntimeConfig| build_engine(new_cfg, &logs_r, &auto_r));
         let sock_path = cfg.control_sock.clone();
         let ctl_sock_cleanup = sock_path.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = control::serve_control(sock_path, shared, state, logs, rebuild).await {
+            if let Err(e) = control::serve_control(sock_path, shared, state, logs, rebuild, auto_handle).await {
                 tracing::error!("control socket error: {e}");
             }
         });
@@ -214,7 +266,20 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
     rt.block_on(async {
         rv_net::set_system_servers(system_dns);
         let protect = protect_mark(cfg.effective_outbound_mark());
-        if let Ok(profile) = cfg.load_profile() {
+        if cfg.is_auto() {
+            let mut ips: Vec<IpAddr> = Vec::new();
+            for cand in cfg.collect_auto_candidates() {
+                for ob in &cand.profile.outbounds {
+                    if let Some((host, _)) = ob.kind.server()
+                        && let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
+                        && !ips.contains(&ip)
+                    {
+                        ips.push(ip);
+                    }
+                }
+            }
+            cfg.server_ips = ips;
+        } else if let Ok(profile) = cfg.load_profile() {
             let mut ips: Vec<IpAddr> = Vec::new();
             for ob in &profile.outbounds {
                 if let Some((host, _)) = ob.kind.server() {
@@ -349,10 +414,12 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
 fn cmd_ping(args: &[String]) -> Result<(), String> {
     let file = flag_value(args, "--file")
         .or_else(|| args.first().filter(|a| !a.starts_with("--")).cloned())
-        .ok_or("usage: rynetd ping --file <sub_file> [--server <name>] [--mode proxy|tcp] [--timeout 5000] [--parallel 8]")?;
+        .ok_or("usage: rynetd ping --file <sub_file> [--server <name>] [--servers-file <path>] [--mode proxy|tcp] [--timeout 3500] [--parallel 8]")?;
     let server = flag_value(args, "--server");
+    let servers_file = flag_value(args, "--servers-file");
+    let server_dns = flag_value(args, "--server-dns").unwrap_or_else(|| "auto".into());
     let mode_s = flag_value(args, "--mode").unwrap_or_else(|| "proxy".into());
-    let timeout_ms: u64 = flag_value(args, "--timeout").and_then(|v| v.parse().ok()).unwrap_or(5000).clamp(1000, 20000);
+    let timeout_ms: u64 = flag_value(args, "--timeout").and_then(|v| v.parse().ok()).unwrap_or(3500).clamp(1000, 15000);
     let parallel: usize = flag_value(args, "--parallel").and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, 32);
     let mark = flag_value(args, "--mark")
         .map(|m| protect::parse_mark(&m, protect::DEFAULT_OUTBOUND_MARK))
@@ -366,35 +433,106 @@ fn cmd_ping(args: &[String]) -> Result<(), String> {
 
     let text = std::fs::read_to_string(&file).map_err(|e| format!("read {file}: {e}"))?;
     let all = rv_config::parse_subscription_dial(&text).map_err(|e| format!("parse: {e}"))?;
-    let targets: Vec<rv_config::Profile> = if let Some(name) = server {
+
+    let mut map = serde_json::Map::new();
+    let targets: Vec<rv_config::Profile> = if let Some(sf) = servers_file {
+        let raw = std::fs::read_to_string(&sf).map_err(|e| format!("read {sf}: {e}"))?;
+        let mut wanted = Vec::new();
+        for line in raw.lines() {
+            let name = line.trim();
+            if name.is_empty() {
+                continue;
+            }
+            match rv_config::find_profile(&all, name) {
+                Some(p) => wanted.push(p),
+                None => {
+                    map.insert(name.to_string(), json!({ "error": "не найден" }));
+                }
+            }
+        }
+        wanted
+    } else if let Some(name) = server {
         vec![rv_config::find_profile(&all, &name).ok_or_else(|| format!("server {name:?} not found"))?]
     } else {
         all.into_iter().filter(|p| !rv_core::describe::is_placeholder(p)).collect()
     };
-    let names: Vec<String> = targets.iter().map(|p| p.remarks.clone()).collect();
 
-    let rt = build_rt()?;
-    let local = tokio::task::LocalSet::new();
-    let results = local.block_on(&rt, async {
-        rv_net::set_system_servers(system_dns);
-        let map = RefCell::new(serde_json::Map::new());
-        let opts = rv_core::ping::Opts {
-            parallel,
-            timeout: Duration::from_millis(timeout_ms),
-            url: rv_core::ping::ProbeUrl::default(),
-            cancel: None,
+    let mut runnable: Vec<rv_config::Profile> = Vec::with_capacity(targets.len());
+    for p in targets {
+        let supported = p.main_outbound().is_some_and(|o| !matches!(o.kind, rv_config::OutboundKind::Unsupported { .. }));
+        if !supported {
+            map.insert(p.remarks.clone(), json!({ "error": "не поддерживается" }));
+        } else {
+            runnable.push(p);
+        }
+    }
+
+    if !runnable.is_empty() {
+        let dns_cfg = {
+            let mut c = RuntimeConfig::default();
+            c.server_dns = server_dns;
+            c.normalized_server_dns()
         };
-        rv_core::ping::ping_stream(targets, mode, Some(protect_mark(mark)), opts, |i, r| {
-            let v = match r {
-                Ok(ms) => json!({ "ms": ms }),
-                Err(e) => json!({ "error": e }),
+        if rv_net::bootstrap::configure(&dns_cfg).is_err() {
+            let _ = rv_net::bootstrap::configure("auto");
+        }
+
+        let waves = runnable.len().div_ceil(parallel).max(1) as u64;
+        let hard_cap = Duration::from_millis((timeout_ms * waves + 3000).min(22_000));
+        let req_timeout = Duration::from_millis(timeout_ms);
+
+        let rt = build_rt()?;
+        let local = tokio::task::LocalSet::new();
+        let res_map = local.block_on(&rt, async move {
+            rv_net::set_system_servers(system_dns);
+            let prot = protect_mark(mark);
+            let sem = Rc::new(tokio::sync::Semaphore::new(parallel));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+            let total = runnable.len();
+            let mut names = Vec::with_capacity(total);
+            let mut handles = Vec::with_capacity(total);
+
+            for prof in runnable {
+                let name = prof.remarks.clone();
+                names.push(name.clone());
+                let sem_c = sem.clone();
+                let tx_c = tx.clone();
+                let prot_c = prot.clone();
+                handles.push(tokio::task::spawn_local(async move {
+                    let _permit = sem_c.acquire().await.ok();
+                    let val = match rv_core::ping::ping_with(&prof, mode, Some(prot_c), req_timeout).await {
+                        Ok(ms) => json!({ "ms": ms }),
+                        Err(e) => json!({ "error": rv_core::explain::explain(&e) }),
+                    };
+                    let _ = tx_c.send((name, val));
+                }));
+            }
+            drop(tx);
+
+            let mut out = serde_json::Map::new();
+            let collect = async {
+                let mut got = 0usize;
+                while got < total {
+                    let Some((name, val)) = rx.recv().await else { break };
+                    out.insert(name, val);
+                    got += 1;
+                }
             };
-            map.borrow_mut().insert(names[i].clone(), v);
-        })
-        .await;
-        map.into_inner()
-    });
-    println!("{}", serde_json::to_string(&Value::Object(results)).map_err(|e| e.to_string())?);
+            let _ = tokio::time::timeout(hard_cap, collect).await;
+            for h in handles {
+                h.abort();
+            }
+            for name in names {
+                out.entry(name).or_insert_with(|| json!({ "error": "таймаут" }));
+            }
+            out
+        });
+        for (k, v) in res_map {
+            map.insert(k, v);
+        }
+    }
+
+    println!("{}", serde_json::to_string(&Value::Object(map)).map_err(|e| e.to_string())?);
     Ok(())
 }
 
@@ -468,6 +606,7 @@ fn cmd_ctl(args: &[String]) -> Result<(), String> {
         "logs" => json!({ "cmd": "logs", "limit": positional.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(100) }),
         "clear_logs" => json!({ "cmd": "clear_logs" }),
         "reset_pools" => json!({ "cmd": "reset_pools" }),
+        "reselect" => json!({ "cmd": "reselect" }),
         "reload" => {
             if let Some(p) = positional.get(1) {
                 json!({ "cmd": "reload", "config": p })

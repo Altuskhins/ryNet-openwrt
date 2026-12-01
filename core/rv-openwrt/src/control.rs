@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
 
+use crate::auto::AutoHandle;
 use crate::config::RuntimeConfig;
 use crate::tproxy::SharedEngine;
 
@@ -134,6 +135,14 @@ pub struct DaemonState {
     pub last_sample: (Instant, u64, u64),
     pub up_bps: u64,
     pub down_bps: u64,
+    pub auto_checking: bool,
+    pub resolved_sub: String,
+    pub resolved_sub_name: String,
+    pub resolved_server: String,
+    pub resolved_ms: Option<u32>,
+    pub auto_alive: usize,
+    pub auto_total: usize,
+    pub auto_checked_at: u64,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -160,6 +169,16 @@ impl DaemonState {
             "uptime_secs": self.started.elapsed().as_secs(),
             "active_sub": self.cfg.active_sub,
             "active_server": self.cfg.active_server,
+            "auto_mode": self.cfg.is_auto(),
+            "auto_checking": self.auto_checking,
+            "auto_interval_secs": self.cfg.auto_interval_secs,
+            "resolved_sub": self.resolved_sub,
+            "resolved_sub_name": self.resolved_sub_name,
+            "resolved_server": self.resolved_server,
+            "resolved_ms": self.resolved_ms,
+            "auto_alive": self.auto_alive,
+            "auto_total": self.auto_total,
+            "auto_checked_at": self.auto_checked_at,
             "protocol": self.protocol,
             "scope": self.cfg.scope,
             "routing_mode": self.cfg.routing_mode,
@@ -207,6 +226,7 @@ pub async fn serve_control(
     state: Rc<RefCell<DaemonState>>,
     logs: Arc<LogBuffers>,
     rebuild: Rc<dyn Fn(&RuntimeConfig) -> Result<(Rc<rv_core::engine::Engine>, String), String>>,
+    auto: AutoHandle,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -229,6 +249,7 @@ pub async fn serve_control(
         let state = state.clone();
         let logs = logs.clone();
         let rebuild = rebuild.clone();
+        let auto = auto.clone();
         tokio::task::spawn_local(async move {
             let (rd, mut wr) = stream.into_split();
             let mut line = String::new();
@@ -236,7 +257,7 @@ pub async fn serve_control(
             if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
                 return;
             }
-            let reply = handle_command(line.trim(), &engine, &state, &logs, &rebuild).await;
+            let reply = handle_command(line.trim(), &engine, &state, &logs, &rebuild, &auto).await;
             let mut out = serde_json::to_string(&reply).unwrap_or_else(|_| r#"{"error":"serialize"}"#.into());
             out.push('\n');
             let _ = wr.write_all(out.as_bytes()).await;
@@ -252,6 +273,7 @@ pub async fn serve_control(
     _state: Rc<RefCell<DaemonState>>,
     _logs: Arc<LogBuffers>,
     _rebuild: Rc<dyn Fn(&RuntimeConfig) -> Result<(Rc<rv_core::engine::Engine>, String), String>>,
+    _auto: AutoHandle,
 ) -> std::io::Result<()> {
     futures_pending().await;
     Ok(())
@@ -269,6 +291,7 @@ async fn handle_command(
     state: &Rc<RefCell<DaemonState>>,
     logs: &Arc<LogBuffers>,
     rebuild: &Rc<dyn Fn(&RuntimeConfig) -> Result<(Rc<rv_core::engine::Engine>, String), String>>,
+    auto: &AutoHandle,
 ) -> Value {
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
@@ -295,6 +318,17 @@ async fn handle_command(
             tracing::info!("network pools reset via control socket");
             json!({ "ok": true })
         }
+        "reselect" => {
+            if !state.borrow().cfg.is_auto() {
+                return json!({ "error": "Режим автовыбора сейчас не активен" });
+            }
+            let rx = auto.trigger_reselect();
+            match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(_)) => json!({ "error": "автобалансер недоступен" }),
+                Err(_) => json!({ "error": "Превышено время подбора сервера (15с)" }),
+            }
+        }
         "reload" => {
             let path = req["config"].as_str().map(str::to_string).unwrap_or_else(|| state.borrow().cfg_path.clone());
             let text = match std::fs::read_to_string(&path) {
@@ -314,12 +348,23 @@ async fn handle_command(
                         tokio::task::spawn_local(e.watch_balancers());
                     }
                     *engine.borrow_mut() = new_engine;
-                    let mut st = state.borrow_mut();
-                    st.cfg_path = path;
-                    st.cfg = new_cfg;
-                    st.protocol = protocol;
-                    st.routing_summary = summary.clone();
-                    st.warnings = warnings.clone();
+                    let is_auto = new_cfg.is_auto();
+                    {
+                        let mut st = state.borrow_mut();
+                        let sub_changed = st.cfg.active_sub != new_cfg.active_sub || st.cfg.active_server != new_cfg.active_server;
+                        st.cfg_path = path;
+                        st.cfg = new_cfg;
+                        st.protocol = protocol;
+                        st.routing_summary = summary.clone();
+                        st.warnings = warnings.clone();
+                        if !is_auto || sub_changed {
+                            st.resolved_sub.clear();
+                            st.resolved_sub_name.clear();
+                            st.resolved_server.clear();
+                            st.resolved_ms = None;
+                        }
+                    }
+                    auto.notify_reload();
                     tracing::info!("engine hot-reloaded: {summary}");
                     json!({ "ok": true, "routing_summary": summary, "warnings": warnings })
                 }
@@ -337,7 +382,7 @@ pub fn ctl_request(sock_path: &str, payload: &str) -> Result<String, String> {
     use std::time::Duration;
 
     let mut stream = UnixStream::connect(sock_path).map_err(|e| format!("connect {sock_path}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     stream.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
     stream.write_all(b"\n").map_err(|e| e.to_string())?;

@@ -38,12 +38,43 @@ return view.extend({
 		if (servers.length === 0) {
 			srvSelect.appendChild(E('option', { 'value': '' }, 'Нет серверов — добавьте подписку'));
 		} else {
+			var bySub = {};
+			var subOrder = [];
 			servers.forEach(function(s) {
-				var val = s.sub_id + '::' + s.remarks;
-				var label = (s.remarks || '?') + ' (' + (s.kind || '') + ') — ' + (s.sub_name || '');
-				var opt = E('option', { 'value': val }, label);
-				if (s.active) opt.selected = true;
-				srvSelect.appendChild(opt);
+				var sid = s.sub_id || 'local';
+				if (!bySub[sid]) {
+					bySub[sid] = { id: sid, name: s.sub_name || (sid === 'local' ? 'Свои серверы' : sid), items: [] };
+					subOrder.push(bySub[sid]);
+				}
+				bySub[sid].items.push(s);
+			});
+
+			var curSub = st.active_sub || srvData.active_sub || '';
+			var curSrv = st.active_server || srvData.active_server || '';
+
+			var autoGroup = E('optgroup', { 'label': '⚡ Автовыбор (балансер по пингу)' });
+			var optAll = E('option', { 'value': '__auto_all__::__auto__' }, '⚡ Автовыбор — лучший из всех подписок');
+			if (curSub === '__auto_all__' && curSrv === '__auto__') optAll.selected = true;
+			autoGroup.appendChild(optAll);
+			subOrder.forEach(function(g) {
+				if (g.items.length >= 2) {
+					var optSub = E('option', { 'value': g.id + '::__auto__' }, '⚡ Автовыбор — ' + g.name);
+					if (curSub === g.id && curSrv === '__auto__') optSub.selected = true;
+					autoGroup.appendChild(optSub);
+				}
+			});
+			srvSelect.appendChild(autoGroup);
+
+			subOrder.forEach(function(g) {
+				var og = E('optgroup', { 'label': g.name + ' (' + g.items.length + ')' });
+				g.items.forEach(function(s) {
+					var val = s.sub_id + '::' + s.remarks;
+					var label = (s.remarks || '?') + ' (' + (s.kind || '') + ')';
+					var opt = E('option', { 'value': val }, label);
+					if (s.active) opt.selected = true;
+					og.appendChild(opt);
+				});
+				srvSelect.appendChild(og);
 			});
 		}
 
@@ -59,6 +90,29 @@ return view.extend({
 			E('option', { 'value': 'all_lan', 'selected': modeKey(st) === 'all_lan' ? '' : null }, 'Весь LAN-трафик (Подписка / Global)')
 		]);
 		var routerChk = E('input', { 'type': 'checkbox', 'checked': st.include_router ? '' : null });
+
+		var btnReselect = E('button', {
+			'class': 'btn cbi-button-action',
+			'style': 'display:none',
+			'click': function() {
+				btnReselect.disabled = true;
+				btnReselect.textContent = 'Подбор…';
+				api.reselectAuto().then(function(r) {
+					btnReselect.disabled = false;
+					btnReselect.textContent = 'Найти лучший';
+					if (r && r.error) {
+						ui.addNotification(null, E('p', r.error), 'danger');
+					} else if (r && r.resolved_server) {
+						ui.addNotification(null, E('p', 'Лучший сервер: ' + r.resolved_server + ' (' + r.resolved_ms + ' мс, ' + (r.alive || 0) + '/' + (r.total || 0) + ' живых)'), 'info');
+					}
+					return api.status().then(applyStatus);
+				}).catch(function(e) {
+					btnReselect.disabled = false;
+					btnReselect.textContent = 'Найти лучший';
+					ui.addNotification(null, E('p', '' + e), 'danger');
+				});
+			}
+		}, 'Найти лучший');
 
 		function renderDecisions(list) {
 			decBody.innerHTML = '';
@@ -82,9 +136,12 @@ return view.extend({
 			st = s || {};
 			dotEl.className = 'rynet-dot ' + (st.running ? (st.nft_active ? 'is-on' : 'is-warn') : '');
 			titleEl.textContent = st.running ? 'ryNet активен' : 'ryNet остановлен';
+			var srvLabelShort = st.auto_mode
+				? (st.resolved_server ? ('⚡ Авто: ' + st.resolved_server) : '⚡ Автовыбор')
+				: (st.active_server || '');
 			subEl.textContent = st.running
 				? (api.scopeLabel(st.scope, st.routing_mode) + ' · ' + (st.include_router ? 'Роутер + LAN' : 'Только LAN (роутер мимо VPN)') + (st.nft_active ? ' · TPROXY OK' : ' · nftables не активен'))
-				: (st.active_server ? ('Выбран: ' + st.active_server) : 'Выберите сервер во вкладке «Подписки и серверы»');
+				: (srvLabelShort ? ('Выбран: ' + srvLabelShort) : 'Выберите сервер во вкладке «Подписки и серверы»');
 
 			statTraffic.textContent = '↓ ' + api.fmtBytes(st.down_bytes) + '  ↑ ' + api.fmtBytes(st.up_bytes);
 			statSpeed.textContent = 'Скорость: ↓ ' + api.fmtSpeed(st.down_bps) + ' · ↑ ' + api.fmtSpeed(st.up_bps);
@@ -92,8 +149,23 @@ return view.extend({
 			statFlows.textContent = (st.tcp_active || 0) + ' TCP / ' + (st.udp_active || 0) + ' UDP';
 			statFlowsSub.textContent = 'Всего TCP: ' + (st.tcp_total || 0) + ' · Proxy OK: ' + (st.proxy_ok || 0) + ' / Ошибок: ' + (st.proxy_fail || 0);
 
-			statSrv.textContent = st.active_server || 'Не выбран';
-			statSrvSub.textContent = (st.protocol || '—') + (st.running ? (' · Аптайм ' + api.fmtUptime(st.uptime_secs)) : '');
+			if (st.auto_mode) {
+				statSrv.textContent = st.resolved_server
+					? ('⚡ ' + st.resolved_server)
+					: (st.auto_checking ? '⚡ Подбор сервера…' : '⚡ Автовыбор');
+				var parts = [];
+				if (st.protocol) parts.push(st.protocol);
+				if (st.resolved_ms != null) parts.push(st.resolved_ms + ' мс');
+				if (st.auto_total > 0) parts.push((st.auto_alive || 0) + '/' + st.auto_total + ' живых');
+				if (st.active_sub === '__auto_all__' && st.resolved_sub_name) parts.push(st.resolved_sub_name);
+				if (st.running) parts.push('Аптайм ' + api.fmtUptime(st.uptime_secs));
+				statSrvSub.textContent = parts.join(' · ') || 'Автобалансер по пингу';
+				btnReselect.style.display = st.running ? '' : 'none';
+			} else {
+				statSrv.textContent = st.active_server || 'Не выбран';
+				statSrvSub.textContent = (st.protocol || '—') + (st.running ? (' · Аптайм ' + api.fmtUptime(st.uptime_secs)) : '');
+				btnReselect.style.display = 'none';
+			}
 
 			var ovAvail = st.storage ? Math.round((st.storage.overlay_avail_kb || 0) / 1024 * 10) / 10 : 0;
 			var tmpAvail = st.storage ? Math.round((st.storage.tmp_avail_kb || 0) / 1024) : 0;
@@ -134,8 +206,14 @@ return view.extend({
 				var idx = v.indexOf('::');
 				var subId = v.slice(0, idx), srv = v.slice(idx + 2);
 				api.selectServer(subId, srv).then(function(res) {
-					if (res && res.error) ui.addNotification(null, E('p', res.error), 'danger');
-					else ui.addNotification(null, E('p', 'Сервер переключён на «' + srv + '»'), 'info');
+					if (res && res.error) {
+						ui.addNotification(null, E('p', res.error), 'danger');
+					} else {
+						var msg = (srv === '__auto__')
+							? ('Включён автовыбор лучшего сервера' + (subId === '__auto_all__' ? ' (все подписки)' : ''))
+							: ('Сервер переключён на «' + srv + '»');
+						ui.addNotification(null, E('p', msg), 'info');
+					}
 					return api.status().then(applyStatus);
 				});
 			}
@@ -148,6 +226,15 @@ return view.extend({
 				if (!v || v.indexOf('::') === -1) return;
 				var idx = v.indexOf('::');
 				var subId = v.slice(0, idx), srv = v.slice(idx + 2);
+				if (srv === '__auto__') {
+					if (st.resolved_sub && st.resolved_server) {
+						subId = st.resolved_sub;
+						srv = st.resolved_server;
+					} else {
+						ui.addNotification(null, E('p', 'Для автовыбора нажмите «Применить сервер», затем «Найти лучший».'), 'info');
+						return;
+					}
+				}
 				pingBadge.className = 'rynet-badge rynet-badge-muted';
 				pingBadge.textContent = 'пинг…';
 				api.pingServers(subId, srv, 'proxy').then(function(res) {
@@ -232,7 +319,8 @@ return view.extend({
 					srvSelect,
 					pingBadge,
 					btnPingSrv,
-					btnSwitchSrv
+					btnSwitchSrv,
+					btnReselect
 				]),
 				E('div', { 'class': 'rynet-row' }, [
 					E('span', { 'class': 'rynet-note' }, 'Охват:'),

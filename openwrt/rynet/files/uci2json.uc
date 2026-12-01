@@ -39,13 +39,55 @@ const main = uci.get_all('rynet', 'main') || {};
 const rules = uci.get_all('rynet', 'rules') || {};
 
 const activeSub = main.active_sub || '';
+const activeServer = main.active_server || '';
 const chainSub = main.chain_sub || '';
 const subsDir = '/etc/rynet/subs';
 
-const subFile = length(activeSub) > 0 ? `${subsDir}/${activeSub}.txt` : '';
-const subRoutingPath = length(activeSub) > 0 ? `${subsDir}/${activeSub}.routing.json` : '';
-const subRoutingFile = (length(subRoutingPath) > 0 && access(subRoutingPath)) ? subRoutingPath : '';
+const allSubSources = [];
+const subNameMap = {};
+uci.foreach('rynet', 'subscription', s => {
+	const id = s['.name'];
+	subNameMap[id] = s.name || s.url || id;
+	if (s.enabled === '0') return;
+	const f = `${subsDir}/${id}.txt`;
+	if (!access(f)) return;
+	const rf = `${subsDir}/${id}.routing.json`;
+	push(allSubSources, {
+		id: id,
+		name: subNameMap[id],
+		file: f,
+		routing_file: access(rf) ? rf : ''
+	});
+});
+if (access(`${subsDir}/local.txt`)) {
+	push(allSubSources, {
+		id: 'local',
+		name: 'Свои серверы',
+		file: `${subsDir}/local.txt`,
+		routing_file: ''
+	});
+}
+
+let subFile = (length(activeSub) > 0 && activeSub !== '__auto_all__') ? `${subsDir}/${activeSub}.txt` : '';
+let subRoutingPath = (length(activeSub) > 0 && activeSub !== '__auto_all__') ? `${subsDir}/${activeSub}.routing.json` : '';
+let subRoutingFile = (length(subRoutingPath) > 0 && access(subRoutingPath)) ? subRoutingPath : '';
 const chainSubFile = length(chainSub) > 0 ? `${subsDir}/${chainSub}.txt` : '';
+
+let autoSubs = [];
+if (activeSub === '__auto_all__') {
+	autoSubs = allSubSources;
+	if (length(allSubSources) > 0) {
+		subFile = allSubSources[0].file;
+		subRoutingFile = allSubSources[0].routing_file;
+	}
+} else if (activeServer === '__auto__' && length(subFile) > 0 && access(subFile)) {
+	autoSubs = [{
+		id: activeSub,
+		name: (activeSub === 'local') ? 'Свои серверы' : (subNameMap[activeSub] || activeSub),
+		file: subFile,
+		routing_file: subRoutingFile
+	}];
+}
 
 let sniPorts = map(splitWords(main.sni_ports || '80 443'), x => asInt(x, 0));
 sniPorts = filter(sniPorts, p => p > 0 && p <= 65535);
@@ -70,9 +112,11 @@ const out = {
 	include_router: asBool(main.include_router, false),
 	routing_mode: main.routing_mode || 'direct',
 	active_sub: activeSub,
-	active_server: main.active_server || '',
+	active_server: activeServer,
 	sub_file: subFile,
 	sub_routing_file: subRoutingFile,
+	auto_interval_secs: asInt(main.auto_interval_secs, 300),
+	auto_subs: autoSubs,
 	chain_sub_file: chainSubFile,
 	chain_server: main.chain_server || '',
 	lan_ifaces: lanIfaces,

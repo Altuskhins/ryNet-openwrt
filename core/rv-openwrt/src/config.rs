@@ -12,6 +12,27 @@ pub const DEFAULT_GEO_DIR: &str = "/tmp/rynet/geo";
 pub const DEFAULT_SUBS_DIR: &str = "/etc/rynet/subs";
 pub const DEFAULT_CONTROL_SOCK: &str = "/var/run/rynet/control.sock";
 pub const DEFAULT_CUSTOM_RULES: &str = "/etc/rynet/custom_rules.txt";
+pub const DEFAULT_AUTO_SELECTED: &str = "/var/run/rynet/auto_selected.json";
+
+pub const AUTO_SERVER_TAG: &str = "__auto__";
+pub const AUTO_ALL_SUB: &str = "__auto_all__";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoSubSource {
+    pub id: String,
+    pub name: String,
+    pub file: String,
+    pub routing_file: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoCandidate {
+    pub sub_id: String,
+    pub sub_name: String,
+    pub routing_file: String,
+    pub profile: rv_config::Profile,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +63,8 @@ pub struct RuntimeConfig {
     pub active_server: String,
     pub sub_file: String,
     pub sub_routing_file: String,
+    pub auto_interval_secs: u64,
+    pub auto_subs: Vec<AutoSubSource>,
     pub chain_sub_file: String,
     pub chain_server: String,
     pub lan_ifaces: Vec<String>,
@@ -91,6 +114,8 @@ impl Default for RuntimeConfig {
             active_server: String::new(),
             sub_file: String::new(),
             sub_routing_file: String::new(),
+            auto_interval_secs: 300,
+            auto_subs: Vec::new(),
             chain_sub_file: String::new(),
             chain_server: String::new(),
             lan_ifaces: vec!["br-lan".into()],
@@ -277,7 +302,90 @@ impl RuntimeConfig {
         lines.join("\n")
     }
 
+    pub fn is_auto(&self) -> bool {
+        self.active_server == AUTO_SERVER_TAG || self.active_sub == AUTO_ALL_SUB
+    }
+
+    pub fn apply_tune(&self, profile: &mut rv_config::Profile) -> Result<(), String> {
+        let dns_cfg = self.normalized_server_dns();
+        if let Err(e) = rv_net::bootstrap::configure(&dns_cfg) {
+            tracing::warn!("invalid server_dns {dns_cfg:?}: {e}; falling back to auto");
+            let _ = rv_net::bootstrap::configure("auto");
+        }
+        rv_core::tune::Tune::from_json(&self.tune_json())?.apply(profile)?;
+        Ok(())
+    }
+
+    pub fn sub_routing_json_for(&self, path: &str) -> Option<Value> {
+        if path.is_empty() {
+            return None;
+        }
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object)
+    }
+
+    /// Collect all usable (non-placeholder, supported) candidate servers for auto-best selection.
+    pub fn collect_auto_candidates(&self) -> Vec<AutoCandidate> {
+        let mut sources: Vec<AutoSubSource> = self.auto_subs.clone();
+        if sources.is_empty() && !self.sub_file.is_empty() {
+            sources.push(AutoSubSource {
+                id: self.active_sub.clone(),
+                name: self.active_sub.clone(),
+                file: self.sub_file.clone(),
+                routing_file: self.sub_routing_file.clone(),
+            });
+        }
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for src in sources {
+            if src.file.is_empty() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&src.file) else { continue };
+            let Ok(profiles) = rv_config::parse_subscription(&text) else { continue };
+            for p in profiles {
+                if rv_core::describe::is_placeholder(&p) {
+                    continue;
+                }
+                let supported = p.main_outbound().is_some_and(|o| !matches!(o.kind, rv_config::OutboundKind::Unsupported { .. }));
+                if !supported {
+                    continue;
+                }
+                let key = (src.id.clone(), p.remarks.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                out.push(AutoCandidate {
+                    sub_id: src.id.clone(),
+                    sub_name: if src.name.is_empty() { src.id.clone() } else { src.name.clone() },
+                    routing_file: src.routing_file.clone(),
+                    profile: p,
+                });
+                if out.len() >= 64 {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
     pub fn load_profile(&self) -> Result<rv_config::Profile, String> {
+        if self.is_auto() {
+            let candidates = self.collect_auto_candidates();
+            // Prefer the last live-selected server if recorded in /var/run/rynet/auto_selected.json
+            let chosen = std::fs::read_to_string(DEFAULT_AUTO_SELECTED)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| {
+                    let sid = v["sub_id"].as_str()?;
+                    let srv = v["server"].as_str()?;
+                    candidates.iter().find(|c| c.sub_id == sid && c.profile.remarks == srv)
+                })
+                .or_else(|| candidates.first())
+                .ok_or_else(|| "в выбранных подписках нет рабочих серверов для автовыбора".to_string())?;
+            let mut p = chosen.profile.clone();
+            self.apply_tune(&mut p)?;
+            return Ok(p);
+        }
         let text = std::fs::read_to_string(&self.sub_file).map_err(|e| format!("subscription file {}: {e}", self.sub_file))?;
         let profiles = rv_config::parse_subscription(&text).map_err(|e| format!("parse subscription: {e}"))?;
         let mut p = if self.active_server.is_empty() {
@@ -285,12 +393,7 @@ impl RuntimeConfig {
         } else {
             rv_config::find_profile(&profiles, &self.active_server).ok_or_else(|| format!("server {:?} not found", self.active_server))?
         };
-        let dns_cfg = self.normalized_server_dns();
-        if let Err(e) = rv_net::bootstrap::configure(&dns_cfg) {
-            tracing::warn!("invalid server_dns {dns_cfg:?}: {e}; falling back to auto");
-            let _ = rv_net::bootstrap::configure("auto");
-        }
-        rv_core::tune::Tune::from_json(&self.tune_json())?.apply(&mut p)?;
+        self.apply_tune(&mut p)?;
         Ok(p)
     }
 
