@@ -20,35 +20,103 @@ return view.extend({
 		var subs = subsInfo.subs || [];
 		var servers = srvInfo.servers || [];
 		var pings = {};
+		var selectedSub = '';
+		var collapsedGroups = {};
 
 		var subsContainer = E('div', { 'class': 'rynet-grid-2' });
-		var srvTbody = E('tbody', {});
+		var subTabsEl = E('div', { 'class': 'rynet-sub-tabs' });
+		var srvGroupsEl = E('div', { 'class': 'rynet-sub-groups' });
+		var serversCardEl = null;
 		var searchInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'Поиск сервера…', 'style': 'max-width:240px' });
-		var filterSubSel = E('select', { 'class': 'cbi-input-select' });
 		var pingModeSel = E('select', { 'class': 'cbi-input-select' }, [
 			E('option', { 'value': 'proxy' }, 'Пинг через прокси (HTTP 204)'),
 			E('option', { 'value': 'tcp' }, 'TCP-пинг до сервера')
 		]);
 
+		function buildGroups() {
+			var order = [];
+			var byId = {};
+			subs.forEach(function(s) {
+				var host = (s.url || '').replace(/^https?:\/\//i, '').split('/')[0];
+				var g = { id: s.id, name: s.name || host || s.id, items: [], hasActive: false };
+				byId[s.id] = g;
+				order.push(g);
+			});
+			servers.forEach(function(srv) {
+				var sid = srv.sub_id || 'local';
+				if (!byId[sid]) {
+					var label = sid === 'local' ? 'Свои серверы' : (srv.sub_name || sid);
+					var g = { id: sid, name: label, items: [], hasActive: false };
+					byId[sid] = g;
+					order.push(g);
+				}
+				byId[sid].items.push(srv);
+				if (srv.active) byId[sid].hasActive = true;
+			});
+			return order.filter(function(g) { return g.items.length > 0; });
+		}
+
 		function reloadAll() {
 			return Promise.all([api.listSubs(), api.listServers('')]).then(function(res) {
 				subs = (res[0] && res[0].subs) || [];
 				servers = (res[1] && res[1].servers) || [];
-				renderFilter();
 				renderSubs();
+				renderServerTabs();
 				renderServers();
 			});
 		}
 
-		function renderFilter() {
-			var cur = filterSubSel.value;
-			filterSubSel.innerHTML = '';
-			filterSubSel.appendChild(E('option', { 'value': '' }, 'Все подписки (' + servers.length + ')'));
-			subs.forEach(function(s) {
-				filterSubSel.appendChild(E('option', { 'value': s.id }, (s.name || s.id) + ' (' + s.server_count + ')'));
+		function renderServerTabs() {
+			var groups = buildGroups();
+			if (selectedSub && !groups.some(function(g) { return g.id === selectedSub; })) {
+				selectedSub = '';
+			}
+			subTabsEl.innerHTML = '';
+			if (groups.length <= 1) {
+				subTabsEl.style.display = 'none';
+				return;
+			}
+			subTabsEl.style.display = '';
+
+			function makeTab(id, label, count, hasActive) {
+				var children = [];
+				if (hasActive) children.push(E('span', { 'class': 'rynet-sub-tab-dot', 'title': 'Активный сервер в этой подписке' }));
+				children.push(E('span', {}, label));
+				children.push(E('span', { 'class': 'rynet-badge rynet-badge-muted' }, '' + count));
+				return E('button', {
+					'type': 'button',
+					'class': 'rynet-sub-tab' + (selectedSub === id ? ' is-active' : ''),
+					'click': function() {
+						selectedSub = id;
+						renderServerTabs();
+						renderServers();
+					}
+				}, children);
+			}
+
+			subTabsEl.appendChild(makeTab('', 'Все подписки', servers.length, false));
+			groups.forEach(function(g) {
+				subTabsEl.appendChild(makeTab(g.id, g.name, g.items.length, g.hasActive));
 			});
-			filterSubSel.appendChild(E('option', { 'value': 'local' }, 'Свои серверы'));
-			filterSubSel.value = cur;
+		}
+
+		function pingGroup(subId, btnEl) {
+			var origText = btnEl.textContent;
+			btnEl.disabled = true;
+			btnEl.textContent = 'Пингуем…';
+			return api.pingServers(subId, '', pingModeSel.value).then(function(r) {
+				btnEl.disabled = false;
+				btnEl.textContent = origText;
+				if (r && r.results) {
+					Object.keys(r.results).forEach(function(name) {
+						pings[subId + '::' + name] = r.results[name];
+					});
+					renderServers();
+				}
+			}).catch(function() {
+				btnEl.disabled = false;
+				btnEl.textContent = origText;
+			});
 		}
 
 		function renderSubs() {
@@ -90,6 +158,19 @@ return view.extend({
 					cardChildren.push(E('div', { 'class': 'rynet-announce' }, s.announce));
 				}
 
+				var btnShow = E('button', {
+					'class': 'btn cbi-button-neutral',
+					'click': function() {
+						selectedSub = s.id;
+						delete collapsedGroups[s.id];
+						renderServerTabs();
+						renderServers();
+						if (serversCardEl && serversCardEl.scrollIntoView) {
+							serversCardEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+						}
+					}
+				}, 'Серверы');
+
 				var btnUpd = E('button', {
 					'class': 'btn cbi-button-action',
 					'click': function() {
@@ -117,74 +198,148 @@ return view.extend({
 					}
 				}, 'Удалить');
 
-				cardChildren.push(E('div', { 'class': 'rynet-actions', 'style': 'margin-top:10px' }, [btnUpd, btnDel]));
+				cardChildren.push(E('div', { 'class': 'rynet-actions', 'style': 'margin-top:10px' }, [btnShow, btnUpd, btnDel]));
 				subsContainer.appendChild(E('div', { 'class': 'rynet-card' }, cardChildren));
 			});
 		}
 
+		function buildServerRow(s) {
+			var key = s.sub_id + '::' + s.remarks;
+			var p = pings[key];
+			var pEl;
+			if (!p) {
+				pEl = E('span', { 'class': 'rynet-badge rynet-badge-muted' }, '—');
+			} else if (p.ms !== undefined) {
+				var cls = p.ms < 160 ? 'rynet-badge-direct' : (p.ms < 400 ? 'rynet-badge-warn' : 'rynet-badge-block');
+				pEl = E('span', { 'class': 'rynet-badge ' + cls }, p.ms + ' мс');
+			} else {
+				pEl = E('span', { 'class': 'rynet-badge rynet-badge-block', 'title': p.error || '' }, 'таймаут');
+			}
+
+			var btnSel = E('button', {
+				'class': 'btn ' + (s.active ? 'cbi-button-positive' : 'cbi-button-apply'),
+				'disabled': (!s.supported || s.active) ? '' : null,
+				'click': function() {
+					api.selectServer(s.sub_id, s.remarks).then(function(r) {
+						if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
+						else ui.addNotification(null, E('p', 'Активный сервер: ' + s.remarks), 'info');
+						return reloadAll();
+					});
+				}
+			}, s.active ? 'Активен' : (s.supported ? 'Выбрать' : 'Не подд.'));
+
+			var btnOnePing = E('button', {
+				'class': 'btn cbi-button-neutral',
+				'disabled': !s.supported ? '' : null,
+				'click': function() {
+					btnOnePing.disabled = true;
+					api.pingServers(s.sub_id, s.remarks, pingModeSel.value).then(function(r) {
+						btnOnePing.disabled = false;
+						if (r && r.results && r.results[s.remarks]) {
+							pings[key] = r.results[s.remarks];
+							renderServers();
+						}
+					}).catch(function() {
+						btnOnePing.disabled = false;
+					});
+				}
+			}, 'Пинг');
+
+			return E('tr', { 'class': s.active ? 'is-active' : '' }, [
+				E('td', {}, E('strong', {}, s.remarks || '—')),
+				E('td', {}, E('span', { 'class': 'rynet-badge rynet-badge-muted' }, s.kind || '?')),
+				E('td', { 'class': 'rynet-mono' }, s.address ? (s.address + ':' + s.port) : '—'),
+				E('td', {}, pEl),
+				E('td', {}, E('div', { 'class': 'rynet-actions' }, [btnOnePing, btnSel]))
+			]);
+		}
+
 		function renderServers() {
-			srvTbody.innerHTML = '';
+			srvGroupsEl.innerHTML = '';
 			var q = (searchInput.value || '').trim().toLowerCase();
-			var fSub = filterSubSel.value;
-			var visible = servers.filter(function(s) {
-				if (fSub && s.sub_id !== fSub) return false;
-				if (q && (s.remarks || '').toLowerCase().indexOf(q) === -1 && (s.kind || '').toLowerCase().indexOf(q) === -1) return false;
-				return true;
+			var groups = buildGroups();
+			var visibleGroups = [];
+
+			groups.forEach(function(g) {
+				if (selectedSub && g.id !== selectedSub) return;
+				var matched = g.items.filter(function(s) {
+					if (!q) return true;
+					return (s.remarks || '').toLowerCase().indexOf(q) !== -1 ||
+						(s.kind || '').toLowerCase().indexOf(q) !== -1 ||
+						(s.address || '').toLowerCase().indexOf(q) !== -1 ||
+						(g.name || '').toLowerCase().indexOf(q) !== -1;
+				});
+				if (matched.length > 0) {
+					visibleGroups.push({
+						id: g.id,
+						name: g.name,
+						totalCount: g.items.length,
+						hasActive: g.hasActive,
+						items: matched
+					});
+				}
 			});
-			if (visible.length === 0) {
-				srvTbody.appendChild(E('tr', {}, E('td', { 'colspan': '5', 'class': 'rynet-note' }, 'Серверы не найдены.')));
+
+			if (visibleGroups.length === 0) {
+				srvGroupsEl.appendChild(E('div', { 'class': 'rynet-note', 'style': 'padding:8px 2px' }, 'Серверы не найдены.'));
 				return;
 			}
-			visible.forEach(function(s) {
-				var key = s.sub_id + '::' + s.remarks;
-				var p = pings[key];
-				var pEl;
-				if (!p) {
-					pEl = E('span', { 'class': 'rynet-badge rynet-badge-muted' }, '—');
-				} else if (p.ms !== undefined) {
-					var cls = p.ms < 160 ? 'rynet-badge-direct' : (p.ms < 400 ? 'rynet-badge-warn' : 'rynet-badge-block');
-					pEl = E('span', { 'class': 'rynet-badge ' + cls }, p.ms + ' мс');
-				} else {
-					pEl = E('span', { 'class': 'rynet-badge rynet-badge-block', 'title': p.error || '' }, 'таймаут');
-				}
 
-				var btnSel = E('button', {
-					'class': 'btn ' + (s.active ? 'cbi-button-positive' : 'cbi-button-apply'),
-					'disabled': (!s.supported || s.active) ? '' : null,
-					'click': function() {
-						api.selectServer(s.sub_id, s.remarks).then(function(r) {
-							if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
-							else ui.addNotification(null, E('p', 'Активный сервер: ' + s.remarks), 'info');
-							return reloadAll();
-						});
-					}
-				}, s.active ? 'Активен' : (s.supported ? 'Выбрать' : 'Не подд.'));
+			visibleGroups.forEach(function(g) {
+				var tbody = E('tbody', {}, g.items.map(buildServerRow));
+				var tableWrap = E('div', { 'class': 'rynet-table-wrap' }, [
+					E('table', { 'class': 'rynet-table' }, [
+						E('thead', {}, E('tr', {}, [
+							E('th', {}, 'Сервер'),
+							E('th', {}, 'Протокол'),
+							E('th', {}, 'Адрес'),
+							E('th', {}, 'Пинг'),
+							E('th', {}, 'Действия')
+						])),
+						tbody
+					])
+				]);
 
-				var btnOnePing = E('button', {
+				var btnGroupPing = E('button', {
+					'type': 'button',
 					'class': 'btn cbi-button-neutral',
-					'disabled': !s.supported ? '' : null,
-					'click': function() {
-						btnOnePing.disabled = true;
-						api.pingServers(s.sub_id, s.remarks, pingModeSel.value).then(function(r) {
-							btnOnePing.disabled = false;
-							if (r && r.results && r.results[s.remarks]) {
-								pings[key] = r.results[s.remarks];
-								renderServers();
-							}
-						});
+					'style': 'padding:2px 9px;font-size:12px',
+					'click': function(ev) {
+						ev.preventDefault();
+						ev.stopPropagation();
+						pingGroup(g.id, btnGroupPing);
 					}
 				}, 'Пинг');
 
-				srvTbody.appendChild(E('tr', { 'class': s.active ? 'is-active' : '' }, [
-					E('td', {}, [
-						E('strong', {}, s.remarks || '—'),
-						E('div', { 'class': 'rynet-note' }, s.sub_name || '')
+				var countText = (q && g.items.length !== g.totalCount)
+					? (g.items.length + ' из ' + g.totalCount)
+					: (g.items.length + ' серв.');
+
+				var leftBadges = [
+					E('span', { 'class': 'rynet-sub-group-arrow' }, '▶'),
+					E('span', { 'class': 'rynet-sub-group-title' }, g.name),
+					E('span', { 'class': 'rynet-badge rynet-badge-proxy' }, countText)
+				];
+				if (g.hasActive) {
+					leftBadges.push(E('span', { 'class': 'rynet-badge rynet-badge-direct' }, 'Активная'));
+				}
+
+				var detailsAttrs = { 'class': 'rynet-sub-group' };
+				if (!collapsedGroups[g.id] || q || selectedSub === g.id) {
+					detailsAttrs.open = '';
+				}
+				var groupEl = E('details', detailsAttrs, [
+					E('summary', { 'class': 'rynet-sub-group-hdr' }, [
+						E('div', { 'class': 'rynet-sub-group-left' }, leftBadges),
+						E('div', { 'class': 'rynet-actions' }, [btnGroupPing])
 					]),
-					E('td', {}, E('span', { 'class': 'rynet-badge rynet-badge-muted' }, s.kind || '?')),
-					E('td', { 'class': 'rynet-mono' }, s.address ? (s.address + ':' + s.port) : '—'),
-					E('td', {}, pEl),
-					E('td', {}, E('div', { 'class': 'rynet-actions' }, [btnOnePing, btnSel]))
-				]));
+					tableWrap
+				]);
+				groupEl.addEventListener('toggle', function() {
+					if (groupEl.open) delete collapsedGroups[g.id];
+					else collapsedGroups[g.id] = true;
+				});
+				srvGroupsEl.appendChild(groupEl);
 			});
 		}
 
@@ -242,9 +397,8 @@ return view.extend({
 			'class': 'btn cbi-button-action',
 			'click': function() {
 				var subIds = [];
-				var fSub = filterSubSel.value;
-				if (fSub) {
-					subIds.push(fSub);
+				if (selectedSub) {
+					subIds.push(selectedSub);
 				} else {
 					servers.forEach(function(s) { if (subIds.indexOf(s.sub_id) === -1) subIds.push(s.sub_id); });
 				}
@@ -271,11 +425,19 @@ return view.extend({
 		}, 'Пинг всех');
 
 		searchInput.addEventListener('input', renderServers);
-		filterSubSel.addEventListener('change', renderServers);
 
-		renderFilter();
 		renderSubs();
+		renderServerTabs();
 		renderServers();
+
+		serversCardEl = E('div', { 'class': 'rynet-card' }, [
+			E('div', { 'class': 'rynet-card-title' }, [
+				E('span', {}, 'Серверы по подпискам'),
+				E('div', { 'class': 'rynet-actions' }, [searchInput, pingModeSel, btnPingAll])
+			]),
+			subTabsEl,
+			srvGroupsEl
+		]);
 
 		return E('div', { 'class': 'rynet-wrap' }, [
 			E('div', { 'class': 'rynet-card' }, [
@@ -293,24 +455,7 @@ return view.extend({
 				])
 			]),
 			subsContainer,
-			E('div', { 'class': 'rynet-card' }, [
-				E('div', { 'class': 'rynet-card-title' }, [
-					E('span', {}, 'Серверы'),
-					E('div', { 'class': 'rynet-actions' }, [searchInput, filterSubSel, pingModeSel, btnPingAll])
-				]),
-				E('div', { 'class': 'rynet-table-wrap' }, [
-					E('table', { 'class': 'rynet-table' }, [
-						E('thead', {}, E('tr', {}, [
-							E('th', {}, 'Сервер'),
-							E('th', {}, 'Протокол'),
-							E('th', {}, 'Адрес'),
-							E('th', {}, 'Пинг'),
-							E('th', {}, 'Действия')
-						])),
-						srvTbody
-					])
-				])
-			]),
+			serversCardEl,
 			E('details', { 'class': 'rynet-card' }, [
 				E('summary', { 'class': 'rynet-card-title', 'style': 'cursor:pointer;margin-bottom:0' }, 'Свои серверы (вставка ссылок vless://, hysteria2://, trojan://, JSON)'),
 				E('div', { 'style': 'margin-top:10px' }, [

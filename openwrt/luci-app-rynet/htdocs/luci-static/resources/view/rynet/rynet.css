@@ -342,3 +342,105 @@
 	gap: 10px;
 	padding-top: 4px;
 }
+
+.rynet-sub-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 12px;
+}
+
+.rynet-sub-tab {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 5px 11px;
+	font-size: 12px;
+	font-weight: 500;
+	border-radius: 999px;
+	border: 1px solid var(--rn-card-border);
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+	transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.rynet-sub-tab:hover {
+	border-color: rgba(59, 130, 246, 0.55);
+}
+
+.rynet-sub-tab.is-active {
+	border-color: #2563eb;
+	background: rgba(37, 99, 235, 0.12);
+	color: #2563eb;
+	font-weight: 600;
+}
+
+.rynet-sub-tab-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--rn-ok);
+	flex-shrink: 0;
+}
+
+.rynet-sub-groups {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.rynet-sub-group {
+	border: 1px solid var(--rn-card-border);
+	border-radius: 8px;
+	overflow: hidden;
+}
+
+.rynet-sub-group-hdr {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 9px 12px;
+	background: rgba(128, 128, 128, 0.06);
+	border-bottom: 1px solid var(--rn-card-border);
+	cursor: pointer;
+	user-select: none;
+	list-style: none;
+}
+
+.rynet-sub-group:not([open]) .rynet-sub-group-hdr {
+	border-bottom: none;
+}
+
+.rynet-sub-group-hdr::-webkit-details-marker {
+	display: none;
+}
+
+.rynet-sub-group-left {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+}
+
+.rynet-sub-group-arrow {
+	font-size: 11px;
+	color: var(--rn-muted);
+	transition: transform 0.15s;
+	display: inline-block;
+}
+
+.rynet-sub-group[open] .rynet-sub-group-arrow {
+	transform: rotate(90deg);
+}
+
+.rynet-sub-group-title {
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.rynet-sub-group .rynet-table tr:last-child td {
+	border-bottom: none;
+}
