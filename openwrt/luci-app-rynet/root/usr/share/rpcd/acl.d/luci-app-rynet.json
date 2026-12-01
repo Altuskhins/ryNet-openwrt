@@ -1,0 +1,42 @@
+{
+	"luci-app-rynet": {
+		"description": "Grant UCI and ubus access for luci-app-rynet",
+		"read": {
+			"ubus": {
+				"luci.rynet": [
+					"status",
+					"listSubs",
+					"listServers",
+					"listDevices",
+					"getLocalLinks",
+					"getCustomRules",
+					"getLogs",
+					"inspectRouting"
+				],
+				"service": [ "list" ]
+			},
+			"uci": [ "rynet", "dhcp", "network" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.rynet": [
+					"serviceAction",
+					"addSub",
+					"fetchSub",
+					"deleteSub",
+					"updateSubMeta",
+					"saveLocalLinks",
+					"selectServer",
+					"pingServers",
+					"saveRouting",
+					"saveCustomRules",
+					"saveDevices",
+					"saveSettings",
+					"updateGeo",
+					"clearLogs"
+				]
+			},
+			"uci": [ "rynet" ]
+		}
+	}
+}

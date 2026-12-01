@@ -1,0 +1,28 @@
+[package]
+name = "rv-openwrt"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Lightweight ryNet OpenWrt TPROXY daemon and CLI"
+
+[[bin]]
+name = "rynetd"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+libc = "0.2.189"
+ring = "0.17.14"
+rv-config = { path = "../rv-config" }
+rv-core = { path = "../rv-core" }
+rv-net = { path = "../rv-net" }
+rv-rules = { path = "../rv-rules" }
+rv-stats = { path = "../rv-stats" }
+rv-tls = { path = "../rv-tls" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+socket2 = { version = "0.6.5", features = ["all"] }
+tokio = { version = "1.53.1", features = ["rt", "net", "io-util", "time", "macros", "sync", "signal"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

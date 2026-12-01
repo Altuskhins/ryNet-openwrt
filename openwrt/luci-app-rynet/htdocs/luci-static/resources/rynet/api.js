@@ -1,0 +1,105 @@
+'use strict';
+'require baseclass';
+'require rpc';
+
+return baseclass.extend({
+	injectCss: function() {
+		if (document.getElementById('rynet-css')) return;
+		var link = document.createElement('link');
+		link.id = 'rynet-css';
+		link.rel = 'stylesheet';
+		link.href = L.resource('view/rynet/rynet.css');
+		document.head.appendChild(link);
+	},
+
+	status: rpc.declare({ object: 'luci.rynet', method: 'status', expect: {} }),
+	serviceAction: rpc.declare({ object: 'luci.rynet', method: 'serviceAction', params: ['action', 'enabled'], expect: {} }),
+	listSubs: rpc.declare({ object: 'luci.rynet', method: 'listSubs', expect: {} }),
+	addSub: rpc.declare({ object: 'luci.rynet', method: 'addSub', params: ['url', 'name', 'client_override', 'update_interval', 'via_proxy'], expect: {} }),
+	fetchSub: rpc.declare({ object: 'luci.rynet', method: 'fetchSub', params: ['id'], expect: {} }),
+	updateSubMeta: rpc.declare({ object: 'luci.rynet', method: 'updateSubMeta', params: ['id', 'name', 'update_interval', 'via_proxy', 'client_override'], expect: {} }),
+	deleteSub: rpc.declare({ object: 'luci.rynet', method: 'deleteSub', params: ['id'], expect: {} }),
+	getLocalLinks: rpc.declare({ object: 'luci.rynet', method: 'getLocalLinks', expect: {} }),
+	saveLocalLinks: rpc.declare({ object: 'luci.rynet', method: 'saveLocalLinks', params: ['text'], expect: {} }),
+	listServers: rpc.declare({ object: 'luci.rynet', method: 'listServers', params: ['sub_id'], expect: {} }),
+	selectServer: rpc.declare({ object: 'luci.rynet', method: 'selectServer', params: ['sub_id', 'server'], expect: {} }),
+	pingServers: rpc.declare({ object: 'luci.rynet', method: 'pingServers', params: ['sub_id', 'server', 'mode'], expect: {} }),
+	listDevices: rpc.declare({ object: 'luci.rynet', method: 'listDevices', expect: {} }),
+	saveDevices: rpc.declare({ object: 'luci.rynet', method: 'saveDevices', params: ['devices'], expect: {} }),
+	saveRouting: rpc.declare({
+		object: 'luci.rynet',
+		method: 'saveRouting',
+		params: [
+			'scope', 'routing_mode', 'include_router', 'sni_enabled', 'sni_ports',
+			'quic_mode', 'sni_override_dest', 'dnsmasq_nftset',
+			'proxy_domains', 'proxy_subnets', 'direct_domains', 'direct_subnets',
+			'remote_domain_lists', 'remote_subnet_lists', 'custom_rules'
+		],
+		expect: {}
+	}),
+	getCustomRules: rpc.declare({ object: 'luci.rynet', method: 'getCustomRules', expect: {} }),
+	saveSettings: rpc.declare({ object: 'luci.rynet', method: 'saveSettings', params: ['settings'], expect: {} }),
+	updateGeo: rpc.declare({ object: 'luci.rynet', method: 'updateGeo', params: ['via_proxy'], expect: {} }),
+	inspectRouting: rpc.declare({ object: 'luci.rynet', method: 'inspectRouting', expect: {} }),
+	getLogs: rpc.declare({ object: 'luci.rynet', method: 'getLogs', params: ['kind', 'limit'], expect: {} }),
+	clearLogs: rpc.declare({ object: 'luci.rynet', method: 'clearLogs', expect: {} }),
+
+	fmtBytes: function(b) {
+		b = Number(b) || 0;
+		var units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+		var i = 0;
+		while (b >= 1024 && i < units.length - 1) {
+			b /= 1024;
+			i++;
+		}
+		return (i === 0 ? Math.round(b) : b.toFixed(i >= 3 ? 2 : 1)) + ' ' + units[i];
+	},
+
+	fmtSpeed: function(bps) {
+		return this.fmtBytes(bps) + '/с';
+	},
+
+	fmtUptime: function(sec) {
+		sec = Math.max(0, Number(sec) || 0);
+		var d = Math.floor(sec / 86400);
+		var h = Math.floor((sec % 86400) / 3600);
+		var m = Math.floor((sec % 3600) / 60);
+		var s = Math.floor(sec % 60);
+		if (d > 0) return d + 'д ' + h + 'ч ' + m + 'м';
+		if (h > 0) return h + 'ч ' + m + 'м ' + s + 'с';
+		if (m > 0) return m + 'м ' + s + 'с';
+		return s + 'с';
+	},
+
+	fmtDate: function(ts) {
+		ts = Number(ts) || 0;
+		if (!ts) return '—';
+		var d = new Date(ts * 1000);
+		var pad = function(n) { return n < 10 ? '0' + n : '' + n; };
+		return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '.' + d.getFullYear();
+	},
+
+	fmtTime: function(ts) {
+		ts = Number(ts) || 0;
+		if (!ts) return '—';
+		var d = new Date(ts * 1000);
+		var pad = function(n) { return n < 10 ? '0' + n : '' + n; };
+		return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+	},
+
+	scopeLabel: function(scope) {
+		if (scope === 'devices_only') return 'Только выбранные устройства';
+		if (scope === 'all_lan') return 'Весь LAN-трафик';
+		return 'Выборочный (Подсети + SNI)';
+	},
+
+	linesToArray: function(text) {
+		return (text || '').split(/\r?\n/).map(function(s) { return s.trim(); }).filter(Boolean);
+	},
+
+	arrayToLines: function(arr) {
+		if (!arr) return '';
+		if (Array.isArray(arr)) return arr.join('\n');
+		return '' + arr;
+	}
+});

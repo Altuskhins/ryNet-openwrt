@@ -1,0 +1,103 @@
+name: Build OpenWrt Packages
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Rust Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+      - name: Run unit tests
+        working-directory: core
+        run: |
+          cargo test -p rv-rules -p rv-openwrt
+          cargo test -p rv-core --lib sniff
+
+  build:
+    name: Build .ipk (${{ matrix.openwrt_arch }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust_target: aarch64-unknown-linux-musl
+            openwrt_arch: aarch64_cortex-a53
+            extra_archs: "aarch64_generic aarch64_cortex-a72"
+          - rust_target: x86_64-unknown-linux-musl
+            openwrt_arch: x86_64
+            extra_archs: ""
+          - rust_target: armv7-unknown-linux-musleabihf
+            openwrt_arch: arm_cortex-a7_neon-vfpv4
+            extra_archs: "arm_cortex-a9_vfpv3-d16"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core -> target
+          key: ${{ matrix.rust_target }}
+      - name: Determine package version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}-1"
+          else
+            VER="0.1.0-1"
+          fi
+          echo "pkg_ver=$VER" >> "$GITHUB_OUTPUT"
+      - name: Build rynetd and pack .ipk
+        run: |
+          chmod +x openwrt/scripts/build-openwrt.sh
+          ./openwrt/scripts/build-openwrt.sh "${{ matrix.rust_target }}" "${{ matrix.openwrt_arch }}" "${{ steps.ver.outputs.pkg_ver }}"
+          BIN="core/target/${{ matrix.rust_target }}/openwrt/rynetd"
+          for arch in ${{ matrix.extra_archs }}; do
+            python3 openwrt/scripts/pack-ipk.py \
+              --repo "$PWD" \
+              --binary "$BIN" \
+              --arch "$arch" \
+              --version "${{ steps.ver.outputs.pkg_ver }}" \
+              --out-dir openwrt/dist
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipk-${{ matrix.openwrt_arch }}
+          path: openwrt/dist/*.ipk
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum *.ipk > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.ipk
+            dist/SHA256SUMS.txt

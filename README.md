@@ -1,0 +1,124 @@
+# ryNet для OpenWrt 24.10
+
+Лёгкий клиент **ryNet** для роутеров на **OpenWrt 24.10** (nftables / fw4) с веб-интерфейсом **LuCI**, собранный на общем Rust-ядре [ryNet](https://rynet.app/) (`rv-core` / `rv-config` / `rv-rules` / `rv-vless` / `rv-tls` / `rv-net`).
+
+Проект создан с упором на **экономию flash-памяти и RAM** и **выборочную маршрутизацию** без принудительного прогона всего трафика роутера через VPN.
+
+---
+
+## Возможности
+
+- **Протоколы ядра ryNet**: VLESS (REALITY, TLS, XTLS Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade), VMess AEAD, Trojan, Hysteria 2, Shadowsocks (AEAD / 2022), SOCKS, HTTP + цепочка из двух серверов.
+- **Выборочная маршрутизация (не трогает весь трафик роутера)**:
+  - По **доменам / SNI** (TLS SNI, HTTP Host, QUIC v1/v2 Initial SNI, включая 2-пакетный постквантовый Chrome `X25519MLKEM768`).
+  - По **подсетям (IPv4/IPv6 CIDR)** прямо в `nftables` с автоматическим слиянием пересекающихся интервалов (`proxy_subnets`, `direct_subnets`, внешние URL-списки, `geoip:` / `geosite:`).
+  - Опциональный `dnsmasq nftset` для доменов и преднастроенные пресеты (YouTube, Discord, Telegram, OpenAI/Claude, Instagram и др.).
+  - Трафик самого роутера (`OUTPUT`) **выключен по умолчанию** (`include_router=0`) и включается отдельной галочкой.
+- **Полноценная работа с подписками**:
+  - Поддержка форматов ryNet, Xray, sing-box, base64 и прямых ссылок.
+  - Парсинг `Subscription-Userinfo` (трафик, лимит, срок действия), `Profile-Title` (`base64:`), `Announce`, `Profile-Update-Interval`, правил `happ://routing/...`, `HWID`, fallback User-Agent (`ryNet` → `Happ`).
+  - Автообновление по cron, обновление через активный VPN-туннель, пинг серверов (`proxy` / `tcp` / `icmp`), ручной импорт ссылок.
+- **Маршрутизация по устройствам LAN**:
+  - Автообнаружение устройств из DHCP (`/tmp/dhcp.leases`) и ARP (`ip neigh`).
+  - Политика для каждого клиента по MAC или IP/CIDR: `По умолчанию` / `Всё через VPN` / `По правилам` / `Напрямую (в обход)`.
+- **Прозрачный TPROXY (TCP + UDP, IPv4 + IPv6)** без тяжёлого TUN/smoltcp:
+  - Автоматический пропуск недостижимых маршрутов (`fib daddr type { unreachable, prohibit, blackhole } return`), чтобы на роутерах без IPv6 WAN браузеры мгновенно переходили на IPv4 без `ERR_QUIC_PROTOCOL_ERROR`.
+  - Постоянный 4-tuple UDP-сокет на QUIC-сессию (`SO_REUSEPORT` + увеличенные буферы) — нулевые потери пакетов на HTTP/3.
+  - Встроенная совместимость с **`zapret2` / `nfqws2`** (`SO_MARK = 0x400002d0` на туннель VPN по умолчанию).
+- **Современный LuCI UI** (`Службы → ryNet`): 5 вкладок (**Обзор**, **Подписки**, **Маршрутизация**, **Устройства**, **Настройки**), совместимый с темами **Argon** и **Bootstrap**, с живым журналом решений и статистикой трафика/RAM/flash.
+
+---
+
+## Ресурсы (замеры на Xiaomi Mi Router AX3000T, OpenWrt 24.10.4)
+
+| Метрика | Значение |
+| :--- | :--- |
+| Бинарник `/usr/bin/rynetd` (static musl `aarch64`) | ~**4,8 МБ** (~2,7 МБ в `.ipk`) |
+| Реальный расход flash `/overlay` (UBIFS со сжатием, `rynet` + `luci-app-rynet`) | ~**3,1 МБ** |
+| Оперативная память (`VmRSS`) под нагрузкой (140+ активных соединений, 8+ ч) | **4–13 МБ** |
+| Временные данные (geo-списки, `nftables.nft`, логи/решения) | Только в RAM (`/tmp`), без износа flash |
+
+---
+
+## Требования
+
+- **OpenWrt 24.10.x** (`fw4` / `nftables`)
+- Пакеты ядра и системы (обычно уже есть или ставятся через `opkg`):
+  - `kmod-nft-tproxy`, `kmod-nft-socket`, `nftables-json`, `ip-full`, `ca-bundle`, `curl`, `ucode`, `rpcd-mod-ucode`, `luci-base`
+
+---
+
+## Установка из Releases
+
+1. Скачайте два `.ipk` файла со страницы **Releases** под архитектуру вашего роутера (узнать архитектуру: `opkg print-architecture`):
+   - `rynet_<version>_<arch>.ipk`
+   - `luci-app-rynet_<version>_all.ipk`
+2. Скопируйте их в `/tmp/` на роутере и установите:
+
+```sh
+opkg update
+opkg install kmod-nft-tproxy kmod-nft-socket ip-full ca-bundle curl
+opkg install /tmp/rynet_*.ipk /tmp/luci-app-rynet_*_all.ipk
+rm -f /tmp/rynet_*.ipk /tmp/luci-app-rynet_*_all.ipk
+```
+
+3. Перезапустите LuCI (если вкладка не появилась сразу):
+
+```sh
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+/etc/init.d/rpcd restart
+/etc/init.d/uhttpd restart
+```
+
+4. Откройте в веб-интерфейсе роутера **Службы → ryNet**, добавьте подписку во вкладке **Подписки**, выберите сервер и нажмите **Запустить** на вкладке **Обзор**.
+
+---
+
+## Сборка из исходников
+
+### Linux (с помощью Rust + Zig)
+
+```bash
+rustup target add aarch64-unknown-linux-musl
+./openwrt/scripts/build-openwrt.sh aarch64-unknown-linux-musl aarch64_cortex-a53
+```
+
+Готовые пакеты появятся в `openwrt/dist/`.
+
+### Windows (PowerShell + Rust + Zig)
+
+```powershell
+rustup target add aarch64-unknown-linux-musl
+.\openwrt\scripts\build-openwrt.ps1 -ZigBin C:\path\to\zig.exe
+```
+
+### Сборка через OpenWrt SDK / ImageBuilder
+
+В репозитории также есть стандартные OpenWrt feed-манифесты:
+- [`openwrt/rynet/Makefile`](openwrt/rynet/Makefile)
+- [`openwrt/luci-app-rynet/Makefile`](openwrt/luci-app-rynet/Makefile)
+
+### Тесты ядра
+
+```bash
+cd core
+cargo test -p rv-rules -p rv-openwrt
+cargo test -p rv-core --lib sniff
+```
+
+---
+
+## Структура репозитория
+
+| Путь | Описание |
+| :--- | :--- |
+| [`core/`](core) | Общее Rust-ядро `ryNet` + крейт [`core/rv-openwrt`](core/rv-openwrt) (`rynetd`) |
+| [`openwrt/rynet/`](openwrt/rynet) | Системный пакет OpenWrt (`procd` init, UCI-конфиг, hotplug, cron-обновление подписок) |
+| [`openwrt/luci-app-rynet/`](openwrt/luci-app-rynet) | Веб-интерфейс LuCI 24.10 (JS + `rpcd-mod-ucode` backend) |
+| [`openwrt/scripts/`](openwrt/scripts) | Скрипты кросс-сборки (`build-openwrt.sh`, `build-openwrt.ps1`) и упаковщик `.ipk` (`pack-ipk.py`) |
+
+---
+
+## Лицензия
+
+Проект распространяется под лицензией **[GPL-3.0-or-later](LICENSE)** на базе исходного кода [ryNet](https://rynet.app/). Сторонние компоненты сохраняют свои оригинальные лицензии.

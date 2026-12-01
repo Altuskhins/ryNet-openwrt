@@ -1,0 +1,720 @@
+'use strict';
+
+import { cursor } from 'uci';
+import { open, popen, access, stat, mkdir, unlink, readfile, writefile } from 'fs';
+
+const PROG = '/usr/bin/rynetd';
+const SUBS_DIR = '/etc/rynet/subs';
+const CUSTOM_RULES = '/etc/rynet/custom_rules.txt';
+const CONTROL_SOCK = '/var/run/rynet/control.sock';
+const RUNTIME_JSON = '/var/run/rynet/runtime.json';
+
+function sh(s) {
+	return `'${replace('' + (s ?? ''), "'", "'\\''")}'`;
+}
+
+function runCmd(cmd) {
+	const p = popen(cmd);
+	if (!p) return { code: -1, out: '' };
+	const out = p.read('all') || '';
+	const code = p.close();
+	return { code, out };
+}
+
+function parseJsonSafe(s, def) {
+	if (!s || !length(trim(s))) return def;
+	try { return json(s); } catch (e) { return def; }
+}
+
+function validId(id) {
+	return type(id) === 'string' && length(id) > 0 && length(id) <= 64 && match(id, /^[a-zA-Z0-9_-]+$/);
+}
+
+function getStorageInfo() {
+	const out = { overlay_total_kb: 0, overlay_avail_kb: 0, overlay_used_pct: 0, tmp_avail_kb: 0 };
+	const r1 = runCmd('df -k /overlay 2>/dev/null | tail -n 1');
+	const parts1 = filter(split(trim(r1.out), /\s+/), x => length(x) > 0);
+	if (length(parts1) >= 5) {
+		out.overlay_total_kb = int(parts1[1]) || 0;
+		out.overlay_avail_kb = int(parts1[3]) || 0;
+		out.overlay_used_pct = int(replace(parts1[4], '%', '')) || 0;
+	}
+	const r2 = runCmd('df -k /tmp 2>/dev/null | tail -n 1');
+	const parts2 = filter(split(trim(r2.out), /\s+/), x => length(x) > 0);
+	if (length(parts2) >= 4) {
+		out.tmp_avail_kb = int(parts2[3]) || 0;
+	}
+	return out;
+}
+
+function syncCron() {
+	const uci = cursor();
+	uci.load('rynet');
+	let need = false;
+	uci.foreach('rynet', 'subscription', s => {
+		if (s.enabled !== '0' && (int(s.update_interval || '0') || 0) > 0) need = true;
+	});
+	const cronFile = '/etc/crontabs/root';
+	const cur = readfile(cronFile) || '';
+	const lines = filter(split(cur, '\n'), l => index(l, '/usr/share/rynet/sub-update.uc') === -1 && length(trim(l)) > 0);
+	if (need) {
+		push(lines, '15 * * * * /usr/bin/ucode /usr/share/rynet/sub-update.uc >/dev/null 2>&1');
+	}
+	writefile(cronFile, join('\n', lines) + (length(lines) ? '\n' : ''));
+	runCmd('/etc/init.d/cron reload >/dev/null 2>&1 || true');
+}
+
+function readMain() {
+	const uci = cursor();
+	uci.load('rynet');
+	return uci.get_all('rynet', 'main') || {};
+}
+
+const methods = {
+	status: {
+		call: function() {
+			const main = readMain();
+			const storage = getStorageInfo();
+			let st = {
+				running: false,
+				enabled: main.enabled === '1',
+				active_sub: main.active_sub || '',
+				active_server: main.active_server || '',
+				scope: main.scope || 'selective',
+				routing_mode: main.routing_mode || 'direct',
+				include_router: main.include_router === '1',
+				sni_enabled: main.sni_enabled !== '0',
+				quic_mode: main.quic_mode || 'sniff',
+				socks_enabled: main.socks_enabled === '1',
+				socks_port: int(main.socks_port || '10808') || 10808,
+				nft_active: runCmd('nft list table inet rynet >/dev/null 2>&1').code === 0,
+				zapret_present: access('/etc/init.d/zapret2') ? true : false,
+				storage: storage
+			};
+			if (access(CONTROL_SOCK)) {
+				const r = runCmd(`${PROG} ctl status 2>/dev/null`);
+				const d = parseJsonSafe(r.out, null);
+				if (d && d.running) {
+					for (let k in d) st[k] = d[k];
+					st.enabled = main.enabled === '1';
+					st.nft_active = runCmd('nft list table inet rynet >/dev/null 2>&1').code === 0;
+					st.zapret_present = access('/etc/init.d/zapret2') ? true : false;
+					st.storage = storage;
+				}
+			}
+			return st;
+		}
+	},
+
+	serviceAction: {
+		args: { action: 'string', enabled: 'string' },
+		call: function(req) {
+			const act = req.args?.action || '';
+			if (!match(act, /^(start|stop|restart|reload)$/)) {
+				return { error: 'Invalid action' };
+			}
+			const uci = cursor();
+			uci.load('rynet');
+			if (req.args?.enabled === '0' || req.args?.enabled === '1') {
+				uci.set('rynet', 'main', 'enabled', req.args.enabled);
+				uci.commit('rynet');
+			} else if (act === 'start') {
+				uci.set('rynet', 'main', 'enabled', '1');
+				uci.commit('rynet');
+			} else if (act === 'stop') {
+				uci.set('rynet', 'main', 'enabled', '0');
+				uci.commit('rynet');
+			}
+			const r = runCmd(`/etc/init.d/rynet ${act} 2>&1`);
+			return { ok: r.code === 0, code: r.code, output: r.out };
+		}
+	},
+
+	listSubs: {
+		call: function() {
+			const uci = cursor();
+			uci.load('rynet');
+			const subs = [];
+			uci.foreach('rynet', 'subscription', s => {
+				const id = s['.name'];
+				const f = `${SUBS_DIR}/${id}.txt`;
+				push(subs, {
+					id: id,
+					name: s.name || '',
+					url: s.url || '',
+					enabled: s.enabled !== '0',
+					via_proxy: s.via_proxy === '1',
+					client_override: s.client_override || '',
+					update_interval: int(s.update_interval || '0') || 0,
+					upload: int(s.upload || '0') || 0,
+					download: int(s.download || '0') || 0,
+					total: int(s.total || '0') || 0,
+					expire: int(s.expire || '0') || 0,
+					updated: int(s.updated || '0') || 0,
+					announce: s.announce || '',
+					server_count: int(s.server_count || '0') || 0,
+					has_body: access(f) ? true : false
+				});
+			});
+			const localFile = `${SUBS_DIR}/local.txt`;
+			let localCount = 0;
+			if (access(localFile)) {
+				const r = runCmd(`${PROG} sub parse ${sh(localFile)} 2>/dev/null`);
+				const arr = parseJsonSafe(r.out, []);
+				localCount = length(filter(arr, x => !x.placeholder));
+			}
+			return { subs: subs, local_count: localCount };
+		}
+	},
+
+	addSub: {
+		args: { url: 'string', name: 'string', client_override: 'string', update_interval: 'string', via_proxy: 'string' },
+		call: function(req) {
+			const url = trim(req.args?.url || '');
+			if (!match(url, /^https?:\/\/\S+$/i)) {
+				return { error: 'Укажите корректную ссылку https:// или http://' };
+			}
+			mkdir(SUBS_DIR, 0o700);
+			const id = 'sub_' + sprintf('%x%04x', time(), (int(readfile('/proc/uptime') || '1') * 131) & 0xffff);
+			const main = readMain();
+			const client = trim(req.args?.client_override || '') || main.sub_client || 'rynet';
+			const sendHwid = (main.send_hwid === '0') ? '0' : '1';
+			const hwidArg = main.hwid ? `--hwid ${sh(main.hwid)}` : '';
+			const viaArg = (req.args?.via_proxy === '1' && access(RUNTIME_JSON)) ? `--via-runtime ${sh(RUNTIME_JSON)}` : '';
+			const outFile = `${SUBS_DIR}/${id}.txt`;
+			const routFile = `${SUBS_DIR}/${id}.routing.json`;
+
+			const r = runCmd(`${PROG} sub fetch --url ${sh(url)} --out ${sh(outFile)} --routing-out ${sh(routFile)} --client ${sh(client)} --send-hwid ${sendHwid} ${hwidArg} ${viaArg} 2>&1`);
+			const meta = parseJsonSafe(r.out, null);
+			if (r.code !== 0 || !meta || meta.error) {
+				unlink(outFile);
+				return { error: (meta && meta.error) ? meta.error : (trim(r.out) || 'Не удалось загрузить подписку') };
+			}
+
+			const uci = cursor();
+			uci.load('rynet');
+			uci.set('rynet', id, 'subscription');
+			uci.set('rynet', id, 'name', trim(req.args?.name || '') || meta.title || '');
+			uci.set('rynet', id, 'url', meta.url || url);
+			uci.set('rynet', id, 'enabled', '1');
+			uci.set('rynet', id, 'via_proxy', req.args?.via_proxy === '1' ? '1' : '0');
+			uci.set('rynet', id, 'client_override', trim(req.args?.client_override || ''));
+			uci.set('rynet', id, 'update_interval', '' + (int(req.args?.update_interval || '24') || 0));
+			uci.set('rynet', id, 'upload', '' + (meta.upload || 0));
+			uci.set('rynet', id, 'download', '' + (meta.download || 0));
+			uci.set('rynet', id, 'total', '' + (meta.total || 0));
+			uci.set('rynet', id, 'expire', '' + (meta.expire || 0));
+			uci.set('rynet', id, 'updated', '' + (meta.updated || time()));
+			uci.set('rynet', id, 'announce', meta.announce || '');
+			uci.set('rynet', id, 'server_count', '' + (meta.server_count || 0));
+
+			// If no active subscription yet, auto-select the newly added one
+			if (!uci.get('rynet', 'main', 'active_sub')) {
+				const pr = runCmd(`${PROG} sub parse ${sh(outFile)} 2>/dev/null`);
+				const list = parseJsonSafe(pr.out, []);
+				const first = filter(list, x => !x.placeholder && x.supported)[0];
+				if (first) {
+					uci.set('rynet', 'main', 'active_sub', id);
+					uci.set('rynet', 'main', 'active_server', first.remarks || '');
+				}
+			}
+			uci.commit('rynet');
+			syncCron();
+			return { ok: true, id: id, meta: meta };
+		}
+	},
+
+	fetchSub: {
+		args: { id: 'string' },
+		call: function(req) {
+			const id = req.args?.id || '';
+			if (!validId(id)) return { error: 'Invalid subscription id' };
+			const uci = cursor();
+			uci.load('rynet');
+			const s = uci.get_all('rynet', id);
+			if (!s || !s.url) return { error: 'Подписка не найдена' };
+			const main = uci.get_all('rynet', 'main') || {};
+			const client = s.client_override || main.sub_client || 'rynet';
+			const sendHwid = (main.send_hwid === '0') ? '0' : '1';
+			const hwidArg = main.hwid ? `--hwid ${sh(main.hwid)}` : '';
+			const viaArg = (s.via_proxy === '1' && access(RUNTIME_JSON)) ? `--via-runtime ${sh(RUNTIME_JSON)}` : '';
+			const outFile = `${SUBS_DIR}/${id}.txt`;
+			const routFile = `${SUBS_DIR}/${id}.routing.json`;
+
+			const r = runCmd(`${PROG} sub fetch --url ${sh(s.url)} --out ${sh(outFile)} --routing-out ${sh(routFile)} --client ${sh(client)} --send-hwid ${sendHwid} ${hwidArg} ${viaArg} 2>&1`);
+			const meta = parseJsonSafe(r.out, null);
+			if (r.code !== 0 || !meta || meta.error) {
+				return { error: (meta && meta.error) ? meta.error : (trim(r.out) || 'Ошибка обновления подписки') };
+			}
+			if (meta.url && meta.url !== s.url) uci.set('rynet', id, 'url', meta.url);
+			if (meta.title && !s.name) uci.set('rynet', id, 'name', meta.title);
+			uci.set('rynet', id, 'upload', '' + (meta.upload || 0));
+			uci.set('rynet', id, 'download', '' + (meta.download || 0));
+			uci.set('rynet', id, 'total', '' + (meta.total || 0));
+			uci.set('rynet', id, 'expire', '' + (meta.expire || 0));
+			uci.set('rynet', id, 'updated', '' + (meta.updated || time()));
+			uci.set('rynet', id, 'announce', meta.announce || '');
+			uci.set('rynet', id, 'server_count', '' + (meta.server_count || 0));
+			uci.commit('rynet');
+			if (main.active_sub === id && main.enabled === '1') {
+				runCmd('/etc/init.d/rynet reload >/dev/null 2>&1');
+			}
+			return { ok: true, meta: meta };
+		}
+	},
+
+	updateSubMeta: {
+		args: { id: 'string', name: 'string', update_interval: 'string', via_proxy: 'string', client_override: 'string' },
+		call: function(req) {
+			const id = req.args?.id || '';
+			if (!validId(id)) return { error: 'Invalid subscription id' };
+			const uci = cursor();
+			uci.load('rynet');
+			if (!uci.get('rynet', id)) return { error: 'Not found' };
+			if (exists(req.args, 'name')) uci.set('rynet', id, 'name', trim(req.args.name));
+			if (exists(req.args, 'update_interval')) uci.set('rynet', id, 'update_interval', '' + (int(req.args.update_interval) || 0));
+			if (exists(req.args, 'via_proxy')) uci.set('rynet', id, 'via_proxy', req.args.via_proxy === '1' ? '1' : '0');
+			if (exists(req.args, 'client_override')) uci.set('rynet', id, 'client_override', trim(req.args.client_override));
+			uci.commit('rynet');
+			syncCron();
+			return { ok: true };
+		}
+	},
+
+	deleteSub: {
+		args: { id: 'string' },
+		call: function(req) {
+			const id = req.args?.id || '';
+			if (!validId(id) || id === 'local') return { error: 'Invalid id' };
+			const uci = cursor();
+			uci.load('rynet');
+			uci.delete('rynet', id);
+			if (uci.get('rynet', 'main', 'active_sub') === id) {
+				uci.set('rynet', 'main', 'active_sub', '');
+				uci.set('rynet', 'main', 'active_server', '');
+			}
+			uci.commit('rynet');
+			unlink(`${SUBS_DIR}/${id}.txt`);
+			unlink(`${SUBS_DIR}/${id}.routing.json`);
+			syncCron();
+			return { ok: true };
+		}
+	},
+
+	getLocalLinks: {
+		call: function() {
+			const f = `${SUBS_DIR}/local.txt`;
+			return { text: readfile(f) || '' };
+		}
+	},
+
+	saveLocalLinks: {
+		args: { text: 'string' },
+		call: function(req) {
+			const text = req.args?.text || '';
+			mkdir(SUBS_DIR, 0o700);
+			const f = `${SUBS_DIR}/local.txt`;
+			writefile(f, text);
+			let count = 0;
+			if (length(trim(text)) > 0) {
+				const r = runCmd(`${PROG} sub parse ${sh(f)} 2>&1`);
+				const arr = parseJsonSafe(r.out, null);
+				if (!arr || type(arr) !== 'array') {
+					return { error: trim(r.out) || 'Не удалось разобрать ссылки' };
+				}
+				count = length(filter(arr, x => !x.placeholder));
+				const uci = cursor();
+				uci.load('rynet');
+				if (!uci.get('rynet', 'main', 'active_sub') && count > 0) {
+					const first = filter(arr, x => !x.placeholder && x.supported)[0];
+					if (first) {
+						uci.set('rynet', 'main', 'active_sub', 'local');
+						uci.set('rynet', 'main', 'active_server', first.remarks || '');
+						uci.commit('rynet');
+					}
+				}
+			}
+			return { ok: true, count: count };
+		}
+	},
+
+	listServers: {
+		args: { sub_id: 'string' },
+		call: function(req) {
+			const uci = cursor();
+			uci.load('rynet');
+			const main = uci.get_all('rynet', 'main') || {};
+			const filterSub = req.args?.sub_id || '';
+			const items = [];
+
+			function addFrom(subId, subName) {
+				if (filterSub && filterSub !== subId) return;
+				const f = `${SUBS_DIR}/${subId}.txt`;
+				if (!access(f)) return;
+				const r = runCmd(`${PROG} sub parse ${sh(f)} 2>/dev/null`);
+				const arr = parseJsonSafe(r.out, []);
+				for (let s in arr) {
+					if (s.placeholder) continue;
+					push(items, {
+						sub_id: subId,
+						sub_name: subName,
+						remarks: s.remarks || '',
+						kind: s.kind || '',
+						supported: !!s.supported,
+						address: s.address || '',
+						port: s.port || 0,
+						active: (main.active_sub === subId && main.active_server === (s.remarks || ''))
+					});
+				}
+			}
+
+			uci.foreach('rynet', 'subscription', s => {
+				addFrom(s['.name'], s.name || s.url || s['.name']);
+			});
+			addFrom('local', 'Свои серверы');
+
+			return {
+				active_sub: main.active_sub || '',
+				active_server: main.active_server || '',
+				servers: items
+			};
+		}
+	},
+
+	selectServer: {
+		args: { sub_id: 'string', server: 'string' },
+		call: function(req) {
+			const subId = req.args?.sub_id || '';
+			const server = req.args?.server || '';
+			if (!validId(subId) || !length(server)) return { error: 'Invalid server selection' };
+			if (!access(`${SUBS_DIR}/${subId}.txt`)) return { error: 'Subscription file not found' };
+			const uci = cursor();
+			uci.load('rynet');
+			uci.set('rynet', 'main', 'active_sub', subId);
+			uci.set('rynet', 'main', 'active_server', server);
+			const enabled = uci.get('rynet', 'main', 'enabled') === '1';
+			uci.commit('rynet');
+			if (enabled) {
+				const r = runCmd('/etc/init.d/rynet reload 2>&1');
+				return { ok: r.code === 0, output: r.out };
+			}
+			return { ok: true };
+		}
+	},
+
+	pingServers: {
+		args: { sub_id: 'string', server: 'string', mode: 'string' },
+		call: function(req) {
+			const subId = req.args?.sub_id || '';
+			if (!validId(subId)) return { error: 'Invalid sub_id' };
+			const f = `${SUBS_DIR}/${subId}.txt`;
+			if (!access(f)) return { error: 'Subscription file missing' };
+			const mode = match(req.args?.mode || '', /^(tcp|proxy|icmp)$/) ? req.args.mode : 'proxy';
+			const srvArg = (req.args?.server && length(req.args.server) > 0) ? `--server ${sh(req.args.server)}` : '';
+			const main = readMain();
+			const mark = (main.bypass_zapret !== '0') ? '0x400002d0' : (main.fwmark_outbound || '0x2d0');
+			const r = runCmd(`${PROG} ping --file ${sh(f)} ${srvArg} --mode ${mode} --timeout 5000 --parallel 8 --mark ${sh(mark)} 2>&1`);
+			const parsed = parseJsonSafe(r.out, null);
+			if (r.code !== 0 || !parsed) {
+				return { error: trim(r.out) || 'Ping failed' };
+			}
+			return { ok: true, results: parsed };
+		}
+	},
+
+	listDevices: {
+		call: function() {
+			const uci = cursor();
+			uci.load('rynet');
+			uci.load('dhcp');
+
+			// Map saved device policies by MAC and IP
+			const saved = [];
+			const byMac = {};
+			const byIp = {};
+			uci.foreach('rynet', 'device', s => {
+				const entry = {
+					id: s['.name'],
+					name: s.name || '',
+					mac: lc(s.mac || ''),
+					ip: s.ip || '',
+					policy: s.policy || 'default',
+					enabled: s.enabled !== '0'
+				};
+				push(saved, entry);
+				if (entry.mac) byMac[entry.mac] = entry;
+				if (entry.ip) byIp[entry.ip] = entry;
+			});
+
+			const hostMap = {};
+			uci.foreach('dhcp', 'host', h => {
+				const name = h.name || '';
+				if (!name) return;
+				const macs = type(h.mac) === 'array' ? h.mac : (h.mac ? [h.mac] : []);
+				for (let m in macs) hostMap[lc(m)] = name;
+			});
+
+			const discovered = {};
+			// 1. /tmp/dhcp.leases
+			const leases = readfile('/tmp/dhcp.leases') || '';
+			for (let line in split(leases, '\n')) {
+				const p = filter(split(trim(line), /\s+/), x => length(x) > 0);
+				if (length(p) < 4) continue;
+				const mac = lc(p[1]);
+				const ip = p[2];
+				const host = (p[3] && p[3] !== '*') ? p[3] : (hostMap[mac] || '');
+				discovered[mac] = { mac: mac, ip: ip, hostname: host, state: 'LEASE', online: false };
+			}
+
+			// 2. ip neigh show (ARP/NDP)
+			const nr = runCmd('ip -4 neigh show 2>/dev/null');
+			for (let line in split(nr.out, '\n')) {
+				const m = match(line, /^(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]+)\s+(\S+)/);
+				if (!m) continue;
+				const ip = m[1], dev = m[2], mac = lc(m[3]), state = m[4];
+				if (dev === 'pppoe-wan' || dev === 'wan') continue;
+				const online = (state === 'REACHABLE' || state === 'DELAY' || state === 'PROBE');
+				if (discovered[mac]) {
+					discovered[mac].ip = ip;
+					discovered[mac].state = state;
+					discovered[mac].online = online;
+					if (!discovered[mac].hostname && hostMap[mac]) discovered[mac].hostname = hostMap[mac];
+				} else {
+					discovered[mac] = { mac: mac, ip: ip, hostname: hostMap[mac] || '', state: state, online: online };
+				}
+			}
+
+			const devices = [];
+			const seenIds = {};
+			for (let mac in discovered) {
+				const d = discovered[mac];
+				const pol = byMac[mac] || byIp[d.ip] || null;
+				if (pol) seenIds[pol.id] = true;
+				push(devices, {
+					id: pol ? pol.id : '',
+					name: (pol && pol.name) ? pol.name : (d.hostname || d.ip || mac),
+					hostname: d.hostname || '',
+					mac: mac,
+					ip: d.ip || '',
+					online: d.online,
+					state: d.state,
+					policy: (pol && pol.enabled) ? pol.policy : 'default',
+					custom: false
+				});
+			}
+
+			// Include saved custom devices/subnets not currently in DHCP/ARP
+			for (let s in saved) {
+				if (seenIds[s.id]) continue;
+				push(devices, {
+					id: s.id,
+					name: s.name || s.ip || s.mac,
+					hostname: '',
+					mac: s.mac,
+					ip: s.ip,
+					online: false,
+					state: 'STATIC',
+					policy: s.enabled ? s.policy : 'default',
+					custom: true
+				});
+			}
+
+			return { devices: devices };
+		}
+	},
+
+	saveDevices: {
+		args: { devices: [] },
+		call: function(req) {
+			const list = req.args?.devices || [];
+			const uci = cursor();
+			uci.load('rynet');
+			const old = [];
+			uci.foreach('rynet', 'device', s => push(old, s['.name']));
+			for (let id in old) uci.delete('rynet', id);
+
+			let idx = 0;
+			for (let d in list) {
+				const pol = d.policy || 'default';
+				if (pol === 'default') continue;
+				if (!match(pol, /^(proxy_all|selective|direct)$/)) continue;
+				const mac = lc(trim(d.mac || ''));
+				const ip = trim(d.ip || '');
+				if (!length(mac) && !length(ip)) continue;
+				idx++;
+				const sid = 'dev_' + idx;
+				uci.set('rynet', sid, 'device');
+				uci.set('rynet', sid, 'name', trim(d.name || ''));
+				uci.set('rynet', sid, 'mac', mac);
+				uci.set('rynet', sid, 'ip', ip);
+				uci.set('rynet', sid, 'policy', pol);
+				uci.set('rynet', sid, 'enabled', '1');
+			}
+			const enabled = uci.get('rynet', 'main', 'enabled') === '1';
+			uci.commit('rynet');
+			if (enabled) {
+				const r = runCmd('/etc/init.d/rynet reload 2>&1');
+				return { ok: r.code === 0, output: r.out };
+			}
+			return { ok: true };
+		}
+	},
+
+	saveRouting: {
+		args: {
+			scope: '',
+			routing_mode: '',
+			include_router: '',
+			sni_enabled: '',
+			sni_ports: '',
+			quic_mode: '',
+			sni_override_dest: '',
+			dnsmasq_nftset: '',
+			proxy_domains: [],
+			proxy_subnets: [],
+			direct_domains: [],
+			direct_subnets: [],
+			remote_domain_lists: [],
+			remote_subnet_lists: [],
+			custom_rules: ''
+		},
+		call: function(req) {
+			const a = req.args || {};
+			const uci = cursor();
+			uci.load('rynet');
+			if (a.scope && match(a.scope, /^(selective|devices_only|all_lan)$/)) uci.set('rynet', 'main', 'scope', a.scope);
+			if (a.routing_mode && match(a.routing_mode, /^(direct|subscription|smart|global|custom)$/)) uci.set('rynet', 'main', 'routing_mode', a.routing_mode);
+			if (exists(a, 'include_router') && a.include_router != null) uci.set('rynet', 'main', 'include_router', a.include_router === '1' ? '1' : '0');
+			if (exists(a, 'sni_enabled') && a.sni_enabled != null) uci.set('rynet', 'main', 'sni_enabled', a.sni_enabled === '1' ? '1' : '0');
+			if (exists(a, 'sni_ports') && a.sni_ports != null) uci.set('rynet', 'main', 'sni_ports', trim(a.sni_ports) || '80 443');
+			if (a.quic_mode && match(a.quic_mode, /^(sniff|block_matched|off)$/)) uci.set('rynet', 'main', 'quic_mode', a.quic_mode);
+			if (exists(a, 'sni_override_dest') && a.sni_override_dest != null) uci.set('rynet', 'main', 'sni_override_dest', a.sni_override_dest === '1' ? '1' : '0');
+			if (exists(a, 'dnsmasq_nftset') && a.dnsmasq_nftset != null) uci.set('rynet', 'main', 'dnsmasq_nftset', a.dnsmasq_nftset === '1' ? '1' : '0');
+
+			if (!uci.get('rynet', 'rules')) uci.set('rynet', 'rules', 'routing');
+			function setList(opt, key) {
+				if (!exists(a, key) || a[key] == null) return;
+				const arr = a[key];
+				const clean = filter(map(arr, x => trim('' + x)), x => length(x) > 0);
+				if (length(clean) > 0) uci.set('rynet', 'rules', opt, clean);
+				else uci.delete('rynet', 'rules', opt);
+			}
+			setList('proxy_domains', 'proxy_domains');
+			setList('proxy_subnets', 'proxy_subnets');
+			setList('direct_domains', 'direct_domains');
+			setList('direct_subnets', 'direct_subnets');
+			setList('remote_domain_lists', 'remote_domain_lists');
+			setList('remote_subnet_lists', 'remote_subnet_lists');
+
+			if (exists(a, 'custom_rules') && a.custom_rules != null) {
+				mkdir('/etc/rynet', 0o700);
+				writefile(CUSTOM_RULES, a.custom_rules);
+			}
+
+			const enabled = uci.get('rynet', 'main', 'enabled') === '1';
+			uci.commit('rynet');
+			if (enabled) {
+				const r = runCmd('/etc/init.d/rynet reload 2>&1');
+				return { ok: r.code === 0, output: r.out };
+			}
+			return { ok: true };
+		}
+	},
+
+	getCustomRules: {
+		call: function() {
+			return { text: readfile(CUSTOM_RULES) || '' };
+		}
+	},
+
+	saveCustomRules: {
+		args: { text: 'string' },
+		call: function(req) {
+			mkdir('/etc/rynet', 0o700);
+			writefile(CUSTOM_RULES, req.args?.text || '');
+			const main = readMain();
+			if (main.enabled === '1') {
+				runCmd('/etc/init.d/rynet reload >/dev/null 2>&1');
+			}
+			return { ok: true };
+		}
+	},
+
+	saveSettings: {
+		args: { settings: {} },
+		call: function(req) {
+			const s = req.args?.settings || {};
+			const allowed = [
+				'lan_ifaces', 'tproxy_proxy_port', 'tproxy_rules_port', 'fwmark_tproxy',
+				'fwmark_outbound', 'fwmark_direct', 'bypass_zapret', 'route_table',
+				'ipv4_only', 'socks_enabled', 'socks_listen', 'socks_port', 'server_dns',
+				'fragment', 'fragment_length', 'fragment_interval', 'send_hwid', 'hwid',
+				'sub_client', 'log_level', 'chain_sub', 'chain_server'
+			];
+			const uci = cursor();
+			uci.load('rynet');
+			for (let k in allowed) {
+				if (exists(s, k) && s[k] != null) {
+					uci.set('rynet', 'main', k, '' + s[k]);
+				}
+			}
+			const enabled = uci.get('rynet', 'main', 'enabled') === '1';
+			uci.commit('rynet');
+			if (enabled) {
+				const r = runCmd('/etc/init.d/rynet restart 2>&1');
+				return { ok: r.code === 0, output: r.out };
+			}
+			return { ok: true };
+		}
+	},
+
+	updateGeo: {
+		args: { via_proxy: 'string' },
+		call: function(req) {
+			mkdir('/tmp/rynet/geo', 0o755);
+			runCmd('ucode /usr/share/rynet/uci2json.uc > /tmp/rynet/geo_input.json 2>/dev/null');
+			const via = (req.args?.via_proxy === '1') ? '--via-proxy' : '';
+			const r = runCmd(`${PROG} geo --config /tmp/rynet/geo_input.json ${via} 2>&1`);
+			const parsed = parseJsonSafe(r.out, null);
+			const main = readMain();
+			if (r.code === 0 && main.enabled === '1') {
+				runCmd('/etc/init.d/rynet reload >/dev/null 2>&1');
+			}
+			return parsed || { error: trim(r.out) || 'Geo update failed' };
+		}
+	},
+
+	inspectRouting: {
+		call: function() {
+			mkdir('/tmp/rynet', 0o755);
+			runCmd('ucode /usr/share/rynet/uci2json.uc > /tmp/rynet/inspect_input.json 2>/dev/null');
+			const r = runCmd(`${PROG} inspect --config /tmp/rynet/inspect_input.json 2>&1`);
+			const parsed = parseJsonSafe(r.out, null);
+			return parsed || { error: trim(r.out) || 'Inspect failed' };
+		}
+	},
+
+	getLogs: {
+		args: { kind: '', limit: 0 },
+		call: function(req) {
+			const kind = (req.args?.kind === 'logs') ? 'logs' : 'decisions';
+			const limit = int(req.args?.limit || 100) || 100;
+			if (!access(CONTROL_SOCK)) {
+				return kind === 'logs' ? { logs: [] } : { decisions: [] };
+			}
+			const r = runCmd(`${PROG} ctl ${kind} ${limit} 2>/dev/null`);
+			return parseJsonSafe(r.out, kind === 'logs' ? { logs: [] } : { decisions: [] });
+		}
+	},
+
+	clearLogs: {
+		call: function() {
+			if (access(CONTROL_SOCK)) {
+				runCmd(`${PROG} ctl clear_logs >/dev/null 2>&1`);
+			}
+			return { ok: true };
+		}
+	}
+};
+
+return { 'luci.rynet': methods };

@@ -1,0 +1,377 @@
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const INBOUND_TPROXY_PROXY: &str = "tproxy-proxy";
+pub const INBOUND_TPROXY_RULES: &str = "tproxy-rules";
+pub const INBOUND_SOCKS: &str = "socks";
+
+pub const DEFAULT_GEO_DIR: &str = "/tmp/rynet/geo";
+pub const DEFAULT_SUBS_DIR: &str = "/etc/rynet/subs";
+pub const DEFAULT_CONTROL_SOCK: &str = "/var/run/rynet/control.sock";
+pub const DEFAULT_CUSTOM_RULES: &str = "/etc/rynet/custom_rules.txt";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicePolicy {
+    pub name: String,
+    pub mac: String,
+    pub ip: String,
+    /// "proxy_all" | "selective" | "direct" | "default"
+    pub policy: String,
+    pub enabled: bool,
+}
+
+impl Default for DevicePolicy {
+    fn default() -> Self {
+        Self { name: String::new(), mac: String::new(), ip: String::new(), policy: "default".into(), enabled: true }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// "selective" | "devices_only" | "all_lan"
+    pub scope: String,
+    pub include_router: bool,
+    /// "direct" | "subscription" | "smart" | "global" | "custom"
+    pub routing_mode: String,
+    pub active_sub: String,
+    pub active_server: String,
+    pub sub_file: String,
+    pub sub_routing_file: String,
+    pub chain_sub_file: String,
+    pub chain_server: String,
+    pub lan_ifaces: Vec<String>,
+    pub tproxy_proxy_port: u16,
+    pub tproxy_rules_port: u16,
+    pub fwmark_tproxy: u32,
+    pub fwmark_outbound: u32,
+    pub fwmark_direct: u32,
+    pub bypass_zapret: bool,
+    pub route_table: u32,
+    pub sni_enabled: bool,
+    pub sni_ports: Vec<u16>,
+    /// "sniff" | "block_matched" | "off"
+    pub quic_mode: String,
+    pub sni_override_dest: bool,
+    pub dnsmasq_nftset: bool,
+    pub ipv4_only: bool,
+    pub socks_enabled: bool,
+    pub socks_listen: String,
+    pub socks_port: u16,
+    pub server_dns: String,
+    pub fragment: bool,
+    pub fragment_length: String,
+    pub fragment_interval: String,
+    pub log_level: String,
+    pub geo_dir: String,
+    pub control_sock: String,
+    pub custom_rules_file: String,
+    pub proxy_domains: Vec<String>,
+    pub proxy_subnets: Vec<String>,
+    pub direct_domains: Vec<String>,
+    pub direct_subnets: Vec<String>,
+    pub remote_domain_lists: Vec<String>,
+    pub remote_subnet_lists: Vec<String>,
+    pub devices: Vec<DevicePolicy>,
+    pub server_ips: Vec<IpAddr>,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            scope: "selective".into(),
+            include_router: false,
+            routing_mode: "direct".into(),
+            active_sub: String::new(),
+            active_server: String::new(),
+            sub_file: String::new(),
+            sub_routing_file: String::new(),
+            chain_sub_file: String::new(),
+            chain_server: String::new(),
+            lan_ifaces: vec!["br-lan".into()],
+            tproxy_proxy_port: 12345,
+            tproxy_rules_port: 12346,
+            fwmark_tproxy: crate::protect::DEFAULT_TPROXY_MARK,
+            fwmark_outbound: crate::protect::DEFAULT_OUTBOUND_MARK,
+            fwmark_direct: crate::protect::DEFAULT_DIRECT_MARK,
+            bypass_zapret: true,
+            route_table: 105,
+            sni_enabled: true,
+            sni_ports: vec![80, 443],
+            quic_mode: "sniff".into(),
+            sni_override_dest: true,
+            dnsmasq_nftset: false,
+            ipv4_only: false,
+            socks_enabled: false,
+            socks_listen: "127.0.0.1".into(),
+            socks_port: 10808,
+            server_dns: "auto".into(),
+            fragment: false,
+            fragment_length: "100-200".into(),
+            fragment_interval: "10-20".into(),
+            log_level: "info".into(),
+            geo_dir: DEFAULT_GEO_DIR.into(),
+            control_sock: DEFAULT_CONTROL_SOCK.into(),
+            custom_rules_file: DEFAULT_CUSTOM_RULES.into(),
+            proxy_domains: Vec::new(),
+            proxy_subnets: Vec::new(),
+            direct_domains: Vec::new(),
+            direct_subnets: Vec::new(),
+            remote_domain_lists: Vec::new(),
+            remote_subnet_lists: Vec::new(),
+            devices: Vec::new(),
+            server_ips: Vec::new(),
+        }
+    }
+}
+
+impl RuntimeConfig {
+    pub fn effective_outbound_mark(&self) -> u32 {
+        let base = self.fwmark_outbound & crate::protect::BYPASS_MARK_MASK;
+        let base = if base == 0 { crate::protect::DEFAULT_DIRECT_MARK } else { base };
+        if self.bypass_zapret { self.fwmark_outbound | 0x4000_0000 | base } else { self.fwmark_outbound & !0x4000_0000 | base }
+    }
+
+    pub fn effective_direct_mark(&self) -> u32 {
+        let low = self.fwmark_direct & crate::protect::BYPASS_MARK_MASK;
+        if low == 0 { crate::protect::DEFAULT_DIRECT_MARK } else { low }
+    }
+
+    pub fn effective_routing_mode(&self) -> rv_core::engine::RoutingMode {
+        match self.scope.as_str() {
+            "selective" | "devices_only" => rv_core::engine::RoutingMode::Direct,
+            _ => rv_core::engine::RoutingMode::from_name(&self.routing_mode).unwrap_or(rv_core::engine::RoutingMode::Subscription),
+        }
+    }
+
+    pub fn tune_json(&self) -> Value {
+        let mut v = serde_json::json!({
+            "serverDns": self.server_dns,
+        });
+        if self.fragment {
+            v["fragment"] = serde_json::json!({
+                "length": self.fragment_length,
+                "interval": self.fragment_interval,
+            });
+        }
+        if !self.chain_sub_file.is_empty()
+            && !self.chain_server.is_empty()
+            && let Ok(text) = std::fs::read_to_string(&self.chain_sub_file)
+        {
+            v["chain"] = serde_json::json!({
+                "config": text,
+                "profile": self.chain_server,
+            });
+        }
+        v
+    }
+
+    pub fn sub_routing_json(&self) -> Option<Value> {
+        if self.sub_routing_file.is_empty() {
+            return None;
+        }
+        std::fs::read_to_string(&self.sub_routing_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object)
+    }
+
+    /// Translate router-friendly lists + remote lists + optional custom Mihomo rules into rv-rules Mihomo syntax.
+    pub fn build_user_rules(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        // Force-proxy TPROXY port always goes via PROXY (per-device proxy_all + proxy_subnets + dnsmasq nftset)
+        lines.push(format!("INBOUND,{INBOUND_TPROXY_PROXY},PROXY"));
+
+        // Explicit direct domains & subnets take priority over proxy lists
+        for entry in &self.direct_domains {
+            if let Some(rule) = domain_entry_to_mihomo(entry, "DIRECT") {
+                lines.push(rule);
+            }
+        }
+        for entry in &self.direct_subnets {
+            if let Some(rule) = subnet_entry_to_mihomo(entry, "DIRECT") {
+                lines.push(rule);
+            }
+        }
+
+        // Proxy domains (SNI / Host)
+        for entry in &self.proxy_domains {
+            if let Some(rule) = domain_entry_to_mihomo(entry, "PROXY") {
+                lines.push(rule);
+            }
+        }
+
+        // Remote domain lists cached in geo_dir as geosite-<key>.list
+        for url in &self.remote_domain_lists {
+            let u = url.trim();
+            if u.starts_with("https://") || u.starts_with("http://") {
+                let key = rv_rules::mihomo::rule_set_key(u);
+                lines.push(format!("GEOSITE,{key},PROXY"));
+            }
+        }
+
+        // Proxy subnets
+        for entry in &self.proxy_subnets {
+            if let Some(rule) = subnet_entry_to_mihomo(entry, "PROXY") {
+                lines.push(rule);
+            }
+        }
+
+        // Remote subnet lists cached in geo_dir as geoip-<key>.list
+        for url in &self.remote_subnet_lists {
+            let u = url.trim();
+            if u.starts_with("https://") || u.starts_with("http://") {
+                let key = rv_rules::mihomo::rule_set_key(u);
+                lines.push(format!("GEOIP,{key},PROXY"));
+            }
+        }
+
+        // Optional custom raw Mihomo rules file
+        if !self.custom_rules_file.is_empty()
+            && let Ok(custom) = std::fs::read_to_string(&self.custom_rules_file)
+        {
+            for l in custom.lines() {
+                let t = l.trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    lines.push(t.to_string());
+                }
+            }
+        }
+
+        lines.join("\n")
+    }
+
+    pub fn load_profile(&self) -> Result<rv_config::Profile, String> {
+        let text = std::fs::read_to_string(&self.sub_file).map_err(|e| format!("subscription file {}: {e}", self.sub_file))?;
+        let profiles = rv_config::parse_subscription(&text).map_err(|e| format!("parse subscription: {e}"))?;
+        let mut p = if self.active_server.is_empty() {
+            profiles.into_iter().find(|p| !rv_core::describe::is_placeholder(p)).ok_or("no usable server in subscription")?
+        } else {
+            rv_config::find_profile(&profiles, &self.active_server).ok_or_else(|| format!("server {:?} not found", self.active_server))?
+        };
+        let _ = rv_net::bootstrap::configure(&self.server_dns);
+        rv_core::tune::Tune::from_json(&self.tune_json())?.apply(&mut p)?;
+        Ok(p)
+    }
+
+    pub fn geo_path(&self) -> PathBuf {
+        Path::new(&self.geo_dir).to_path_buf()
+    }
+}
+
+pub fn domain_entry_to_mihomo(raw: &str, target: &str) -> Option<String> {
+    let s = raw.split('#').next().unwrap_or("").trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("geosite:") {
+        return (!rest.is_empty()).then(|| format!("GEOSITE,{rest},{target}"));
+    }
+    if let Some(rest) = lower.strip_prefix("full:") {
+        return (!rest.is_empty()).then(|| format!("DOMAIN,{rest},{target}"));
+    }
+    if let Some(rest) = lower.strip_prefix("domain:") {
+        return (!rest.is_empty()).then(|| format!("DOMAIN-SUFFIX,{rest},{target}"));
+    }
+    if let Some(rest) = lower.strip_prefix("keyword:") {
+        return (!rest.is_empty()).then(|| format!("DOMAIN-KEYWORD,{rest},{target}"));
+    }
+    if let Some(rest) = s.strip_prefix("regexp:") {
+        return (!rest.is_empty()).then(|| format!("DOMAIN-REGEX,{rest},{target}"));
+    }
+    let clean = lower.trim_start_matches("*.").trim_start_matches("+.").trim_start_matches('.');
+    if clean.is_empty() || clean.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(format!("DOMAIN-SUFFIX,{clean},{target}"))
+}
+
+pub fn subnet_entry_to_mihomo(raw: &str, target: &str) -> Option<String> {
+    let s = raw.split('#').next().unwrap_or("").trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(code) = lower.strip_prefix("geoip:") {
+        return (!code.is_empty()).then(|| format!("GEOIP,{code},{target}"));
+    }
+    let (ip, prefix) = crate::nft::parse_cidr(s)?;
+    match ip {
+        IpAddr::V4(v4) => Some(format!("IP-CIDR,{v4}/{prefix},{target}")),
+        IpAddr::V6(v6) => Some(format!("IP-CIDR6,{v6}/{prefix},{target}")),
+    }
+}
+
+/// Extract plain domain suffixes suitable for dnsmasq nftset rules.
+pub fn plain_domains_for_dnsmasq(cfg: &RuntimeConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        if out.len() >= 4096 {
+            return;
+        }
+        let s = raw.split('#').next().unwrap_or("").trim().to_ascii_lowercase();
+        let dom = s
+            .strip_prefix("domain:")
+            .or_else(|| s.strip_prefix("full:"))
+            .or_else(|| s.strip_prefix("*."))
+            .or_else(|| s.strip_prefix("+."))
+            .or_else(|| s.strip_prefix('.'))
+            .unwrap_or(&s);
+        if !dom.is_empty()
+            && !dom.contains(':')
+            && dom.len() <= 253
+            && dom.contains('.')
+            && dom.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            && !dom.starts_with('.')
+            && !dom.ends_with('.')
+            && !dom.contains("..")
+            && !out.iter().any(|x| x == dom)
+        {
+            out.push(dom.to_string());
+        }
+    };
+    for d in &cfg.proxy_domains {
+        push(d);
+    }
+    // Also include remote domain lists if already downloaded in geo_dir (capped at 4096 entries to keep dnsmasq light)
+    for url in &cfg.remote_domain_lists {
+        let key = rv_rules::mihomo::rule_set_key(url.trim());
+        let path = cfg.geo_path().join(format!("geosite-{key}.list"));
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                push(line);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_and_subnet_translation() {
+        assert_eq!(domain_entry_to_mihomo("youtube.com", "PROXY").as_deref(), Some("DOMAIN-SUFFIX,youtube.com,PROXY"));
+        assert_eq!(domain_entry_to_mihomo("*.instagram.com # comment", "PROXY").as_deref(), Some("DOMAIN-SUFFIX,instagram.com,PROXY"));
+        assert_eq!(domain_entry_to_mihomo("full:api.openai.com", "PROXY").as_deref(), Some("DOMAIN,api.openai.com,PROXY"));
+        assert_eq!(domain_entry_to_mihomo("keyword:discord", "PROXY").as_deref(), Some("DOMAIN-KEYWORD,discord,PROXY"));
+        assert_eq!(domain_entry_to_mihomo("geosite:youtube", "PROXY").as_deref(), Some("GEOSITE,youtube,PROXY"));
+        assert_eq!(subnet_entry_to_mihomo("1.2.3.4", "PROXY").as_deref(), Some("IP-CIDR,1.2.3.4/32,PROXY"));
+        assert_eq!(subnet_entry_to_mihomo("91.108.56.0/22", "PROXY").as_deref(), Some("IP-CIDR,91.108.56.0/22,PROXY"));
+        assert_eq!(subnet_entry_to_mihomo("2001:67c:4e8::/48", "PROXY").as_deref(), Some("IP-CIDR6,2001:67c:4e8::/48,PROXY"));
+        assert_eq!(subnet_entry_to_mihomo("geoip:telegram", "PROXY").as_deref(), Some("GEOIP,telegram,PROXY"));
+    }
+
+    #[test]
+    fn outbound_mark_zapret_toggle() {
+        let mut c = RuntimeConfig::default();
+        c.bypass_zapret = true;
+        c.fwmark_outbound = 0x2d0;
+        assert_eq!(c.effective_outbound_mark(), 0x4000_02d0);
+        c.bypass_zapret = false;
+        assert_eq!(c.effective_outbound_mark(), 0x0000_02d0);
+    }
+}

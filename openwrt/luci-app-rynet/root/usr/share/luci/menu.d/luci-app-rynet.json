@@ -1,0 +1,52 @@
+{
+	"admin/services/rynet": {
+		"title": "ryNet",
+		"order": 35,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-rynet" ]
+		}
+	},
+	"admin/services/rynet/overview": {
+		"title": "Обзор",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "rynet/overview"
+		}
+	},
+	"admin/services/rynet/subscriptions": {
+		"title": "Подписки и серверы",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "rynet/subscriptions"
+		}
+	},
+	"admin/services/rynet/routing": {
+		"title": "Маршрутизация",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "rynet/routing"
+		}
+	},
+	"admin/services/rynet/devices": {
+		"title": "Устройства",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "rynet/devices"
+		}
+	},
+	"admin/services/rynet/settings": {
+		"title": "Настройки и журнал",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "rynet/settings"
+		}
+	}
+}

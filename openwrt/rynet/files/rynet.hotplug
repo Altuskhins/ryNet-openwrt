@@ -1,0 +1,13 @@
+#!/bin/sh
+
+[ "$ACTION" = "ifup" ] || exit 0
+[ -S /var/run/rynet/control.sock ] || exit 0
+
+case "$INTERFACE" in
+	wan|wan6|pppoe*)
+		/usr/bin/rynetd ctl reset_pools >/dev/null 2>&1 || true
+		if ! nft list table inet rynet >/dev/null 2>&1; then
+			[ -f /tmp/rynet/nftables.nft ] && nft -f /tmp/rynet/nftables.nft >/dev/null 2>&1 || true
+		fi
+		;;
+esac

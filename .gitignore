@@ -1,0 +1,9 @@
+/core/target
+/core/fuzz/target
+/openwrt/.build-wrappers/
+/openwrt/dist/
+*.ipk
+*.pcap
+__pycache__/
+.DS_Store
+Thumbs.db
