@@ -28,12 +28,39 @@ return view.extend({
 		var fragChk = E('input', { 'type': 'checkbox', 'checked': g('fragment', '0') === '1' ? '' : null });
 		var fragLenIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': g('fragment_length', '100-200') });
 		var fragIntIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': g('fragment_interval', '10-20') });
+		var rawSrvDns = g('server_dns', 'auto');
+		var isPresetDns = (rawSrvDns === 'auto' || rawSrvDns === 'cloudflare' || rawSrvDns === 'google' || rawSrvDns === 'system');
+		var srvDnsPreset = isPresetDns ? rawSrvDns : 'custom';
+		var srvDnsCustomVal = isPresetDns ? '' : rawSrvDns.replace(/^custom:/, '');
+
 		var srvDnsSel = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { 'value': 'auto', 'selected': g('server_dns', 'auto') === 'auto' ? '' : null }, 'Авто (DoH → системный)'),
-			E('option', { 'value': 'cloudflare', 'selected': g('server_dns', 'auto') === 'cloudflare' ? '' : null }, 'Cloudflare DoH'),
-			E('option', { 'value': 'google', 'selected': g('server_dns', 'auto') === 'google' ? '' : null }, 'Google DoH'),
-			E('option', { 'value': 'system', 'selected': g('server_dns', 'auto') === 'system' ? '' : null }, 'Системный DNS роутера')
+			E('option', { 'value': 'auto', 'selected': srvDnsPreset === 'auto' ? '' : null }, 'Авто (DoH → системный)'),
+			E('option', { 'value': 'cloudflare', 'selected': srvDnsPreset === 'cloudflare' ? '' : null }, 'Cloudflare DoH'),
+			E('option', { 'value': 'google', 'selected': srvDnsPreset === 'google' ? '' : null }, 'Google DoH'),
+			E('option', { 'value': 'system', 'selected': srvDnsPreset === 'system' ? '' : null }, 'Системный DNS роутера'),
+			E('option', { 'value': 'custom', 'selected': srvDnsPreset === 'custom' ? '' : null }, 'Свой DNS (IP / DoH / DoT)')
 		]);
+		var srvDnsCustomIn = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'value': srvDnsCustomVal,
+			'placeholder': '9.9.9.9, https://dns.quad9.net/dns-query, tls://1.1.1.1'
+		});
+		var srvDnsCustomWrap = E('div', { 'class': 'rynet-row', 'style': srvDnsPreset === 'custom' ? '' : 'display:none' }, [
+			E('div', { 'class': 'rynet-field' }, [
+				E('label', {}, 'Свой DNS для резолва VPN-сервера (через пробел или запятую: IP, tls://, https://)'),
+				srvDnsCustomIn
+			])
+		]);
+		srvDnsSel.addEventListener('change', function() {
+			srvDnsCustomWrap.style.display = (srvDnsSel.value === 'custom') ? '' : 'none';
+		});
+		var customDnsIn = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'value': g('custom_dns', ''),
+			'placeholder': 'Пусто = системный DNS роутера (например: 1.1.1.1 8.8.8.8 или https://dns.google/dns-query)'
+		});
 		var socksChk = E('input', { 'type': 'checkbox', 'checked': g('socks_enabled', '0') === '1' ? '' : null });
 		var socksListenIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': g('socks_listen', '127.0.0.1') });
 		var socksPortIn = E('input', { 'type': 'number', 'class': 'cbi-input-text', 'value': g('socks_port', '10808') });
@@ -75,6 +102,15 @@ return view.extend({
 					chSub = chVal.slice(0, i);
 					chSrv = chVal.slice(i + 2);
 				}
+				var srvDnsVal = srvDnsSel.value;
+				if (srvDnsVal === 'custom') {
+					var rawCustom = srvDnsCustomIn.value.trim();
+					if (!rawCustom) {
+						ui.addNotification(null, E('p', 'Укажите хотя бы один DNS-сервер (IP, tls:// или https://)'), 'danger');
+						return;
+					}
+					srvDnsVal = 'custom:' + rawCustom;
+				}
 				btnSave.disabled = true;
 				api.saveSettings({
 					ipv4_only: ipv4Chk.checked ? '1' : '0',
@@ -82,7 +118,8 @@ return view.extend({
 					fragment: fragChk.checked ? '1' : '0',
 					fragment_length: fragLenIn.value.trim() || '100-200',
 					fragment_interval: fragIntIn.value.trim() || '10-20',
-					server_dns: srvDnsSel.value,
+					server_dns: srvDnsVal,
+					custom_dns: customDnsIn.value.trim(),
 					socks_enabled: socksChk.checked ? '1' : '0',
 					socks_listen: socksListenIn.value.trim() || '127.0.0.1',
 					socks_port: socksPortIn.value || '10808',
@@ -148,6 +185,10 @@ return view.extend({
 					E('div', { 'class': 'rynet-row' }, [
 						E('div', { 'class': 'rynet-field' }, [E('label', {}, 'DNS для резолва VPN-сервера'), srvDnsSel]),
 						E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Уровень лога'), logLvlSel])
+					]),
+					srvDnsCustomWrap,
+					E('div', { 'class': 'rynet-row' }, [
+						E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Свой DNS для трафика / движка (IP, tls://, https:// — опционально)'), customDnsIn])
 					]),
 					E('div', { 'class': 'rynet-row' }, [
 						E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Цепочка (первый хоп перед основным сервером)'), chainSel])

@@ -647,7 +647,7 @@ const methods = {
 			const allowed = [
 				'lan_ifaces', 'tproxy_proxy_port', 'tproxy_rules_port', 'fwmark_tproxy',
 				'fwmark_outbound', 'fwmark_direct', 'bypass_zapret', 'route_table',
-				'ipv4_only', 'socks_enabled', 'socks_listen', 'socks_port', 'server_dns',
+				'ipv4_only', 'socks_enabled', 'socks_listen', 'socks_port', 'server_dns', 'custom_dns',
 				'fragment', 'fragment_length', 'fragment_interval', 'send_hwid', 'hwid',
 				'sub_client', 'log_level', 'chain_sub', 'chain_server'
 			];

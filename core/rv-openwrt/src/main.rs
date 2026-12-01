@@ -29,12 +29,26 @@ fn build_rt() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())
 }
 
+static CUSTOM_SYSTEM_DNS: std::sync::Mutex<Vec<IpAddr>> = std::sync::Mutex::new(Vec::new());
+
+fn effective_system_dns() -> Vec<IpAddr> {
+    let custom = CUSTOM_SYSTEM_DNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if custom.is_empty() { system_dns() } else { custom }
+}
+
 fn build_engine(cfg: &RuntimeConfig, logs: &Arc<LogBuffers>) -> Result<(Rc<Engine>, String), String> {
-    rv_net::set_system_servers(system_dns);
+    let mut sys_dns: Vec<SocketAddr> = cfg.custom_system_dns_addrs();
+    {
+        let mut guard = CUSTOM_SYSTEM_DNS.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = sys_dns.iter().map(SocketAddr::ip).collect();
+    }
+    rv_net::set_system_servers(effective_system_dns);
     let profile = cfg.load_profile()?;
     let protocol = rv_core::describe::kind(&profile);
     let geo = rv_core::geo::load_dir(&cfg.geo_path());
-    let sys_dns: Vec<SocketAddr> = system_dns().into_iter().map(|ip| SocketAddr::new(ip, 53)).collect();
+    if sys_dns.is_empty() {
+        sys_dns = system_dns().into_iter().map(|ip| SocketAddr::new(ip, 53)).collect();
+    }
     let opts = Options {
         user_rules: cfg.build_user_rules(),
         routing: cfg.effective_routing_mode(),
@@ -45,7 +59,7 @@ fn build_engine(cfg: &RuntimeConfig, logs: &Arc<LogBuffers>) -> Result<(Rc<Engin
         log_apps: false,
         sub_routing: cfg.sub_routing_json(),
         on_failing: None,
-        dns: Vec::new(),
+        dns: cfg.custom_dns.clone(),
         background: false,
         sniff_override_dest: cfg.sni_override_dest,
         block_quic_matched: cfg.quic_mode == "block_matched",
@@ -422,6 +436,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         routing: cfg.effective_routing_mode(),
         ipv4_only: cfg.ipv4_only,
         sub_routing: cfg.sub_routing_json(),
+        dns: cfg.custom_dns.clone(),
         sniff_override_dest: cfg.sni_override_dest,
         block_quic_matched: cfg.quic_mode == "block_matched",
         ..Default::default()

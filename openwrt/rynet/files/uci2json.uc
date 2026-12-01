@@ -93,6 +93,7 @@ const out = {
 	socks_listen: main.socks_listen || '127.0.0.1',
 	socks_port: asInt(main.socks_port, 10808),
 	server_dns: main.server_dns || 'auto',
+	custom_dns: splitWords(main.custom_dns || ''),
 	fragment: asBool(main.fragment, false),
 	fragment_length: main.fragment_length || '100-200',
 	fragment_interval: main.fragment_interval || '10-20',

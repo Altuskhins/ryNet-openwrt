@@ -63,6 +63,7 @@ pub struct RuntimeConfig {
     pub socks_listen: String,
     pub socks_port: u16,
     pub server_dns: String,
+    pub custom_dns: Vec<String>,
     pub fragment: bool,
     pub fragment_length: String,
     pub fragment_interval: String,
@@ -110,6 +111,7 @@ impl Default for RuntimeConfig {
             socks_listen: "127.0.0.1".into(),
             socks_port: 10808,
             server_dns: "auto".into(),
+            custom_dns: Vec::new(),
             fragment: false,
             fragment_length: "100-200".into(),
             fragment_interval: "10-20".into(),
@@ -148,9 +150,42 @@ impl RuntimeConfig {
         }
     }
 
+    pub fn normalized_server_dns(&self) -> String {
+        let s = self.server_dns.trim();
+        if s.is_empty() {
+            return "auto".into();
+        }
+        match s {
+            "auto" | "cloudflare" | "google" | "system" => s.to_string(),
+            _ if s.starts_with("custom:") => s.to_string(),
+            _ => format!("custom:{s}"),
+        }
+    }
+
+    pub fn custom_system_dns_addrs(&self) -> Vec<std::net::SocketAddr> {
+        let mut out = Vec::new();
+        for raw in &self.custom_dns {
+            let s = raw.trim();
+            if s.is_empty() || s.contains("://") {
+                continue;
+            }
+            if let Ok(sa) = s.parse::<std::net::SocketAddr>() {
+                if !out.contains(&sa) {
+                    out.push(sa);
+                }
+            } else if let Ok(ip) = s.trim_matches(['[', ']']).parse::<IpAddr>() {
+                let sa = std::net::SocketAddr::new(ip, 53);
+                if !out.contains(&sa) {
+                    out.push(sa);
+                }
+            }
+        }
+        out
+    }
+
     pub fn tune_json(&self) -> Value {
         let mut v = serde_json::json!({
-            "serverDns": self.server_dns,
+            "serverDns": self.normalized_server_dns(),
         });
         if self.fragment {
             v["fragment"] = serde_json::json!({
@@ -250,7 +285,11 @@ impl RuntimeConfig {
         } else {
             rv_config::find_profile(&profiles, &self.active_server).ok_or_else(|| format!("server {:?} not found", self.active_server))?
         };
-        let _ = rv_net::bootstrap::configure(&self.server_dns);
+        let dns_cfg = self.normalized_server_dns();
+        if let Err(e) = rv_net::bootstrap::configure(&dns_cfg) {
+            tracing::warn!("invalid server_dns {dns_cfg:?}: {e}; falling back to auto");
+            let _ = rv_net::bootstrap::configure("auto");
+        }
         rv_core::tune::Tune::from_json(&self.tune_json())?.apply(&mut p)?;
         Ok(p)
     }
@@ -373,5 +412,17 @@ mod tests {
         assert_eq!(c.effective_outbound_mark(), 0x4000_02d0);
         c.bypass_zapret = false;
         assert_eq!(c.effective_outbound_mark(), 0x0000_02d0);
+    }
+
+    #[test]
+    fn normalizes_custom_server_and_engine_dns() {
+        let mut cfg = RuntimeConfig::default();
+        assert_eq!(cfg.normalized_server_dns(), "auto");
+        cfg.server_dns = "9.9.9.9, https://dns.quad9.net/dns-query".into();
+        assert_eq!(cfg.normalized_server_dns(), "custom:9.9.9.9, https://dns.quad9.net/dns-query");
+        assert!(rv_net::bootstrap::configure(&cfg.normalized_server_dns()).is_ok());
+        cfg.custom_dns = vec!["1.1.1.1".into(), "9.9.9.9:5353".into(), "https://dns.google/dns-query".into()];
+        let addrs = cfg.custom_system_dns_addrs();
+        assert_eq!(addrs, vec!["1.1.1.1:53".parse().unwrap(), "9.9.9.9:5353".parse().unwrap()]);
     }
 }

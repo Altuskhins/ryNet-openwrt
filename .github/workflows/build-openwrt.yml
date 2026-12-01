@@ -6,6 +6,12 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag to publish a GitHub Release (e.g. v0.1.1). Leave empty for test build only.'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -60,6 +66,9 @@ jobs:
         run: |
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}-1"
+          elif [[ "${{ github.event.inputs.release_tag }}" != "" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            VER="${TAG#v}-1"
           else
             VER="0.1.0-1"
           fi
@@ -85,7 +94,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -95,9 +104,19 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: dist
         run: sha256sum *.ipk > SHA256SUMS.txt
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${{ github.event.inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/*.ipk
             dist/SHA256SUMS.txt
