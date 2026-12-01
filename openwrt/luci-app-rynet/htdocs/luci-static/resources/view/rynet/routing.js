@@ -61,24 +61,32 @@ return view.extend({
 
 		function updateScopeUI() {
 			Object.keys(scopeCards).forEach(function(k) {
-				scopeCards[k].className = 'rynet-scope-opt' + (k === uiMode ? ' is-selected' : '');
+				var active = (k === uiMode);
+				scopeCards[k].el.className = 'rynet-scope-opt' + (active ? ' is-selected' : '');
+				scopeCards[k].badge.textContent = active ? '✓ Выбран' : '';
+				scopeCards[k].badge.style.display = active ? '' : 'none';
 			});
 			routingModeWrap.style.display = (uiMode === 'all_lan') ? '' : 'none';
 		}
 
 		function makeScopeCard(id, title, desc) {
+			var badge = E('span', { 'class': 'rynet-badge rynet-badge-proxy', 'style': 'display:none;flex-shrink:0' }, '');
+			var head = E('div', { 'class': 'rynet-scope-head' }, [
+				E('strong', {}, title),
+				badge
+			]);
 			var el = E('div', {
 				'class': 'rynet-scope-opt',
 				'click': function() { uiMode = id; updateScopeUI(); }
-			}, [E('strong', {}, title), E('span', {}, desc)]);
-			scopeCards[id] = el;
+			}, [head, E('span', {}, desc)]);
+			scopeCards[id] = { el: el, badge: badge };
 			return el;
 		}
 
 		var routerChk = E('input', { 'type': 'checkbox', 'checked': includeRouter ? '' : null });
 		var sniChk = E('input', { 'type': 'checkbox', 'checked': sniEnabled ? '' : null });
 		var sniPortsIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': sniPorts, 'style': 'width:150px', 'placeholder': '80 443' });
-		var quicSel = E('select', { 'class': 'cbi-input-select' }, [
+		var quicSel = E('select', { 'class': 'cbi-input-select', 'style': 'flex:1 1 220px;max-width:100%' }, [
 			E('option', { 'value': 'sniff', 'selected': quicMode === 'sniff' ? '' : null }, 'Сниффинг QUIC SNI (проксировать совпавшие)'),
 			E('option', { 'value': 'block_matched', 'selected': quicMode === 'block_matched' ? '' : null }, 'Блокировать QUIC для VPN-доменов (откат на TCP)'),
 			E('option', { 'value': 'off', 'selected': quicMode === 'off' ? '' : null }, 'Выкл (не перехватывать UDP 443)')
@@ -178,17 +186,18 @@ return view.extend({
 			}
 		}, 'Сохранить и применить');
 
+		var scopeCardNodes = [
+			makeScopeCard('selective', 'Выборочный (Подсети + SNI)', 'В VPN идут только указанные ниже подсети и SNI-домены. Остальной трафик остаётся напрямую в ядре.'),
+			makeScopeCard('smart_ru', 'Зарубежка → VPN, Россия → напрямую', 'В одну кнопку: вся зарубежка идёт через VPN, а РФ-подсети (geoip:ru), .ru/.рф, банки, Яндекс, ВК и торренты — напрямую. Базы RU автозагружаются в /tmp.'),
+			makeScopeCard('devices_only', 'Только выбранные устройства', 'Роутер и обычные клиенты не перехватываются. VPN работает только для устройств из вкладки «Устройства».'),
+			makeScopeCard('all_lan', 'Весь LAN-трафик (Подписка / Global)', 'Весь трафик сети идёт через движок ryNet по правилам подписки или в глобальном режиме, кроме исключённых устройств.')
+		];
 		updateScopeUI();
 
 		return E('div', { 'class': 'rynet-wrap' }, [
 			E('div', { 'class': 'rynet-card' }, [
 				E('div', { 'class': 'rynet-card-title' }, 'Режим охвата трафика'),
-				E('div', { 'class': 'rynet-scope-grid' }, [
-					makeScopeCard('selective', 'Выборочный (Подсети + SNI)', 'В VPN идут только указанные ниже подсети и SNI-домены. Остальной трафик остаётся напрямую в ядре.'),
-					makeScopeCard('smart_ru', 'Зарубежка → VPN, Россия → напрямую', 'В одну кнопку: вся зарубежка идёт через VPN, а РФ-подсети (geoip:ru), .ru/.рф, банки, Яндекс, ВК и торренты — напрямую. Базы RU автозагружаются в /tmp.'),
-					makeScopeCard('devices_only', 'Только выбранные устройства', 'Роутер и обычные клиенты не перехватываются. VPN работает только для устройств из вкладки «Устройства».'),
-					makeScopeCard('all_lan', 'Весь LAN-трафик (Подписка / Global)', 'Весь трафик сети идёт через движок ryNet по правилам подписки или в глобальном режиме, кроме исключённых устройств.')
-				]),
+				E('div', { 'class': 'rynet-scope-grid' }, scopeCardNodes),
 				routingModeWrap,
 				E('div', { 'class': 'rynet-row', 'style': 'margin-top:6px' }, [
 					E('label', { 'class': 'rynet-switch' }, [routerChk, 'Включить для трафика самого роутера (OUTPUT) — по умолчанию выкл., чтобы не затрагивать сам роутер'])

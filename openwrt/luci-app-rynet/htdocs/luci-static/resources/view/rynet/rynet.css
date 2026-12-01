@@ -260,22 +260,39 @@
 }
 
 .rynet-scope-opt {
-	border: 1px solid var(--rn-card-border);
+	border: 2px solid var(--rn-card-border);
 	border-radius: 8px;
 	padding: 10px 12px;
 	cursor: pointer;
-	transition: border-color 0.15s, background 0.15s;
+	transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+
+.rynet-scope-opt:hover {
+	border-color: rgba(59, 130, 246, 0.5);
 }
 
 .rynet-scope-opt.is-selected {
-	border-color: var(--rn-accent);
-	background: rgba(59, 130, 246, 0.08);
+	border-color: #2563eb;
+	background: rgba(37, 99, 235, 0.10);
+	box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+}
+
+.rynet-scope-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 8px;
+	margin-bottom: 4px;
 }
 
 .rynet-scope-opt strong {
 	display: block;
 	font-size: 13px;
-	margin-bottom: 3px;
+	line-height: 1.3;
+}
+
+.rynet-scope-opt.is-selected strong {
+	color: #1d4ed8;
 }
 
 .rynet-scope-opt span {
