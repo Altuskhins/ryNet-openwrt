@@ -305,20 +305,67 @@ const FAIL_LINES_FREE: u32 = 3;
 const LAN_RANGES: [&str; 9] =
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8", "224.0.0.0/4", "fc00::/7", "fe80::/10", "ff00::/8"];
 
-fn smart_rules(direct: &str, proxy: &str) -> Vec<Value> {
+fn primary_balancer(profile: &Profile) -> Option<String> {
+    let routing = profile.routing.as_ref()?;
+    let balancers = routing.get("balancers").and_then(Value::as_array)?;
+    let valid: Vec<String> = balancers
+        .iter()
+        .filter_map(|b| {
+            let tag = b.get("tag").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            let selectors: Vec<&str> =
+                b.get("selector").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let has_proxy = profile
+                .outbounds
+                .iter()
+                .any(|o| o.kind.is_proxy() && selectors.iter().any(|s| o.tag.starts_with(s)));
+            has_proxy.then(|| tag.to_string())
+        })
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    if let Some(rules) = routing.get("rules").and_then(Value::as_array)
+        && let Some(tag) = rules
+            .iter()
+            .rev()
+            .filter_map(|r| r.get("balancerTag").and_then(Value::as_str))
+            .find(|t| valid.iter().any(|v| v == t))
+    {
+        return Some(tag.to_string());
+    }
+    valid.into_iter().next()
+}
+
+fn redirect_proxy_to_balancer(rules: &mut [Value], proxy_tag: &str, balancer_tag: &str) {
+    for r in rules {
+        if let Some(obj) = r.as_object_mut()
+            && obj.get("outboundTag").and_then(Value::as_str) == Some(proxy_tag)
+            && !obj.contains_key("balancerTag")
+        {
+            obj.remove("outboundTag");
+            obj.insert("balancerTag".into(), Value::String(balancer_tag.to_string()));
+        }
+    }
+}
+
+fn smart_rules(direct: &str, proxy: &str, balancer: Option<&str>) -> Vec<Value> {
+    let tail = match balancer {
+        Some(b) => serde_json::json!({ "type": "field", "network": "tcp,udp", "balancerTag": b }),
+        None => serde_json::json!({ "type": "field", "network": "tcp,udp", "outboundTag": proxy }),
+    };
     serde_json::from_value(serde_json::json!([
         { "type": "field", "protocol": ["bittorrent"], "outboundTag": direct },
         { "type": "field", "ip": ["geoip:private"], "outboundTag": direct },
         { "type": "field", "domain": SMART_RU_DOMAINS, "outboundTag": direct },
         { "type": "field", "ip": ["geoip:ru"], "outboundTag": direct },
-        { "type": "field", "network": "tcp,udp", "outboundTag": proxy }
+        tail
     ]))
     .unwrap_or_default()
 }
 
 pub fn smart_rules_json() -> Value {
     serde_json::json!({
-        "rules": smart_rules("direct", "proxy"),
+        "rules": smart_rules("direct", "proxy", None),
         "private": LAN_RANGES,
         "dns": SMART_RU_DNS,
     })
@@ -430,6 +477,7 @@ pub struct Engine {
     udp_routes: RefCell<HashMap<UdpFlow, (Option<u64>, Instant)>>,
     conn_idle: Duration,
     smart_fallback: Option<Out>,
+    smart_fallback_balancer: Option<String>,
     direct_failed: RefCell<HashMap<String, Instant>>,
     refused: RefCell<HashMap<String, Refused>>,
     refused_hits: RefCell<HashMap<String, RefusedHits>>,
@@ -487,6 +535,7 @@ impl Engine {
             .map(|o| o.tag.clone())
             .unwrap_or_else(|| "block".into());
         let proxy_tag = profile.main_outbound().map(|o| o.tag.clone()).unwrap_or_else(|| "proxy".into());
+        let balancer_tag = primary_balancer(profile);
         let targets = rv_rules::mihomo::Targets {
             direct: direct_tag.clone(),
             reject: block_tag.clone(),
@@ -494,14 +543,17 @@ impl Engine {
             known: profile.outbounds.iter().filter(|o| o.tag.starts_with("rynet-app")).map(|o| o.tag.clone()).collect(),
         };
         let own = opts.user_rules.as_str();
-        let user = rv_rules::mihomo::translate(own, &targets);
+        let mut user = rv_rules::mihomo::translate(own, &targets);
+        let user_router = Router::new(&serde_json::json!({ "rules": user.rules }), geo).map_err(|e| Error::Config(e.to_string()))?;
+        if let Some(b) = balancer_tag.as_deref() {
+            redirect_proxy_to_balancer(&mut user.rules, &proxy_tag, b);
+        }
         let user_domain_targets: std::collections::HashSet<String> = user
             .rules
             .iter()
             .filter(|r| r.get("domain").is_some())
-            .filter_map(|r| r.get("outboundTag").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(|r| r.get("outboundTag").or_else(|| r.get("balancerTag")).and_then(Value::as_str).map(str::to_owned))
             .collect();
-        let user_router = Router::new(&serde_json::json!({ "rules": user.rules }), geo).map_err(|e| Error::Config(e.to_string()))?;
         warnings.extend(user.warnings.iter().map(|w| format!("свои правила: {w}")));
         let mut routing = profile.routing.clone().unwrap_or_else(|| serde_json::json!({ "rules": [] }));
         let own_rules = routing.get("rules").and_then(Value::as_array).is_some_and(|r| !r.is_empty());
@@ -512,15 +564,22 @@ impl Engine {
             obj.insert("domainStrategy".into(), Value::String(ds));
         }
         let sub_rules: Vec<Value> = match opts.routing {
-            RoutingMode::Subscription if happ.is_some() => crate::happ::rules(
-                happ.unwrap_or(&Value::Null),
-                &crate::happ::Tags { direct: &direct_tag, proxy: &proxy_tag, block: &block_tag },
-            ),
-            RoutingMode::Subscription => routing.get("rules").and_then(Value::as_array).cloned().unwrap_or_default(),
-            RoutingMode::Smart => smart_rules(SMART_DIRECT, &proxy_tag),
-            RoutingMode::Global | RoutingMode::Custom => {
-                vec![serde_json::json!({ "type": "field", "network": "tcp,udp", "outboundTag": proxy_tag })]
+            RoutingMode::Subscription if happ.is_some() => {
+                let mut rs = crate::happ::rules(
+                    happ.unwrap_or(&Value::Null),
+                    &crate::happ::Tags { direct: &direct_tag, proxy: &proxy_tag, block: &block_tag },
+                );
+                if let Some(b) = balancer_tag.as_deref() {
+                    redirect_proxy_to_balancer(&mut rs, &proxy_tag, b);
+                }
+                rs
             }
+            RoutingMode::Subscription => routing.get("rules").and_then(Value::as_array).cloned().unwrap_or_default(),
+            RoutingMode::Smart => smart_rules(SMART_DIRECT, &proxy_tag, balancer_tag.as_deref()),
+            RoutingMode::Global | RoutingMode::Custom => match balancer_tag.as_deref() {
+                Some(b) => vec![serde_json::json!({ "type": "field", "network": "tcp,udp", "balancerTag": b })],
+                None => vec![serde_json::json!({ "type": "field", "network": "tcp,udp", "outboundTag": proxy_tag })],
+            },
             RoutingMode::Direct => vec![serde_json::json!({ "type": "field", "network": "tcp,udp", "outboundTag": direct_tag })],
         };
         let source = match opts.routing {
@@ -597,7 +656,8 @@ impl Engine {
             }
         }
         let default = default.ok_or_else(|| Error::Config("no usable outbound in profile".into()))?;
-        let routing_summary = format!("source={source} rules={rule_count} last={last} default={default_tag} proxy={proxy_tag}");
+        let proxy_label = balancer_tag.as_deref().map(|b| format!("balancer:{b}")).unwrap_or_else(|| proxy_tag.clone());
+        let routing_summary = format!("source={source} rules={rule_count} last={last} default={default_tag} proxy={proxy_label}");
         for t in broken {
             outs.entry(t).or_insert(Out::Block);
         }
@@ -607,6 +667,7 @@ impl Engine {
             Some(p @ Out::Proxy(_)) if opts.routing == RoutingMode::Smart => Some(p.clone()),
             _ => None,
         };
+        let smart_fallback_balancer = balancer_tag.filter(|_| opts.routing == RoutingMode::Smart);
         if opts.routing == RoutingMode::Smart {
             outs.insert(SMART_DIRECT.into(), Out::Direct);
         }
@@ -857,6 +918,7 @@ impl Engine {
             udp_routes: RefCell::new(HashMap::new()),
             conn_idle: profile.conn_idle.map_or(crate::pipe::CONN_IDLE, Duration::from_secs),
             smart_fallback,
+            smart_fallback_balancer,
             direct_failed: RefCell::new(HashMap::new()),
             refused: RefCell::new(HashMap::new()),
             refused_hits: RefCell::new(HashMap::new()),
@@ -1548,9 +1610,20 @@ impl Engine {
             let _ = local.flush().await;
         }
         let host = domain.clone().unwrap_or_default();
-        let smart = match &self.smart_fallback {
-            Some(Out::Proxy(p)) if trace.last.as_deref() == Some(SMART_DIRECT) => Some(p.clone()),
-            _ => None,
+        let smart = if trace.last.as_deref() == Some(SMART_DIRECT) {
+            self.smart_fallback_balancer
+                .as_deref()
+                .and_then(|b| self.balance_choice(b))
+                .and_then(|(_, o)| match o {
+                    Out::Proxy(p) => Some(p),
+                    _ => None,
+                })
+                .or_else(|| match &self.smart_fallback {
+                    Some(Out::Proxy(p)) => Some(p.clone()),
+                    _ => None,
+                })
+        } else {
+            None
         };
         let looped = self.own_loop(process.as_deref(), &host, dst);
         let direct_key = if fake { host.clone() } else { dst.ip().to_string() };
@@ -1617,9 +1690,18 @@ impl Engine {
                                         let dest = if fake && self.ipv4_only { Address::from_ip(self.resolve_real(&host).await?) }
                                             else if fake { Address::Domain(host.clone()) } else { Address::from_ip(dst.ip()) };
                                         crate::stage::set("connect");
-                                        match self.dial(p, dest, dst.port(), Some(&pending)).await {
+                                        match self.dial(p, dest.clone(), dst.port(), Some(&pending)).await {
                                             Ok(s) => s,
-                                            Err(e) => return Err(held(e).await),
+                                            Err(e) => {
+                                                let r = match self.smart_fallback_balancer.as_deref() {
+                                                    Some(b) => self.failover(b, p, dest, dst.port(), e, Some(&pending)).await,
+                                                    None => Err(e),
+                                                };
+                                                match r {
+                                                    Ok(s) => s,
+                                                    Err(e) => return Err(held(e).await),
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -5131,5 +5213,58 @@ mod recovery_policy_tests {
         opts.routing = RoutingMode::Smart;
         let s = Engine::inspect(&p, &GeoData::default(), &opts).unwrap();
         assert_eq!(s["rules"].as_array().unwrap().iter().filter(|r| r["source"] == "smart").count(), 5);
+    }
+
+    #[test]
+    fn balancer_profile_uses_balancer_tag_in_smart_global_and_selective_modes() {
+        let cfg = serde_json::json!({
+            "remarks": "Auto EU",
+            "outbounds": [
+                {"tag": "proxy-de", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1081}]}},
+                {"tag": "proxy-se", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1082}]}},
+                {"tag": "direct", "protocol": "freedom"},
+                {"tag": "block", "protocol": "blackhole"}
+            ],
+            "routing": {
+                "balancers": [{"tag": "auto-eu", "selector": ["proxy-"], "strategy": {"type": "leastPing"}}],
+                "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "auto-eu"}]
+            }
+        });
+        let p = rv_config::parse_subscription(&cfg.to_string()).unwrap().remove(0);
+
+        // 1. Smart RU mode: final rule must route to balancerTag "auto-eu", NOT static "proxy-de"
+        let smart_opts = Options { routing: RoutingMode::Smart, ..Default::default() };
+        let snap = Engine::inspect(&p, &GeoData::default(), &smart_opts).unwrap();
+        let last_rule = snap["rules"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_rule["rule"]["balancerTag"], "auto-eu");
+        assert!(last_rule["rule"].get("outboundTag").is_none());
+
+        let eng_smart = Engine::new(&p, &GeoData::default(), None, &smart_opts).unwrap();
+        assert_eq!(eng_smart.smart_fallback_balancer.as_deref(), Some("auto-eu"));
+        let foreign_ctx = RouteCtx {
+            domain: Some("youtube.com"),
+            ip: None,
+            source_ip: None,
+            port: 443,
+            network: Network::Tcp,
+            protocol: None,
+            inbound_tag: None,
+            process: None,
+        };
+        let (_, tr) = eng_smart.route_tagged(&foreign_ctx);
+        assert_eq!(tr.balancer.as_deref(), Some("auto-eu"));
+
+        // 2. Global mode: catch-all uses balancerTag
+        let eng_global = Engine::new(&p, &GeoData::default(), None, &Options { routing: RoutingMode::Global, ..Default::default() }).unwrap();
+        assert_eq!(eng_global.route_tagged(&foreign_ctx).1.balancer.as_deref(), Some("auto-eu"));
+
+        // 3. Selective (Direct + user_rules PROXY): user rules also route to balancerTag
+        let sel_opts = Options {
+            routing: RoutingMode::Direct,
+            user_rules: "DOMAIN-SUFFIX,youtube.com,PROXY".into(),
+            ..Default::default()
+        };
+        let eng_sel = Engine::new(&p, &GeoData::default(), None, &sel_opts).unwrap();
+        assert_eq!(eng_sel.route_tagged(&foreign_ctx).1.balancer.as_deref(), Some("auto-eu"));
     }
 }
