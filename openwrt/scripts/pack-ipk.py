@@ -121,10 +121,11 @@ def main() -> None:
         ("./usr/share/rynet/uci2json.uc", read_payload(ow_rynet / "uci2json.uc", True), 0o755),
         ("./usr/share/rynet/sub-update.uc", read_payload(ow_rynet / "sub-update.uc", True), 0o755),
         ("./etc/rynet/subs", None, 0o700),
+        ("./etc/rynet/plugins", None, 0o700),
     ]
     rynet_postinst = """#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
-mkdir -p /etc/rynet/subs /var/run/rynet /tmp/rynet/geo
+mkdir -p /etc/rynet/subs /etc/rynet/plugins /var/run/rynet /tmp/rynet/geo
 /etc/init.d/rynet enable >/dev/null 2>&1 || true
 exit 0
 """

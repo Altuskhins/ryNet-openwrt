@@ -321,6 +321,7 @@ pub(super) fn linker(engine: &Engine) -> Result<Linker<Host>, wasmi::Error> {
             Some(Res::App(a)) => {
                 c.data().shared.table.borrow_mut().remove(h);
                 c.data().ctx.plugin.diag.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                c.data().ctx.plugin.diag.changed();
                 a.fail(&why);
                 0
             }

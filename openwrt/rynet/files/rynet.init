@@ -105,7 +105,7 @@ apply_rules() {
 
 prepare_config() {
 	local active_sub sub_file dm_enabled dm_dir dm_arg=""
-	mkdir -p "$RUN_DIR" "$TMP_DIR/geo" /etc/rynet/subs
+	mkdir -p "$RUN_DIR" "$TMP_DIR/geo" /etc/rynet/subs /etc/rynet/plugins
 
 	active_sub="$(uci -q get rynet.main.active_sub)"
 	if [ -z "$active_sub" ]; then

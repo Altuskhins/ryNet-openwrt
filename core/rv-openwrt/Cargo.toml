@@ -15,7 +15,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 libc = "0.2.189"
 ring = "0.17.14"
 rv-config = { path = "../rv-config" }
-rv-core = { path = "../rv-core" }
+rv-core = { path = "../rv-core", features = ["plugins"] }
 rv-net = { path = "../rv-net" }
 rv-rules = { path = "../rv-rules" }
 rv-stats = { path = "../rv-stats" }

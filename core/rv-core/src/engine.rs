@@ -138,6 +138,8 @@ pub fn quiet() -> bool {
     QUIET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub const OUTSIDE_APP: &str = "\u{1}outside";
+
 #[derive(Clone, Debug)]
 pub struct RouteEvent {
     pub src: Option<SocketAddr>,
@@ -1566,6 +1568,11 @@ impl Engine {
         if self.ipv4_only && dst.is_ipv6() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "IPv6 is disabled").into());
         }
+        let process = self.process(true, src, dst);
+        if process.as_deref() == Some(OUTSIDE_APP) {
+            tracing::debug!(target: "rv::conn", "drop tcp {dst}: app outside the vpn");
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "app outside the vpn").into());
+        }
         let t0 = Instant::now();
         let mut first = vec![0u8; 16 * 1024 + 5];
         let sniff_until = tokio::time::Instant::now() + Duration::from_millis(500);
@@ -1591,7 +1598,6 @@ impl Engine {
             return Err(Error::Io(io::Error::other(format!("fakedns: unknown address {dst}"))));
         }
         let domain = fake_name.or(sniffed.domain);
-        let process = self.process(true, src, dst);
         let ctx = RouteCtx {
             domain: domain.as_deref(),
             ip: (!fake).then(|| dst.ip()),
@@ -1782,6 +1788,9 @@ impl Engine {
             let sent = r.up + n as u64;
             bytes = (sent, r.down);
             ends = (r.eof, r.quiet, r.gap);
+            if r.cut {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, crate::pipe::NETWORK_CHANGED).into());
+            }
             let side = match r.error_side {
                 Some(crate::pipe::Side::Local) => "app",
                 Some(crate::pipe::Side::Remote) if is_direct && !fell_back.get() => "site",
@@ -1887,6 +1896,9 @@ impl Engine {
         let fake = self.is_fake(dst.ip());
         let name = fake.then(|| crate::dns::fake::name_for(dst.ip())).flatten();
         let process = self.udp_process(src, dst);
+        if process.as_deref() == Some(OUTSIDE_APP) {
+            return None;
+        }
         let mut ctx = udp_ctx(src, dst, fake, process.as_deref());
         ctx.domain = name.as_deref();
         let class = match self.route(&ctx) {
@@ -1945,6 +1957,10 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "IPv6 is disabled").into());
         }
         let process = self.udp_process(src, dst);
+        if process.as_deref() == Some(OUTSIDE_APP) {
+            tracing::debug!(target: "rv::conn", "drop udp {dst}: app outside the vpn");
+            return Ok(());
+        }
         if self.is_fake(dst.ip()) {
             return self.udp_fake(first, rx, reply, process.as_deref(), src).await;
         }
@@ -3272,6 +3288,7 @@ mod tests {
             eof,
             quiet: Duration::ZERO,
             gap: Duration::ZERO,
+            cut: false,
         };
         let fast = Duration::from_millis(5);
         assert!(empty_close(&r(0, Some(Side::Remote), None, false), 64, fast), "hy2: поток закрыт, ни байта");
@@ -3295,6 +3312,7 @@ mod tests {
             eof,
             quiet: Duration::ZERO,
             gap: Duration::ZERO,
+            cut: false,
         };
         let long = Duration::from_secs(25);
         assert!(direct_silent(&r(0, Some(Side::Local), None, false), 517, long), "приложение сдалось без ответа");
@@ -3336,6 +3354,7 @@ mod tests {
             eof,
             quiet: Duration::ZERO,
             gap: Duration::ZERO,
+            cut: false,
         };
         assert!(server_refused(&relayed(None, Some(Side::Remote), "vless: no response header")));
         assert!(!server_refused(&relayed(Some(Side::Local), Some(Side::Remote), "vless: no response header")), "приложение закрыло первым");
@@ -4957,7 +4976,7 @@ mod tests {
     fn stall_is_an_app_giving_up_on_a_silent_proxied_connection() {
         use crate::pipe::{Relayed, Side};
         let r =
-            |down, eof, error_side, idle, quiet| Relayed { up: 68, down, idle, error: None, error_side, eof, quiet, gap: Duration::ZERO };
+            |down, eof, error_side, idle, quiet| Relayed { up: 68, down, idle, error: None, error_side, eof, quiet, gap: Duration::ZERO, cut: false };
         let long = Duration::from_millis(10_240);
         assert!(stall(&r(0, None, Some(Side::Local), false, long), 68), "qBittorrent: сброс через 10 с тишины");
         assert!(stall(&r(0, Some(Side::Local), None, false, long), 68));

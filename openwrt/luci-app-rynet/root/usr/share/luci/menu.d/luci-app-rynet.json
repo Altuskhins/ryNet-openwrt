@@ -41,6 +41,14 @@
 			"path": "rynet/devices"
 		}
 	},
+	"admin/services/rynet/plugins": {
+		"title": "Плагины",
+		"order": 45,
+		"action": {
+			"type": "view",
+			"path": "rynet/plugins"
+		}
+	},
 	"admin/services/rynet/settings": {
 		"title": "Настройки и журнал",
 		"order": 50,

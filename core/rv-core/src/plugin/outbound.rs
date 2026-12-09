@@ -72,6 +72,7 @@ impl PluginOutbound {
             "global": plugin.grants().global,
             "server": server.as_ref().map(|(h, p)| json!({ "address": h, "port": p })),
             "transport": transport.is_some(),
+            "lang": crate::lang::code(),
         });
         Ok(Self {
             ctx: Rc::new(Ctx {
@@ -117,6 +118,7 @@ impl PluginOutbound {
             "global": plugin.grants().global,
             "server": { "address": address, "port": port },
             "transport": stream,
+            "lang": crate::lang::code(),
         });
         Ok(Self {
             ctx: Rc::new(Ctx {
@@ -167,6 +169,7 @@ impl PluginOutbound {
         inst.shared.apps.set(inst.shared.apps.get() + 1);
         inst.shared.push(ev::OPEN, id, conn::DATAGRAM_TRANSPORT);
         self.ctx.plugin.diag.conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ctx.plugin.diag.changed();
         Ok(DgramLink { shared: inst.shared.clone(), id, u, dest })
     }
 
@@ -230,9 +233,10 @@ impl PluginOutbound {
         let stream = AppStream { conn: c.clone() };
         inst.shared.push(ev::OPEN, h, kind);
         self.ctx.plugin.diag.conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ctx.plugin.diag.changed();
         match tokio::time::timeout(READY_TIMEOUT, c.wait_ready()).await {
             Ok(Ok(())) => Ok(Box::new(stream)),
-            Ok(Err(e)) => Err(Error::Io(io::Error::new(io::ErrorKind::ConnectionRefused, e))),
+            Ok(Err(e)) => Err(Error::Io(io::Error::other(e))),
             Err(_) => Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, "plugin did not connect in 20 s"))),
         }
     }

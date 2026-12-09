@@ -20,6 +20,9 @@ use crate::{BoxStream, Error, UDP_IDLE};
 
 const TAG: usize = 16;
 
+#[path = "shadowsocks_legacy.rs"]
+mod legacy;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cipher {
     Aes128,
@@ -171,6 +174,7 @@ pub struct ShadowsocksOutbound {
     keys: Keys,
     salts: std::rc::Rc<std::cell::RefCell<SaltLog>>,
     plain: bool,
+    legacy: Option<legacy::Kind>,
     stream: Stream,
     address: String,
     port: u16,
@@ -181,13 +185,16 @@ pub struct ShadowsocksOutbound {
 impl ShadowsocksOutbound {
     pub fn new(profile: &Profile, ob: &Outbound, s: &rv_config::Shadowsocks, protect: Option<Protect>) -> Result<Self, Error> {
         let plain = matches!(s.method.to_ascii_lowercase().as_str(), "none" | "plain");
-        let (cipher, v2022) = if plain {
+        let old = legacy::method(&s.method.to_ascii_lowercase());
+        let (cipher, v2022) = if plain || old.is_some() {
             (Cipher::Aes128, false)
         } else {
             method(&s.method).ok_or_else(|| Error::Unsupported(format!("shadowsocks: {}", s.method)))?
         };
         let (key, identity) = if plain {
             (Vec::new(), Vec::new())
+        } else if let Some((_, len)) = old {
+            (password_key(&s.password, len), Vec::new())
         } else if v2022 {
             let mut keys = psk_list(&s.password, cipher)?;
             let key = keys.pop().ok_or_else(|| Error::Config("shadowsocks 2022: no key".into()))?;
@@ -203,6 +210,7 @@ impl ShadowsocksOutbound {
             keys: Keys { cipher, v2022, key, identity },
             salts: Default::default(),
             plain,
+            legacy: old.map(|(k, _)| k),
             stream,
             address: s.address.clone(),
             port: s.port,
@@ -226,6 +234,11 @@ impl ShadowsocksOutbound {
             let mut addr = Vec::with_capacity(260);
             put_addr(&mut addr, &dest, port);
             return Ok(super::trojan::prefixed(inner, addr));
+        }
+        if let Some(kind) = self.legacy {
+            let mut addr = Vec::with_capacity(260);
+            put_addr(&mut addr, &dest, port);
+            return Ok(Box::new(legacy::LegacyStream::new(inner, kind, &self.keys.key, addr)?));
         }
         let k = &self.keys;
         let mut salt = vec![0u8; k.cipher.key_len()];
@@ -266,6 +279,7 @@ impl ShadowsocksOutbound {
         sock.connect(server).await?;
         let mut codec = UdpCodec::new(&self.keys)?;
         codec.plain = self.plain;
+        codec.legacy = self.legacy;
         sock.send(&codec.seal(first_dst, &first)?).await?;
         let idle = tokio::time::sleep(UDP_IDLE);
         tokio::pin!(idle);
@@ -313,6 +327,7 @@ struct UdpCodec<'a> {
     packet: u64,
     aes: Option<UdpAes>,
     plain: bool,
+    legacy: Option<legacy::Kind>,
     replay: VecDeque<(u64, Replay)>,
     salts: SaltLog,
 }
@@ -402,6 +417,7 @@ impl<'a> UdpCodec<'a> {
             packet: 0,
             aes,
             plain: false,
+            legacy: None,
             replay: VecDeque::new(),
             salts: SaltLog::default(),
         })
@@ -409,6 +425,9 @@ impl<'a> UdpCodec<'a> {
 
     fn seal(&mut self, dst: SocketAddr, data: &[u8]) -> io::Result<Vec<u8>> {
         let k = self.k;
+        if let Some(kind) = self.legacy {
+            return legacy::seal_udp(kind, &k.key, dst, data);
+        }
         if self.plain {
             let mut out = Vec::with_capacity(data.len() + 19);
             put_addr(&mut out, &Address::from_ip(dst.ip()), dst.port());
@@ -472,6 +491,9 @@ impl<'a> UdpCodec<'a> {
 
     fn open<'b>(&mut self, b: &'b mut [u8]) -> Option<(SocketAddr, &'b [u8])> {
         let k = self.k;
+        if let Some(kind) = self.legacy {
+            return legacy::open_udp(kind, &k.key, b);
+        }
         if self.plain {
             let (from, used) = parse_addr(b)?;
             return Some((from, &b[used..]));

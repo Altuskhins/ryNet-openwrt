@@ -8,7 +8,7 @@ return baseclass.extend({
 		var link = document.createElement('link');
 		link.id = 'rynet-css';
 		link.rel = 'stylesheet';
-		link.href = L.resource('view/rynet/rynet.css') + '?v=3';
+		link.href = L.resource('view/rynet/rynet.css') + '?v=4';
 		document.head.appendChild(link);
 	},
 
@@ -25,8 +25,11 @@ return baseclass.extend({
 	selectServer: rpc.declare({ object: 'luci.rynet', method: 'selectServer', params: ['sub_id', 'server'], expect: {} }),
 	reselectAuto: rpc.declare({ object: 'luci.rynet', method: 'reselectAuto', expect: {} }),
 	pingServers: rpc.declare({ object: 'luci.rynet', method: 'pingServers', params: ['sub_id', 'server', 'mode', 'servers'], expect: {} }),
+	checkServices: rpc.declare({ object: 'luci.rynet', method: 'checkServices', params: ['sub_id', 'server'], expect: {} }),
 	listDevices: rpc.declare({ object: 'luci.rynet', method: 'listDevices', expect: {} }),
 	saveDevices: rpc.declare({ object: 'luci.rynet', method: 'saveDevices', params: ['devices'], expect: {} }),
+	listSplitRules: rpc.declare({ object: 'luci.rynet', method: 'listSplitRules', expect: {} }),
+	saveSplitRules: rpc.declare({ object: 'luci.rynet', method: 'saveSplitRules', params: ['rules'], expect: {} }),
 	saveRouting: rpc.declare({
 		object: 'luci.rynet',
 		method: 'saveRouting',
@@ -40,6 +43,19 @@ return baseclass.extend({
 	}),
 	getCustomRules: rpc.declare({ object: 'luci.rynet', method: 'getCustomRules', expect: {} }),
 	saveSettings: rpc.declare({ object: 'luci.rynet', method: 'saveSettings', params: ['settings'], expect: {} }),
+	listPlugins: rpc.declare({ object: 'luci.rynet', method: 'listPlugins', expect: {} }),
+	pluginUploadChunk: rpc.declare({ object: 'luci.rynet', method: 'pluginUploadChunk', params: ['token', 'index', 'total', 'b64'], expect: {} }),
+	pluginInspect: rpc.declare({ object: 'luci.rynet', method: 'pluginInspect', params: ['token', 'url', 'via_proxy'], expect: {} }),
+	pluginInstall: rpc.declare({ object: 'luci.rynet', method: 'pluginInstall', params: ['token', 'url', 'via_proxy', 'denied'], expect: {} }),
+	pluginEnable: rpc.declare({ object: 'luci.rynet', method: 'pluginEnable', params: ['id', 'on'], expect: {} }),
+	pluginDeny: rpc.declare({ object: 'luci.rynet', method: 'pluginDeny', params: ['id', 'denied'], expect: {} }),
+	pluginGlobal: rpc.declare({ object: 'luci.rynet', method: 'pluginGlobal', params: ['id', 'values'], expect: {} }),
+	pluginRemove: rpc.declare({ object: 'luci.rynet', method: 'pluginRemove', params: ['id'], expect: {} }),
+	pluginLogs: rpc.declare({ object: 'luci.rynet', method: 'pluginLogs', params: ['id'], expect: {} }),
+	pluginClearLogs: rpc.declare({ object: 'luci.rynet', method: 'pluginClearLogs', params: ['id'], expect: {} }),
+	pluginImportServers: rpc.declare({ object: 'luci.rynet', method: 'pluginImportServers', params: ['id', 'name'], expect: {} }),
+	exportConfig: rpc.declare({ object: 'luci.rynet', method: 'exportConfig', expect: {} }),
+	importConfig: rpc.declare({ object: 'luci.rynet', method: 'importConfig', params: ['bundle'], expect: {} }),
 	updateGeo: rpc.declare({ object: 'luci.rynet', method: 'updateGeo', params: ['via_proxy'], expect: {} }),
 	inspectRouting: rpc.declare({ object: 'luci.rynet', method: 'inspectRouting', expect: {} }),
 	getLogs: rpc.declare({ object: 'luci.rynet', method: 'getLogs', params: ['kind', 'limit'], expect: {} }),
@@ -107,5 +123,34 @@ return baseclass.extend({
 		if (!arr) return '';
 		if (Array.isArray(arr)) return arr.join('\n');
 		return '' + arr;
+	},
+
+	buildServerOptions: function(servers, selectedVal, emptyLabel) {
+		var frag = [];
+		if (emptyLabel !== null && emptyLabel !== undefined) {
+			frag.push(E('option', { 'value': '' }, emptyLabel));
+		}
+		var bySub = {};
+		var order = [];
+		(servers || []).forEach(function(s) {
+			if (!s.supported) return;
+			var sid = s.sub_id || 'local';
+			if (!bySub[sid]) {
+				bySub[sid] = { id: sid, name: s.sub_name || (sid === 'local' ? 'Свои серверы' : sid), items: [] };
+				order.push(bySub[sid]);
+			}
+			bySub[sid].items.push(s);
+		});
+		order.forEach(function(g) {
+			var og = E('optgroup', { 'label': g.name + ' (' + g.items.length + ')' });
+			g.items.forEach(function(s) {
+				var val = s.sub_id + '::' + s.remarks;
+				var opt = E('option', { 'value': val }, (s.remarks || '?') + ' (' + (s.kind || '') + ')');
+				if (val === selectedVal) opt.selected = true;
+				og.appendChild(opt);
+			});
+			frag.push(og);
+		});
+		return frag;
 	}
 });

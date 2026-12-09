@@ -48,6 +48,7 @@ define Package/rynet/install
 	$(INSTALL_BIN) ./files/uci2json.uc $(1)/usr/share/rynet/uci2json.uc
 	$(INSTALL_BIN) ./files/sub-update.uc $(1)/usr/share/rynet/sub-update.uc
 	$(INSTALL_DIR) $(1)/etc/rynet/subs
+	$(INSTALL_DIR) $(1)/etc/rynet/plugins
 endef
 
 $(eval $(call BuildPackage,rynet))

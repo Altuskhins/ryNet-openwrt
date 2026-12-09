@@ -36,13 +36,23 @@ pub(super) fn is_local(ip: IpAddr) -> bool {
                 || a.is_multicast()
                 || o[0] == 0
                 || (o[0] == 100 && o[1] & 0xc0 == 64)
-                || (o[0] == 198 && o[1] & 0xfe == 18)
+                || crate::dns::fake::is_fake(ip.to_canonical())
                 || o[0] >= 240
         }
         IpAddr::V6(a) => {
             let s = a.segments();
             a.is_loopback() || a.is_unspecified() || a.is_multicast() || s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80
         }
+    }
+}
+
+async fn resolve(host: &str, protect: Option<&rv_net::Protect>) -> io::Result<Vec<IpAddr>> {
+    match rv_net::resolve_protected(host, protect).await {
+        Ok(ips) => Ok(ips),
+        Err(e) if rv_net::bootstrap::mode() == rv_net::bootstrap::Bootstrap::System && host.parse::<IpAddr>().is_err() => {
+            rv_net::bootstrap::resolve(host, protect, rv_net::bootstrap::Bootstrap::Auto).await.map_err(|_| e)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -71,7 +81,7 @@ impl Ctx {
         let h = host.trim_end_matches('.').to_ascii_lowercase();
         if let Ok(ip) = h.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
             self.allow_ip(ip, false)?;
-            if p.net_any || p.hosts.iter().any(|x| x == &h) {
+            if p.net_any || p.hosts.iter().any(|x| x == &h) || p.net_lan && is_local(ip) {
                 return Ok(false);
             }
             return Err(denied(format!("{host} is not the plugin's server and not in its permissions")));
@@ -116,7 +126,7 @@ impl Ctx {
         }
         let server = self.allow_host(host)?;
         let h = host.trim_start_matches('[').trim_end_matches(']');
-        let ips = rv_net::resolve_protected(h, self.protect.as_ref()).await.map_err(|e| (io_code(&e), e.to_string()))?;
+        let ips = resolve(h, self.protect.as_ref()).await.map_err(|e| (io_code(&e), e.to_string()))?;
         for ip in &ips {
             self.allow_ip(*ip, server)?;
         }
@@ -130,7 +140,7 @@ impl Ctx {
         let h = host.trim_start_matches('[').trim_end_matches(']');
         let mut target = h.to_string();
         if !self.chained() && !server {
-            let ips = rv_net::resolve_protected(h, self.protect.as_ref()).await.map_err(|e| (io_code(&e), e.to_string()))?;
+            let ips = resolve(h, self.protect.as_ref()).await.map_err(|e| (io_code(&e), e.to_string()))?;
             for ip in &ips {
                 self.allow_ip(*ip, false)?;
             }
@@ -499,7 +509,7 @@ pub(super) fn open(ctx: &Rc<Ctx>, shared: &Rc<Shared>, k: u32, spec: &[u8]) -> R
             let h = register(shared, Res::Info(op.clone()))?;
             let (ctx, weak, shared_w) = (ctx.clone(), Rc::downgrade(&op), Rc::downgrade(shared));
             tokio::task::spawn_local(async move {
-                let r = rv_net::resolve_protected(&host, ctx.protect.as_ref()).await;
+                let r = resolve(&host, ctx.protect.as_ref()).await;
                 let Some(op) = weak.upgrade() else { return };
                 match r {
                     Ok(ips) => {
@@ -727,21 +737,34 @@ impl H2Res {
     }
 }
 
+const HTTP_MAX: usize = 4 << 20;
+
 fn http(ctx: &Rc<Ctx>, shared: &Rc<Shared>, v: &Value) -> Result<u32, Fail> {
     let url = s(v, "url");
-    let rest = url.strip_prefix("https://").ok_or_else(|| invalid("url: https only"))?;
+    let (tls, rest) = match url.strip_prefix("https://") {
+        Some(r) => (true, r),
+        None => match url.strip_prefix("http://") {
+            Some(r) if ctx.perms.net_lan => (false, r),
+            _ => return Err(invalid("url: https only")),
+        },
+    };
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => (h.to_string(), p.parse::<u16>().map_err(|_| invalid("url port"))?),
-        _ => (hostport.to_string(), 443),
+        _ => (hostport.to_string(), if tls { 443 } else { 80 }),
     };
     if host.is_empty() || path.contains(['\r', '\n', ' ']) {
         return Err(invalid("url"));
     }
-    ctx.allow_host(&host)?;
+    if !ctx.allow_host(&host)? && !tls {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if !bare.parse::<std::net::IpAddr>().is_ok_and(is_local) {
+            return Err(denied("plain http only to the local network"));
+        }
+    }
     let method = match s(v, "method") {
         "" => "GET",
         m if m.bytes().all(|b| b.is_ascii_uppercase()) && m.len() <= 16 => m,
@@ -787,24 +810,28 @@ fn http(ctx: &Rc<Ctx>, shared: &Rc<Shared>, v: &Value) -> Result<u32, Fail> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let r = tokio::time::timeout(timeout, async {
             let io = ctx.tcp(&host, port).await?;
-            rv_tls::set_background(|f| {
-                tokio::task::spawn_local(f);
-            });
-            let cfg = Arc::new(rv_tls::ClientConfig {
-                server_name: host.trim_start_matches('[').trim_end_matches(']').to_string(),
-                alpn: vec![b"http/1.1".to_vec()],
-                alpn_override: true,
-                fingerprint: rv_tls::Fingerprint::Chrome,
-                verify: rv_tls::Verify::WebPki,
-            });
-            let mut t = rv_tls::connect(io, cfg).await.map_err(|e| (err::FAILED, format!("tls: {e}")))?;
+            let mut t: BoxStream = if tls {
+                rv_tls::set_background(|f| {
+                    tokio::task::spawn_local(f);
+                });
+                let cfg = Arc::new(rv_tls::ClientConfig {
+                    server_name: host.trim_start_matches('[').trim_end_matches(']').to_string(),
+                    alpn: vec![b"http/1.1".to_vec()],
+                    alpn_override: true,
+                    fingerprint: rv_tls::Fingerprint::Chrome,
+                    verify: rv_tls::Verify::WebPki,
+                });
+                Box::new(rv_tls::connect(io, cfg).await.map_err(|e| (err::FAILED, format!("tls: {e}")))?)
+            } else {
+                io
+            };
             let e = |e: io::Error| (io_code(&e), e.to_string());
             t.write_all(&req).await.map_err(e)?;
             t.flush().await.map_err(e)?;
             let mut resp = Vec::new();
-            (&mut t).take(1 << 20 | 1).read_to_end(&mut resp).await.map_err(e)?;
-            if resp.len() > 1 << 20 {
-                return Err((err::LIMIT, "response over 1 MB".into()));
+            (&mut t).take(HTTP_MAX as u64 + 1).read_to_end(&mut resp).await.map_err(e)?;
+            if resp.len() > HTTP_MAX {
+                return Err((err::LIMIT, "response over 4 MB".into()));
             }
             parse_http1(&resp).ok_or((err::FAILED, "bad http response".into()))
         })
@@ -876,7 +903,6 @@ mod tests {
             "172.20.0.1",
             "169.254.1.1",
             "100.64.0.1",
-            "198.18.0.5",
             "0.0.0.0",
             "::1",
             "fd00::1",
@@ -886,7 +912,8 @@ mod tests {
         ] {
             assert!(is_local(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.1.1.1", "203.0.113.5", "2001:db8::1", "100.128.0.1"] {
+        assert!(is_local(std::net::IpAddr::V4(crate::dns::fake::ip_for("plugin.test"))));
+        for ip in ["1.1.1.1", "203.0.113.5", "2001:db8::1", "100.128.0.1", "198.18.0.5"] {
             assert!(!is_local(ip.parse().unwrap()), "{ip}");
         }
     }

@@ -83,7 +83,8 @@ try {
     Pop-Location
 }
 
-$BinPath = Join-Path $CoreDir "target\$RustTarget\openwrt\rynetd"
+$TargetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $CoreDir "target" }
+$BinPath = Join-Path $TargetBase "$RustTarget\openwrt\rynetd"
 $SizeMB = [Math]::Round((Get-Item $BinPath).Length / 1MB, 2)
 Write-Host "Built binary: $BinPath ($SizeMB MB)"
 

@@ -10,6 +10,10 @@ pub fn english() -> bool {
     EN.load(Ordering::Relaxed)
 }
 
+pub fn code() -> &'static str {
+    t("ru", "en")
+}
+
 pub fn t(ru: &'static str, en: &'static str) -> &'static str {
     if english() { en } else { ru }
 }

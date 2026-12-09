@@ -1,7 +1,11 @@
+#![recursion_limit = "256"]
+
 mod auto;
 mod config;
 mod control;
+mod mac;
 mod nft;
+mod plugins;
 mod protect;
 mod socks;
 mod sub;
@@ -45,6 +49,8 @@ fn build_engine_from_profile(
     logs: &Arc<LogBuffers>,
     on_failing: Option<Failing>,
 ) -> Result<(Rc<Engine>, String), String> {
+    plugins::init_plugins(Some(&cfg.plugins_dir));
+    logs.set_tag_labels(cfg.split_tag_labels());
     let mut sys_dns: Vec<SocketAddr> = cfg.custom_system_dns_addrs();
     {
         let mut guard = CUSTOM_SYSTEM_DNS.lock().unwrap_or_else(|e| e.into_inner());
@@ -68,7 +74,7 @@ fn build_engine_from_profile(
         system_dns: Arc::new(std::sync::Mutex::new(sys_dns)),
         fake_dns: false,
         ipv4_only: cfg.ipv4_only,
-        owner: None,
+        owner: cfg.has_mac_split_rules().then(mac::lan_mac_owner),
         log_apps: false,
         sub_routing: cfg.sub_routing_json_for(routing_file),
         on_failing,
@@ -88,6 +94,7 @@ fn build_engine_from_profile(
 }
 
 fn build_engine(cfg: &RuntimeConfig, logs: &Arc<LogBuffers>, auto: &AutoHandle) -> Result<(Rc<Engine>, String), String> {
+    plugins::init_plugins(Some(&cfg.plugins_dir));
     let profile = cfg.load_profile()?;
     let hook = cfg.is_auto().then(|| auto.failing_hook());
     build_engine_from_profile(cfg, &profile, &cfg.sub_routing_file, logs, hook)
@@ -261,26 +268,50 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
     };
 
     let mut cfg: RuntimeConfig = serde_json::from_str(&raw).map_err(|e| format!("parse input json: {e}"))?;
-    // Resolve active VPN server IP(s) and auto-populate missing geo/remote lists in /tmp
+    plugins::init_plugins(Some(&cfg.plugins_dir));
+    // Resolve active VPN server IP(s) + split targets + chain entry, and auto-populate missing geo/remote lists in /tmp
     let rt = build_rt()?;
     rt.block_on(async {
         rv_net::set_system_servers(system_dns);
         let protect = protect_mark(cfg.effective_outbound_mark());
+        let mut ips: Vec<IpAddr> = Vec::new();
+        let add_host = |host: &str, ips: &mut Vec<IpAddr>| {
+            let h = host.trim_matches(['[', ']']);
+            if let Ok(ip) = h.parse::<IpAddr>()
+                && !ips.contains(&ip)
+            {
+                ips.push(ip);
+            }
+        };
         if cfg.is_auto() {
-            let mut ips: Vec<IpAddr> = Vec::new();
             for cand in cfg.collect_auto_candidates() {
                 for ob in &cand.profile.outbounds {
-                    if let Some((host, _)) = ob.kind.server()
-                        && let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-                        && !ips.contains(&ip)
-                    {
-                        ips.push(ip);
+                    if let Some((host, _)) = ob.kind.server() {
+                        add_host(host, &mut ips);
                     }
                 }
             }
-            cfg.server_ips = ips;
+            if let Ok(profile) = cfg.load_profile() {
+                for ob in &profile.outbounds {
+                    if let Some((host, _)) = ob.kind.server() {
+                        let h = host.trim_matches(['[', ']']);
+                        if let Ok(ip) = h.parse::<IpAddr>() {
+                            if !ips.contains(&ip) {
+                                ips.push(ip);
+                            }
+                        } else if let Ok(Ok(list)) =
+                            tokio::time::timeout(Duration::from_secs(3), rv_net::resolve_protected(h, Some(&protect))).await
+                        {
+                            for ip in list {
+                                if !ips.contains(&ip) {
+                                    ips.push(ip);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else if let Ok(profile) = cfg.load_profile() {
-            let mut ips: Vec<IpAddr> = Vec::new();
             for ob in &profile.outbounds {
                 if let Some((host, _)) = ob.kind.server() {
                     let h = host.trim_matches(['[', ']']);
@@ -288,9 +319,8 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
                         if !ips.contains(&ip) {
                             ips.push(ip);
                         }
-                    } else if let Ok(resolved) =
+                    } else if let Ok(Ok(list)) =
                         tokio::time::timeout(Duration::from_secs(4), rv_net::resolve_protected(h, Some(&protect))).await
-                        && let Ok(list) = resolved
                     {
                         for ip in list {
                             if !ips.contains(&ip) {
@@ -300,8 +330,8 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            cfg.server_ips = ips;
         }
+        cfg.server_ips = ips;
         let _ = tokio::time::timeout(Duration::from_secs(10), sub::ensure_missing_geo(&cfg, Some(protect))).await;
     });
 
@@ -333,6 +363,7 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_sub(args: &[String]) -> Result<(), String> {
+    plugins::init_plugins(None);
     let action = args.first().map(String::as_str).unwrap_or("");
     match action {
         "fetch" => {
@@ -340,6 +371,10 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
             let out_file = flag_value(args, "--out").ok_or("missing --out")?;
             let routing_out = flag_value(args, "--routing-out");
             let client_kind = flag_value(args, "--client").unwrap_or_else(|| "rynet".into());
+            let custom_headers = flag_value(args, "--headers-file")
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| sub::parse_custom_headers(&s))
+                .unwrap_or_default();
             let send_hwid = flag_value(args, "--send-hwid").is_none_or(|v| v != "0" && v != "false");
             let hwid = flag_value(args, "--hwid")
                 .filter(|s| !s.trim().is_empty())
@@ -360,6 +395,7 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
                 });
                 let opts = sub::FetchOptions {
                     client_kind,
+                    custom_headers,
                     send_hwid,
                     hwid,
                     protect: Some(protect_mark(mark)),
@@ -412,13 +448,17 @@ fn cmd_sub(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_ping(args: &[String]) -> Result<(), String> {
+    plugins::init_plugins(None);
     let file = flag_value(args, "--file")
         .or_else(|| args.first().filter(|a| !a.starts_with("--")).cloned())
-        .ok_or("usage: rynetd ping --file <sub_file> [--server <name>] [--servers-file <path>] [--mode proxy|tcp] [--timeout 3500] [--parallel 8]")?;
+        .ok_or("usage: rynetd ping --file <sub_file> [--server <name>] [--servers-file <path>] [--mode proxy|tcp|icmp] [--url <url>] [--timeout 3500] [--parallel 8]")?;
     let server = flag_value(args, "--server");
     let servers_file = flag_value(args, "--servers-file");
     let server_dns = flag_value(args, "--server-dns").unwrap_or_else(|| "auto".into());
     let mode_s = flag_value(args, "--mode").unwrap_or_else(|| "proxy".into());
+    let ping_url = flag_value(args, "--url")
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|u| rv_core::ping::ProbeUrl::parse(u.trim()));
     let timeout_ms: u64 = flag_value(args, "--timeout").and_then(|v| v.parse().ok()).unwrap_or(3500).clamp(1000, 15000);
     let parallel: usize = flag_value(args, "--parallel").and_then(|v| v.parse().ok()).unwrap_or(8).clamp(1, 32);
     let mark = flag_value(args, "--mark")
@@ -492,15 +532,21 @@ fn cmd_ping(args: &[String]) -> Result<(), String> {
             let mut names = Vec::with_capacity(total);
             let mut handles = Vec::with_capacity(total);
 
+            let probe_url = Rc::new(ping_url);
             for prof in runnable {
                 let name = prof.remarks.clone();
                 names.push(name.clone());
                 let sem_c = sem.clone();
                 let tx_c = tx.clone();
                 let prot_c = prot.clone();
+                let url_c = probe_url.clone();
                 handles.push(tokio::task::spawn_local(async move {
                     let _permit = sem_c.acquire().await.ok();
-                    let val = match rv_core::ping::ping_with(&prof, mode, Some(prot_c), req_timeout).await {
+                    let res = match url_c.as_ref() {
+                        Some(u) => rv_core::ping::ping_url(&prof, mode, Some(prot_c), req_timeout, u).await,
+                        None => rv_core::ping::ping_with(&prof, mode, Some(prot_c), req_timeout).await,
+                    };
+                    let val = match res {
                         Ok(ms) => json!({ "ms": ms }),
                         Err(e) => json!({ "error": rv_core::explain::explain(&e) }),
                     };
@@ -563,10 +609,48 @@ fn cmd_geo(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_services(args: &[String]) -> Result<(), String> {
+    plugins::init_plugins(None);
+    let file = flag_value(args, "--file").ok_or("usage: rynetd services --file <sub_file> --server <name> [--server-dns auto] [--timeout 8000]")?;
+    let server = flag_value(args, "--server").ok_or("missing --server")?;
+    let server_dns = flag_value(args, "--server-dns").unwrap_or_else(|| "auto".into());
+    let timeout_ms: u64 = flag_value(args, "--timeout").and_then(|v| v.parse().ok()).unwrap_or(8000).clamp(2000, 15_000);
+    let mark = flag_value(args, "--mark")
+        .map(|m| protect::parse_mark(&m, protect::DEFAULT_OUTBOUND_MARK))
+        .unwrap_or(protect::DEFAULT_OUTBOUND_MARK);
+
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("read {file}: {e}"))?;
+    let all = rv_config::parse_subscription_dial(&text).map_err(|e| format!("parse: {e}"))?;
+    let prof = rv_config::find_profile(&all, &server).ok_or_else(|| format!("server {server:?} not found"))?;
+
+    let dns_cfg = {
+        let mut c = RuntimeConfig::default();
+        c.server_dns = server_dns;
+        c.normalized_server_dns()
+    };
+    if rv_net::bootstrap::configure(&dns_cfg).is_err() {
+        let _ = rv_net::bootstrap::configure("auto");
+    }
+
+    let rt = build_rt()?;
+    let res = rt.block_on(async move {
+        rv_net::set_system_servers(system_dns);
+        let prot = protect_mark(mark);
+        rv_core::services::services(&prof, Some(prot), Duration::from_millis(timeout_ms)).await
+    });
+    let mut map = serde_json::Map::new();
+    for (name, access) in res {
+        map.insert(name.to_string(), json!(access.name()));
+    }
+    println!("{}", serde_json::to_string(&json!({ "ok": true, "server": server, "services": map })).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let cfg_path = flag_value(args, "--config").ok_or("usage: rynetd inspect --config <runtime.json>")?;
     let text = std::fs::read_to_string(&cfg_path).map_err(|e| format!("read {cfg_path}: {e}"))?;
     let cfg: RuntimeConfig = serde_json::from_str(&text).map_err(|e| format!("parse {cfg_path}: {e}"))?;
+    plugins::init_plugins(Some(&cfg.plugins_dir));
     let profile = cfg.load_profile()?;
     let geo = rv_core::geo::load_dir(&cfg.geo_path());
     let opts = Options {
@@ -579,7 +663,15 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         block_quic_matched: cfg.quic_mode == "block_matched",
         ..Default::default()
     };
-    let view = Engine::inspect(&profile, &geo, &opts).map_err(|e| e.to_string())?;
+    let mut view = Engine::inspect(&profile, &geo, &opts).map_err(|e| e.to_string())?;
+    let split_targets: Vec<Value> = cfg
+        .split_targets()
+        .into_iter()
+        .map(|t| json!({ "tag": t.tag, "sub": t.sub_id, "server": t.server }))
+        .collect();
+    if let Value::Object(obj) = &mut view {
+        obj.insert("split_targets".into(), Value::Array(split_targets));
+    }
     println!("{}", serde_json::to_string(&view).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -633,6 +725,8 @@ fn main() {
         Some("prepare") => cmd_prepare(&args[1..]),
         Some("sub") => cmd_sub(&args[1..]),
         Some("ping") => cmd_ping(&args[1..]),
+        Some("services") => cmd_services(&args[1..]),
+        Some("plugin") => plugins::cmd_plugin(&args[1..]),
         Some("geo") => cmd_geo(&args[1..]),
         Some("inspect") => cmd_inspect(&args[1..]),
         Some("ctl") => cmd_ctl(&args[1..]),

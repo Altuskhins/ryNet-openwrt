@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::config::{RuntimeConfig, plain_domains_for_dnsmasq};
+use crate::config::{RuntimeConfig, plain_domains_for_dnsmasq, plain_domains_for_dnsmasq_rules};
 use crate::protect::{BYPASS_MARK_MASK, DEFAULT_ROUTER_RULES_MARK};
 
 pub const NFT_TABLE: &str = "rynet";
@@ -219,6 +219,16 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     let srv_v4 = merge_v4(&srv_v4_raw);
     let srv_v6 = merge_v6(&srv_v6_raw);
 
+    let mut split_ip_entries = Vec::new();
+    for r in &cfg.split_rules {
+        if r.enabled && r.match_kind == "ip" && r.action != "direct" {
+            split_ip_entries.extend(r.entries.iter().cloned());
+        }
+    }
+    let (split_v4_raw, split_v6_raw) = collect_cidrs(&split_ip_entries, &geo_dir, &[]);
+    let split_v4 = merge_v4(&split_v4_raw);
+    let split_v6 = if cfg.ipv4_only { Vec::new() } else { merge_v6(&split_v6_raw) };
+
     let mut dev_direct_mac = Vec::new();
     let mut dev_direct_ip4 = Vec::new();
     let mut dev_direct_ip6 = Vec::new();
@@ -228,6 +238,9 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     let mut dev_sel_mac = Vec::new();
     let mut dev_sel_ip4 = Vec::new();
     let mut dev_sel_ip6 = Vec::new();
+    let mut dev_split_mac = Vec::new();
+    let mut dev_split_ip4 = Vec::new();
+    let mut dev_split_ip6 = Vec::new();
 
     for d in &cfg.devices {
         if !d.enabled {
@@ -266,7 +279,49 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
                     dev_sel_ip6.push((a, p));
                 }
             }
+            "server" => {
+                if let Some(m) = mac {
+                    dev_split_mac.push(m);
+                }
+                if let Some((IpAddr::V4(a), p)) = cidr {
+                    dev_split_ip4.push((a, p));
+                } else if let Some((IpAddr::V6(a), p)) = cidr {
+                    dev_split_ip6.push((a, p));
+                }
+            }
             _ => {}
+        }
+    }
+    for r in &cfg.split_rules {
+        if !r.enabled {
+            continue;
+        }
+        if r.match_kind == "device" && r.action != "direct" {
+            for m in &r.macs {
+                if let Some(mac) = valid_mac(m) {
+                    dev_split_mac.push(mac);
+                }
+            }
+            for ip in &r.entries {
+                if let Some((IpAddr::V4(a), p)) = parse_cidr(ip) {
+                    dev_split_ip4.push((a, p));
+                } else if let Some((IpAddr::V6(a), p)) = parse_cidr(ip) {
+                    dev_split_ip6.push((a, p));
+                }
+            }
+        } else if r.match_kind == "domain" && r.action != "direct" {
+            for m in &r.src_macs {
+                if let Some(mac) = valid_mac(m) {
+                    dev_sel_mac.push(mac);
+                }
+            }
+            for ip in &r.src_ips {
+                if let Some((IpAddr::V4(a), p)) = parse_cidr(ip) {
+                    dev_sel_ip4.push((a, p));
+                } else if let Some((IpAddr::V6(a), p)) = parse_cidr(ip) {
+                    dev_sel_ip6.push((a, p));
+                }
+            }
         }
     }
     dev_direct_mac.sort();
@@ -275,6 +330,8 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     dev_proxy_mac.dedup();
     dev_sel_mac.sort();
     dev_sel_mac.dedup();
+    dev_split_mac.sort();
+    dev_split_mac.dedup();
 
     let lan_ifaces: Vec<String> = {
         let mut v: Vec<String> = cfg.lan_ifaces.iter().filter_map(|s| valid_iface(s)).collect();
@@ -315,6 +372,8 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     s += &nft_set("direct_nets6", "ipv6_addr", "flags interval; ", &direct_v6);
     s += &nft_set("proxy_nets4", "ipv4_addr", "flags interval; ", &proxy_v4);
     s += &nft_set("proxy_nets6", "ipv6_addr", "flags interval; ", &proxy_v6);
+    s += &nft_set("split_nets4", "ipv4_addr", "flags interval; ", &split_v4);
+    s += &nft_set("split_nets6", "ipv6_addr", "flags interval; ", &split_v6);
     if !smart_v4.is_empty() {
         s += &nft_set("smart_direct4", "ipv4_addr", "flags interval; ", &smart_v4);
     }
@@ -323,6 +382,8 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     }
     s += "\tset dns_proxy4 { type ipv4_addr; flags timeout; }\n";
     s += "\tset dns_proxy6 { type ipv6_addr; flags timeout; }\n";
+    s += "\tset dns_rules4 { type ipv4_addr; flags timeout; }\n";
+    s += "\tset dns_rules6 { type ipv6_addr; flags timeout; }\n";
 
     s += &nft_set("dev_direct_mac", "ether_addr", "", &dev_direct_mac);
     s += &nft_set("dev_direct_ip4", "ipv4_addr", "flags interval; ", &merge_v4(&dev_direct_ip4));
@@ -333,6 +394,9 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     s += &nft_set("dev_sel_mac", "ether_addr", "", &dev_sel_mac);
     s += &nft_set("dev_sel_ip4", "ipv4_addr", "flags interval; ", &merge_v4(&dev_sel_ip4));
     s += &nft_set("dev_sel_ip6", "ipv6_addr", "flags interval; ", &merge_v6(&dev_sel_ip6));
+    s += &nft_set("dev_split_mac", "ether_addr", "", &dev_split_mac);
+    s += &nft_set("dev_split_ip4", "ipv4_addr", "flags interval; ", &merge_v4(&dev_split_ip4));
+    s += &nft_set("dev_split_ip6", "ipv6_addr", "flags interval; ", &merge_v6(&dev_split_ip6));
 
     // TPROXY delivery chains
     s += "\n\tchain to_proxy {\n";
@@ -397,6 +461,17 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     // Explicit direct subnets
     s += "\t\tip daddr @direct_nets4 return\n";
     s += "\t\tip6 daddr @direct_nets6 return\n";
+    // Per-server split routing: dedicated devices & split-rule subnets/dns -> to_rules (engine dispatches per server)
+    s += "\t\tfib daddr type { unreachable, prohibit, blackhole } return\n";
+    s += "\t\tether saddr @dev_split_mac jump to_rules\n";
+    s += "\t\tip saddr @dev_split_ip4 jump to_rules\n";
+    s += "\t\tip6 saddr @dev_split_ip6 jump to_rules\n";
+    s += "\t\tip daddr @split_nets4 jump to_rules\n";
+    s += "\t\tip daddr @dns_rules4 jump to_rules\n";
+    if !cfg.ipv4_only {
+        s += "\t\tip6 daddr @split_nets6 jump to_rules\n";
+        s += "\t\tip6 daddr @dns_rules6 jump to_rules\n";
+    }
     // Per-device PROXY ALL
     s += "\t\tether saddr @dev_proxy_mac jump to_proxy\n";
     s += "\t\tip saddr @dev_proxy_ip4 jump to_proxy\n";
@@ -467,6 +542,12 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
                 s += &format!("\t\tmeta mark set meta mark | {rules_mark:#x}\n");
             }
             _ => {
+                s += &format!("\t\tip daddr @split_nets4 meta mark set meta mark | {rules_mark:#x} return\n");
+                s += &format!("\t\tip daddr @dns_rules4 meta mark set meta mark | {rules_mark:#x} return\n");
+                if !cfg.ipv4_only {
+                    s += &format!("\t\tip6 daddr @split_nets6 meta mark set meta mark | {rules_mark:#x} return\n");
+                    s += &format!("\t\tip6 daddr @dns_rules6 meta mark set meta mark | {rules_mark:#x} return\n");
+                }
                 s += &format!("\t\tip daddr @proxy_nets4 meta mark set meta mark | {tproxy_mark:#x} return\n");
                 s += &format!("\t\tip daddr @dns_proxy4 meta mark set meta mark | {tproxy_mark:#x} return\n");
                 if !cfg.ipv4_only {
@@ -492,8 +573,16 @@ pub fn generate_dnsmasq_nftset(cfg: &RuntimeConfig) -> String {
     if !cfg.dnsmasq_nftset {
         return String::new();
     }
+    let split_domains = plain_domains_for_dnsmasq_rules(cfg);
     let domains = plain_domains_for_dnsmasq(cfg);
     let mut out = String::from("# Auto-generated by rynetd — do not edit\n");
+    for d in split_domains {
+        if cfg.ipv4_only {
+            out += &format!("nftset=/{d}/4#inet#{NFT_TABLE}#dns_rules4\n");
+        } else {
+            out += &format!("nftset=/{d}/4#inet#{NFT_TABLE}#dns_rules4,6#inet#{NFT_TABLE}#dns_rules6\n");
+        }
+    }
     for d in domains {
         if cfg.ipv4_only {
             out += &format!("nftset=/{d}/4#inet#{NFT_TABLE}#dns_proxy4\n");
@@ -525,8 +614,8 @@ mod tests {
         let mut cfg = RuntimeConfig::default();
         cfg.proxy_subnets = vec!["91.108.56.0/22".into()];
         cfg.devices = vec![
-            DevicePolicy { name: "Phone".into(), mac: "AA:BB:CC:DD:EE:FF".into(), ip: "".into(), policy: "proxy_all".into(), enabled: true },
-            DevicePolicy { name: "TV".into(), mac: "11:22:33:44:55:66".into(), ip: "".into(), policy: "direct".into(), enabled: true },
+            DevicePolicy { name: "Phone".into(), mac: "AA:BB:CC:DD:EE:FF".into(), ip: "".into(), policy: "proxy_all".into(), enabled: true, ..Default::default() },
+            DevicePolicy { name: "TV".into(), mac: "11:22:33:44:55:66".into(), ip: "".into(), policy: "direct".into(), enabled: true, ..Default::default() },
         ];
         let nft = generate_nftables(&cfg);
         assert!(!nft.contains("chain output"), "router OUTPUT must be omitted by default");
@@ -587,5 +676,54 @@ mod tests {
         assert!(nft.contains("ip6 daddr @smart_direct6 return"));
         assert!(nft.contains("ip daddr @proxy_nets4 jump to_proxy"));
         assert!(nft.find("ip daddr @proxy_nets4 jump to_proxy").unwrap() < nft.find("ip daddr @smart_direct4 return").unwrap());
+    }
+
+    #[test]
+    fn split_rules_and_device_server_route_via_to_rules() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.dnsmasq_nftset = true;
+        cfg.devices.push(DevicePolicy {
+            name: "AppleTV".into(),
+            mac: "AA:BB:CC:DD:EE:11".into(),
+            ip: "192.168.1.40".into(),
+            policy: "server".into(),
+            target_sub: "s1".into(),
+            target_sub_file: "/tmp/s1.txt".into(),
+            target_server: "FI-1".into(),
+            enabled: true,
+        });
+        cfg.split_rules.push(crate::config::SplitRule {
+            id: "r1".into(),
+            name: "Telegram -> NL".into(),
+            enabled: true,
+            match_kind: "ip".into(),
+            entries: vec!["91.108.56.0/22".into()],
+            action: "server".into(),
+            target_sub: "s1".into(),
+            target_sub_file: "/tmp/s1.txt".into(),
+            target_server: "NL-1".into(),
+            ..Default::default()
+        });
+        cfg.split_rules.push(crate::config::SplitRule {
+            id: "r2".into(),
+            name: "OpenAI -> US".into(),
+            enabled: true,
+            match_kind: "domain".into(),
+            entries: vec!["openai.com".into()],
+            action: "server".into(),
+            target_sub: "s1".into(),
+            target_sub_file: "/tmp/s1.txt".into(),
+            target_server: "US-1".into(),
+            ..Default::default()
+        });
+        let nft = generate_nftables(&cfg);
+        assert!(nft.contains("aa:bb:cc:dd:ee:11"));
+        assert!(nft.contains("ether saddr @dev_split_mac jump to_rules"));
+        assert!(nft.contains("set split_nets4"));
+        assert!(nft.contains("91.108.56.0/22"));
+        assert!(nft.contains("ip daddr @split_nets4 jump to_rules"));
+        assert!(nft.find("ip daddr @split_nets4 jump to_rules").unwrap() < nft.find("ether saddr @dev_proxy_mac jump to_proxy").unwrap());
+        let dm = generate_dnsmasq_nftset(&cfg);
+        assert!(dm.contains("nftset=/openai.com/4#inet#rynet#dns_rules4"));
     }
 }

@@ -98,12 +98,35 @@ if (length(lanIfaces) === 0) lanIfaces = ['br-lan'];
 
 const devices = [];
 uci.foreach('rynet', 'device', s => {
+	const tSub = s.target_sub || '';
 	push(devices, {
 		name: s.name || '',
 		mac: s.mac || '',
 		ip: s.ip || '',
 		policy: s.policy || 'default',
+		target_sub: tSub,
+		target_sub_file: length(tSub) > 0 ? `${subsDir}/${tSub}.txt` : '',
+		target_server: s.target_server || '',
 		enabled: asBool(s.enabled, true)
+	});
+});
+
+const splitRules = [];
+uci.foreach('rynet', 'route_rule', s => {
+	const tSub = s.target_sub || '';
+	push(splitRules, {
+		id: s['.name'],
+		name: s.name || '',
+		enabled: asBool(s.enabled, true),
+		match_kind: s.match_kind || 'domain',
+		entries: asList(s.entry),
+		macs: asList(s.mac),
+		src_ips: asList(s.src_ip),
+		src_macs: asList(s.src_mac),
+		action: s.action || 'server',
+		target_sub: tSub,
+		target_sub_file: length(tSub) > 0 ? `${subsDir}/${tSub}.txt` : '',
+		target_server: s.target_server || ''
 	});
 });
 
@@ -116,7 +139,14 @@ const out = {
 	sub_file: subFile,
 	sub_routing_file: subRoutingFile,
 	auto_interval_secs: asInt(main.auto_interval_secs, 300),
+	auto_margin_ms: asInt(main.auto_margin_ms, 30),
+	auto_transports: splitWords(main.auto_transports || ''),
+	auto_skip_subs: splitWords(main.auto_skip_subs || ''),
 	auto_subs: autoSubs,
+	ping_mode: main.ping_mode || 'proxy',
+	ping_url: main.ping_url || '',
+	ping_timeout_ms: asInt(main.ping_timeout_ms, 3500),
+	ping_parallel: asInt(main.ping_parallel, 8),
 	chain_sub_file: chainSubFile,
 	chain_server: main.chain_server || '',
 	lan_ifaces: lanIfaces,
@@ -133,6 +163,7 @@ const out = {
 	sni_override_dest: asBool(main.sni_override_dest, true),
 	dnsmasq_nftset: asBool(main.dnsmasq_nftset, false),
 	ipv4_only: asBool(main.ipv4_only, false),
+	keepalive: asBool(main.keepalive, false),
 	socks_enabled: asBool(main.socks_enabled, false),
 	socks_listen: main.socks_listen || '127.0.0.1',
 	socks_port: asInt(main.socks_port, 10808),
@@ -141,8 +172,10 @@ const out = {
 	fragment: asBool(main.fragment, false),
 	fragment_length: main.fragment_length || '100-200',
 	fragment_interval: main.fragment_interval || '10-20',
+	sub_headers: main.sub_headers || '',
 	log_level: main.log_level || 'info',
 	geo_dir: '/tmp/rynet/geo',
+	plugins_dir: '/etc/rynet/plugins',
 	control_sock: '/var/run/rynet/control.sock',
 	custom_rules_file: '/etc/rynet/custom_rules.txt',
 	proxy_domains: asList(rules.proxy_domains),
@@ -151,6 +184,7 @@ const out = {
 	direct_subnets: asList(rules.direct_subnets),
 	remote_domain_lists: asList(rules.remote_domain_lists),
 	remote_subnet_lists: asList(rules.remote_subnet_lists),
+	split_rules: splitRules,
 	devices: devices,
 	server_ips: []
 };

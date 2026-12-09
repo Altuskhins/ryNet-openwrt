@@ -32,7 +32,8 @@ pub struct SubMeta {
 
 #[derive(Clone)]
 pub struct FetchOptions {
-    pub client_kind: String, // "rynet" | "happ" | custom UA
+    pub client_kind: String, // "rynet" | "happ" | "custom" | custom UA
+    pub custom_headers: Vec<(String, String)>,
     pub send_hwid: bool,
     pub hwid: String,
     pub protect: Option<Protect>,
@@ -381,6 +382,29 @@ pub fn ensure_hwid(path: &Path) -> String {
     h
 }
 
+pub async fn fetch_bytes(url: &str, protect: Option<Protect>, proxy: Option<&Proxy>) -> Result<Vec<u8>, String> {
+    let headers = vec![("User-Agent", format!("ryNet/{} (OpenWrt)", env!("CARGO_PKG_VERSION")))];
+    let resp = http_get(url, &headers, protect, proxy).await?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("HTTP {}", resp.status));
+    }
+    Ok(resp.body)
+}
+
+pub fn parse_custom_headers(raw: &str) -> Vec<(String, String)> {
+    raw.lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() || v.is_empty() || k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+                return None;
+            }
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
 pub async fn fetch_subscription(url: &str, opts: &FetchOptions) -> Result<(SubMeta, String), String> {
     let proxy = match &opts.via_proxy {
         Some(p) => {
@@ -394,11 +418,21 @@ pub async fn fetch_subscription(url: &str, opts: &FetchOptions) -> Result<(SubMe
     let os_ver = os_ver.trim().to_string();
     let ua = match opts.client_kind.as_str() {
         "happ" => HAPP_AGENT.to_string(),
-        "" | "rynet" => format!("ryNet/{} (Linux {os_ver})", env!("CARGO_PKG_VERSION")),
+        "" | "rynet" | "custom" => format!("ryNet/{} (Linux {os_ver})", env!("CARGO_PKG_VERSION")),
         other => other.to_string(),
     };
     let build_headers = |agent: &str| {
-        let mut h = vec![("User-Agent", agent.to_string())];
+        let mut h: Vec<(&str, String)> = Vec::new();
+        let has_custom_ua = opts.client_kind == "custom"
+            && opts.custom_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+        if !has_custom_ua {
+            h.push(("User-Agent", agent.to_string()));
+        }
+        if opts.client_kind == "custom" {
+            for (k, v) in &opts.custom_headers {
+                h.push((k.as_str(), v.clone()));
+            }
+        }
         if opts.send_hwid && !opts.hwid.is_empty() && url.trim_start().to_ascii_lowercase().starts_with("https://") {
             h.push(("x-hwid", opts.hwid.clone()));
             h.push(("x-device-os", "Linux".into()));
@@ -558,15 +592,33 @@ async fn sync_geo_and_remote_lists(
         refs.push(("geosite".into(), "category-ru".into()));
         refs.push(("geoip".into(), "ru".into()));
     }
+    let mut push_ref = |k: &str, v: &str| {
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim().to_ascii_lowercase();
+        if !v.is_empty() && !v.starts_with("ruleset-") && !(k == "geoip" && v == "private") && !v.contains('/') && !v.contains("..") {
+            let item = (k, v);
+            if !refs.contains(&item) {
+                refs.push(item);
+            }
+        }
+    };
     for l in rules_text.lines() {
-        let parts: Vec<&str> = l.trim().split(',').map(str::trim).collect();
+        let t = l.trim();
+        let parts: Vec<&str> = t.split(',').map(str::trim).collect();
         if parts.len() >= 2 && (parts[0].eq_ignore_ascii_case("GEOSITE") || parts[0].eq_ignore_ascii_case("GEOIP")) {
-            let k = parts[0].to_ascii_lowercase();
-            let v = parts[1].to_ascii_lowercase();
-            if !v.starts_with("ruleset-") && !(k == "geoip" && v == "private") && !v.contains('/') && !v.contains("..") {
-                let item = (k, v);
-                if !refs.contains(&item) {
-                    refs.push(item);
+            push_ref(parts[0], parts[1]);
+        } else {
+            for kw in ["(GEOSITE,", "(GEOIP,"] {
+                let mut rest = t;
+                while let Some(i) = rest.find(kw) {
+                    let after = &rest[i + kw.len()..];
+                    if let Some(end) = after.find(')') {
+                        let k = if kw.contains("GEOSITE") { "geosite" } else { "geoip" };
+                        push_ref(k, &after[..end]);
+                        rest = &after[end + 1..];
+                    } else {
+                        break;
+                    }
                 }
             }
         }

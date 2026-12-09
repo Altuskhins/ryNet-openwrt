@@ -16,6 +16,14 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const IDLE_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 const REARM: Duration = Duration::from_secs(1);
 
+static NETWORK: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> = std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+pub const NETWORK_CHANGED: &str = "network changed";
+
+pub fn cut_on_network_change() {
+    NETWORK.send_modify(|n| *n += 1);
+}
+
 pub struct Relayed {
     pub up: u64,
     pub down: u64,
@@ -25,6 +33,7 @@ pub struct Relayed {
     pub eof: Option<Side>,
     pub quiet: Duration,
     pub gap: Duration,
+    pub cut: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +280,14 @@ where
     A: Local,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    copy_until(local, remote, idle, NETWORK.subscribe()).await
+}
+
+async fn copy_until<A, B>(local: &mut A, remote: &mut B, idle: Duration, mut network: tokio::sync::watch::Receiver<u64>) -> Relayed
+where
+    A: Local,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let idle = idle.min(IDLE_MAX);
     let act = Activity {
         last: Cell::new(Instant::now()),
@@ -302,9 +319,15 @@ where
             _ => Poll::Pending,
         }
     });
+    network.borrow_and_update();
+    let mut cut = false;
     let (idle, error) = tokio::select! {
         r = relay => (false, r.err()),
         _ = watchdog(&act, idle) => (true, None),
+        _ = network.changed() => {
+            cut = true;
+            (false, Some(io::Error::new(io::ErrorKind::ConnectionAborted, NETWORK_CHANGED)))
+        }
     };
     let error_side = error.as_ref().and(act.failed.get());
     let quiet = Instant::now() - act.last.get();
@@ -313,13 +336,33 @@ where
             break;
         }
     }
-    Relayed { up: up.amt, down: down.amt, idle, error, error_side, eof: act.eof_side.get(), quiet, gap: act.gap.get() }
+    Relayed { up: up.amt, down: down.amt, idle, error, error_side, eof: act.eof_side.get(), quiet, gap: act.gap.get(), cut }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_connection_is_cut_when_network_changes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut app, mut local) = tokio::io::duplex(1024);
+                let (mut remote, mut server) = tokio::io::duplex(1024);
+                let net = tokio::sync::watch::Sender::new(0u64);
+                let rx = net.subscribe();
+                let t = tokio::task::spawn_local(async move { copy_until(&mut local, &mut remote, CONN_IDLE, rx).await });
+                let mut buf = [0u8; 4];
+                app.write_all(b"ping").await.unwrap();
+                server.read_exact(&mut buf).await.unwrap();
+                net.send_modify(|n| *n += 1);
+                let r = t.await.unwrap();
+                assert!(r.cut && !r.idle && r.up == 4);
+                assert_eq!(r.error.map(|e| e.to_string()).as_deref(), Some(NETWORK_CHANGED));
+            })
+            .await;
+    }
 
     #[tokio::test(start_paused = true)]
     async fn silent_connection_is_closed() {

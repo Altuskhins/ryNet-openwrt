@@ -73,7 +73,7 @@ fn by_text(text: &str) -> Option<&'static str> {
         t("Сервер не поддерживает HTTP/2 (XHTTP/gRPC)", "The server does not support HTTP/2 (XHTTP/gRPC)")
     } else if has("websocket: bad handshake") || has("httpupgrade: unrecognized reply") || has("http ") && has(" 404") {
         t("Сервер ответил ошибкой HTTP: неверный путь или хост", "The server answered with an HTTP error: wrong path or host")
-    } else if has("failed to lookup") || has("no address") || has("resolved to no addresses") || has("no usable address") {
+    } else if has("failed to lookup") || has("no address") || has("resolved to no addresses") || has("no usable address") || has("dns response") {
         t("Не удалось найти адрес сервера (DNS)", "Could not find the server address (DNS)")
     } else if has("timed out") || has("timeout") {
         t("Таймаут: сервер не ответил вовремя", "Timeout: the server did not answer in time")
@@ -113,6 +113,8 @@ mod tests {
         let hs = Error::Io(io::Error::other("tls: protocol violation: connection closed during handshake"));
         assert!(explain(&hs).starts_with("Разрыв TLS"));
         assert!(explain(&Error::Config("vless: no users".into())).starts_with("Неправильная конфигурация"));
+        let dns = Error::Io(io::Error::other("tuic: bad DoH DNS response"));
+        assert_eq!(explain(&dns), "Не удалось найти адрес сервера (DNS)");
         assert!(explain(&Error::Io(io::Error::other("weird thing"))).starts_with("Ошибка: "));
         let slow = Error::Io(io::Error::other(format!("{}: 9000 of 32768 bytes in 3000 ms", crate::ping::SLOW)));
         assert!(explain(&slow).starts_with("Слишком медленно"));

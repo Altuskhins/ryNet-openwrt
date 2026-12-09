@@ -22,6 +22,7 @@ return view.extend({
 		var subs = subsInfo.subs || [];
 		var servers = srvInfo.servers || [];
 		var pings = {};
+		var aiStatus = {};
 		var selectedSub = '';
 		var collapsedGroups = {};
 		var sortByPing = false;
@@ -319,7 +320,10 @@ return view.extend({
 				var cardChildren = [
 					E('div', { 'class': 'rynet-card-title' }, [
 						E('span', {}, s.name || host || s.id),
-						E('span', { 'class': 'rynet-badge rynet-badge-proxy' }, (s.server_count || 0) + ' серв.')
+						E('div', { 'class': 'rynet-actions' }, [
+							s.plugin_id ? E('span', { 'class': 'rynet-badge rynet-badge-direct' }, 'Плагин') : null,
+							E('span', { 'class': 'rynet-badge rynet-badge-proxy' }, (s.server_count || 0) + ' серв.')
+						].filter(Boolean))
 					]),
 					E('div', { 'class': 'rynet-note rynet-mono' }, host + (s.update_interval > 0 ? (' · авто ' + s.update_interval + 'ч') : '') + (s.via_proxy ? ' · через прокси' : ''))
 				];
@@ -430,9 +434,42 @@ return view.extend({
 				}
 			}, 'Пинг');
 
+			var btnCheckAi = E('button', {
+				'class': 'btn cbi-button-neutral',
+				'title': 'Проверить доступность ChatGPT, Claude и Gemini',
+				'disabled': !s.supported ? '' : null,
+				'click': function() {
+					btnCheckAi.disabled = true;
+					btnCheckAi.textContent = '…';
+					api.checkServices(s.sub_id, s.remarks).then(function(r) {
+						btnCheckAi.disabled = false;
+						btnCheckAi.textContent = 'ИИ';
+						if (r && r.services) {
+							aiStatus[key] = r.services;
+							renderServers();
+						} else if (r && r.error) {
+							ui.addNotification(null, E('p', r.error), 'danger');
+						}
+					}).catch(function() {
+						btnCheckAi.disabled = false;
+						btnCheckAi.textContent = 'ИИ';
+					});
+				}
+			}, 'ИИ');
+
 			var nameCell = [E('strong', {}, s.remarks || '—')];
 			if (isResolvedAuto) {
 				nameCell.push(E('span', { 'class': 'rynet-badge rynet-badge-direct', 'style': 'margin-left:6px' }, '⚡ Авто'));
+			}
+			var ai = aiStatus[key];
+			if (ai) {
+				var aiWrap = E('div', { 'class': 'rynet-ai-bar', 'style': 'margin-top:4px' });
+				[['chatgpt', 'GPT'], ['claude', 'Claude'], ['gemini', 'Gemini']].forEach(function(pair) {
+					var v = ai[pair[0]] || 'unknown';
+					var c = v === 'ok' ? 'rynet-badge-direct' : (v === 'blocked' ? 'rynet-badge-block' : 'rynet-badge-muted');
+					aiWrap.appendChild(E('span', { 'class': 'rynet-badge ' + c }, pair[1] + (v === 'ok' ? ' ✓' : (v === 'blocked' ? ' ✕' : ' ?'))));
+				});
+				nameCell.push(aiWrap);
 			}
 
 			return E('tr', { 'class': (s.active || isResolvedAuto) ? 'is-active' : '' }, [
@@ -440,7 +477,7 @@ return view.extend({
 				E('td', {}, E('span', { 'class': 'rynet-badge rynet-badge-muted' }, s.kind || '?')),
 				E('td', { 'class': 'rynet-mono' }, s.address ? (s.address + ':' + s.port) : '—'),
 				E('td', {}, pEl),
-				E('td', {}, E('div', { 'class': 'rynet-actions' }, [btnOnePing, btnSel]))
+				E('td', {}, E('div', { 'class': 'rynet-actions' }, [btnOnePing, btnCheckAi, btnSel]))
 			]);
 		}
 

@@ -33,6 +33,7 @@ return view.extend({
 		var statResSub = E('div', { 'class': 'rynet-stat-sub' }, '—');
 		var decBody = E('tbody', {});
 		var pingBadge = E('span', { 'class': 'rynet-badge rynet-badge-muted' }, '—');
+		var aiBar = E('span', { 'class': 'rynet-ai-bar' });
 
 		var srvSelect = E('select', { 'class': 'cbi-input-select', 'style': 'min-width:240px;flex:1' });
 		if (servers.length === 0) {
@@ -122,12 +123,16 @@ return view.extend({
 			}
 			list.slice(0, 15).forEach(function(d) {
 				var cls = d.action === 'proxy' ? 'rynet-badge-proxy' : (d.action === 'block' ? 'rynet-badge-block' : 'rynet-badge-direct');
+				var routeLabel = (d.action || '').toUpperCase();
+				if (d.action === 'proxy' && d.via && d.via !== 'proxy' && d.via.indexOf('proxy-') !== 0) {
+					routeLabel = '→ ' + d.via;
+				}
 				decBody.appendChild(E('tr', {}, [
 					E('td', { 'class': 'rynet-mono' }, api.fmtTime(d.ts)),
 					E('td', { 'class': 'rynet-mono' }, d.src || 'router'),
 					E('td', { 'class': 'rynet-mono' }, d.domain ? (d.domain + ' (' + d.dst + ')') : d.dst),
 					E('td', {}, E('span', { 'class': 'rynet-badge rynet-badge-muted' }, (d.protocol || d.network || '').toUpperCase())),
-					E('td', {}, E('span', { 'class': 'rynet-badge ' + cls }, (d.action || '').toUpperCase()))
+					E('td', {}, E('span', { 'class': 'rynet-badge ' + cls }, routeLabel))
 				]));
 			});
 		}
@@ -139,8 +144,12 @@ return view.extend({
 			var srvLabelShort = st.auto_mode
 				? (st.resolved_server ? ('⚡ Авто: ' + st.resolved_server) : '⚡ Автовыбор')
 				: (st.active_server || '');
+			var extra = [];
+			if (st.split_rules_count > 0) extra.push('Правил серверов: ' + st.split_rules_count);
+			if (st.chain_server) extra.push('Цепочка: ' + st.chain_server);
+			if (st.plugins_count > 0) extra.push('Плагинов: ' + st.plugins_count);
 			subEl.textContent = st.running
-				? (api.scopeLabel(st.scope, st.routing_mode) + ' · ' + (st.include_router ? 'Роутер + LAN' : 'Только LAN (роутер мимо VPN)') + (st.nft_active ? ' · TPROXY OK' : ' · nftables не активен'))
+				? (api.scopeLabel(st.scope, st.routing_mode) + ' · ' + (st.include_router ? 'Роутер + LAN' : 'Только LAN (роутер мимо VPN)') + (st.nft_active ? ' · TPROXY OK' : ' · nftables не активен') + (extra.length ? (' · ' + extra.join(' · ')) : ''))
 				: (srvLabelShort ? ('Выбран: ' + srvLabelShort) : 'Выберите сервер во вкладке «Подписки и серверы»');
 
 			statTraffic.textContent = '↓ ' + api.fmtBytes(st.down_bytes) + '  ↑ ' + api.fmtBytes(st.up_bytes);
@@ -250,6 +259,47 @@ return view.extend({
 			}
 		}, 'Пинг');
 
+		var btnCheckAi = E('button', {
+			'class': 'btn cbi-button-neutral',
+			'title': 'Проверить доступность ChatGPT, Claude и Gemini через выбранный сервер',
+			'click': function() {
+				var v = srvSelect.value;
+				if (!v || v.indexOf('::') === -1) return;
+				var idx = v.indexOf('::');
+				var subId = v.slice(0, idx), srv = v.slice(idx + 2);
+				if (srv === '__auto__') {
+					if (st.resolved_sub && st.resolved_server) {
+						subId = st.resolved_sub;
+						srv = st.resolved_server;
+					} else {
+						ui.addNotification(null, E('p', 'Сначала дождитесь выбора сервера автобалансером.'), 'info');
+						return;
+					}
+				}
+				btnCheckAi.disabled = true;
+				aiBar.innerHTML = '';
+				aiBar.appendChild(E('span', { 'class': 'rynet-badge rynet-badge-muted' }, 'проверка ИИ…'));
+				api.checkServices(subId, srv).then(function(res) {
+					btnCheckAi.disabled = false;
+					aiBar.innerHTML = '';
+					if (!res || res.error || !res.services) {
+						aiBar.appendChild(E('span', { 'class': 'rynet-badge rynet-badge-block' }, (res && res.error) || 'ошибка'));
+						return;
+					}
+					[['chatgpt', 'ChatGPT'], ['claude', 'Claude'], ['gemini', 'Gemini']].forEach(function(pair) {
+						var stv = res.services[pair[0]] || 'unknown';
+						var c = stv === 'ok' ? 'rynet-badge-direct' : (stv === 'blocked' ? 'rynet-badge-block' : 'rynet-badge-muted');
+						var mark = stv === 'ok' ? ' ✓' : (stv === 'blocked' ? ' ✕' : ' ?');
+						aiBar.appendChild(E('span', { 'class': 'rynet-badge ' + c }, pair[1] + mark));
+					});
+				}).catch(function() {
+					btnCheckAi.disabled = false;
+					aiBar.innerHTML = '';
+					aiBar.appendChild(E('span', { 'class': 'rynet-badge rynet-badge-block' }, 'таймаут'));
+				});
+			}
+		}, 'Проверить ИИ');
+
 		var btnApplyQuick = E('button', {
 			'class': 'btn cbi-button-apply',
 			'click': function() {
@@ -319,8 +369,10 @@ return view.extend({
 					srvSelect,
 					pingBadge,
 					btnPingSrv,
+					btnCheckAi,
 					btnSwitchSrv,
-					btnReselect
+					btnReselect,
+					aiBar
 				]),
 				E('div', { 'class': 'rynet-row' }, [
 					E('span', { 'class': 'rynet-note' }, 'Охват:'),

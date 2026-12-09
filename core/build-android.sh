@@ -27,10 +27,10 @@ NIGHTLY=${RYNET_NIGHTLY:-nightly}
 if rustup run "$NIGHTLY" rustc --print sysroot >/dev/null 2>&1 \
     && [ -d "$(rustup run "$NIGHTLY" rustc --print sysroot)/lib/rustlib/src/rust/library" ]; then
   export CARGO_TARGET_${T}_RUSTFLAGS="$FLAGS -Zlocation-detail=none -C force-unwind-tables=no -Zunstable-options -Cpanic=immediate-abort"
-  cargo +"$NIGHTLY" build --release -p rv-android --target "$TARGET" -Zbuild-std=std,panic_abort
+  cargo +"$NIGHTLY" build --release -p rv-android --features plugins --target "$TARGET" -Zbuild-std=std,panic_abort
 else
   export CARGO_TARGET_${T}_RUSTFLAGS="$FLAGS"
-  cargo build --release -p rv-android --target "$TARGET"
+  cargo build --release -p rv-android --features plugins --target "$TARGET"
 fi
 mkdir -p "$OUT/$ABI"
 rm -f "$OUT/$ABI"/*.so

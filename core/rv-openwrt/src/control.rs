@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -34,11 +34,23 @@ pub struct DecisionEntry {
 pub struct LogBuffers {
     decisions: Mutex<VecDeque<DecisionEntry>>,
     logs: Mutex<VecDeque<String>>,
+    tag_labels: Mutex<HashMap<String, String>>,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
 impl LogBuffers {
+    pub fn set_tag_labels(&self, labels: HashMap<String, String>) {
+        *self.tag_labels.lock().unwrap_or_else(|e| e.into_inner()) = labels;
+    }
+
     pub fn push_decision(&self, ev: &RouteEvent) {
+        let via = self
+            .tag_labels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ev.via)
+            .cloned()
+            .unwrap_or_else(|| ev.via.clone());
         let entry = DecisionEntry {
             ts: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
             src: ev.src.map(|s| s.ip().to_string()).unwrap_or_default(),
@@ -48,7 +60,7 @@ impl LogBuffers {
             protocol: ev.protocol.unwrap_or("").to_string(),
             inbound: ev.inbound.clone().unwrap_or_default(),
             action: ev.action.to_string(),
-            via: ev.via.clone(),
+            via,
         };
         let mut q = self.decisions.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= MAX_DECISIONS {
@@ -187,6 +199,12 @@ impl DaemonState {
             "quic_mode": self.cfg.quic_mode,
             "socks_enabled": self.cfg.socks_enabled,
             "socks_port": self.cfg.socks_port,
+            "chain_server": self.cfg.chain_server,
+            "fragment": self.cfg.fragment,
+            "keepalive": self.cfg.keepalive,
+            "split_rules_count": self.cfg.split_rules.iter().filter(|r| r.enabled).count(),
+            "split_targets_count": self.cfg.split_targets().len(),
+            "plugins_count": rv_core::plugin::list().as_array().map_or(0, |a| a.iter().filter(|p| p["enabled"] == true).count()),
             "up_bytes": rv_stats::get(rv_stats::Slot::Up),
             "down_bytes": rv_stats::get(rv_stats::Slot::Down),
             "up_bps": self.up_bps,

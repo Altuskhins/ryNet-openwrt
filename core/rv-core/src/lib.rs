@@ -19,6 +19,7 @@ pub mod portroute;
 pub mod procroute;
 mod quic;
 pub mod sniff;
+pub mod services;
 pub mod speedtest;
 mod stage;
 pub mod transport;

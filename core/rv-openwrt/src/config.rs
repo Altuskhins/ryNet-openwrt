@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ pub const INBOUND_SOCKS: &str = "socks";
 
 pub const DEFAULT_GEO_DIR: &str = "/tmp/rynet/geo";
 pub const DEFAULT_SUBS_DIR: &str = "/etc/rynet/subs";
+pub const DEFAULT_PLUGINS_DIR: &str = "/etc/rynet/plugins";
 pub const DEFAULT_CONTROL_SOCK: &str = "/var/run/rynet/control.sock";
 pub const DEFAULT_CUSTOM_RULES: &str = "/etc/rynet/custom_rules.txt";
 pub const DEFAULT_AUTO_SELECTED: &str = "/var/run/rynet/auto_selected.json";
@@ -40,15 +42,77 @@ pub struct DevicePolicy {
     pub name: String,
     pub mac: String,
     pub ip: String,
-    /// "proxy_all" | "selective" | "direct" | "default"
+    /// "proxy_all" | "selective" | "direct" | "server" | "default"
     pub policy: String,
+    pub target_sub: String,
+    pub target_sub_file: String,
+    pub target_server: String,
     pub enabled: bool,
 }
 
 impl Default for DevicePolicy {
     fn default() -> Self {
-        Self { name: String::new(), mac: String::new(), ip: String::new(), policy: "default".into(), enabled: true }
+        Self {
+            name: String::new(),
+            mac: String::new(),
+            ip: String::new(),
+            policy: "default".into(),
+            target_sub: String::new(),
+            target_sub_file: String::new(),
+            target_server: String::new(),
+            enabled: true,
+        }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// "domain" | "ip" | "device"
+    pub match_kind: String,
+    /// Domain entries, IP/CIDR/geoip entries, or device IP/CIDR entries
+    pub entries: Vec<String>,
+    /// Optional MAC addresses for device rules
+    pub macs: Vec<String>,
+    /// Optional source device IP/CIDR restriction for domain/ip rules
+    pub src_ips: Vec<String>,
+    /// Optional source device MAC restriction for domain/ip rules
+    pub src_macs: Vec<String>,
+    /// "server" | "proxy" | "direct" | "block"
+    pub action: String,
+    pub target_sub: String,
+    pub target_sub_file: String,
+    pub target_server: String,
+}
+
+impl Default for SplitRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            match_kind: "domain".into(),
+            entries: Vec::new(),
+            macs: Vec::new(),
+            src_ips: Vec::new(),
+            src_macs: Vec::new(),
+            action: "server".into(),
+            target_sub: String::new(),
+            target_sub_file: String::new(),
+            target_server: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitTarget {
+    pub tag: String,
+    pub sub_id: String,
+    pub sub_file: String,
+    pub server: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,7 +128,14 @@ pub struct RuntimeConfig {
     pub sub_file: String,
     pub sub_routing_file: String,
     pub auto_interval_secs: u64,
+    pub auto_margin_ms: u32,
+    pub auto_transports: Vec<String>,
+    pub auto_skip_subs: Vec<String>,
     pub auto_subs: Vec<AutoSubSource>,
+    pub ping_mode: String,
+    pub ping_url: String,
+    pub ping_timeout_ms: u64,
+    pub ping_parallel: usize,
     pub chain_sub_file: String,
     pub chain_server: String,
     pub lan_ifaces: Vec<String>,
@@ -82,6 +153,7 @@ pub struct RuntimeConfig {
     pub sni_override_dest: bool,
     pub dnsmasq_nftset: bool,
     pub ipv4_only: bool,
+    pub keepalive: bool,
     pub socks_enabled: bool,
     pub socks_listen: String,
     pub socks_port: u16,
@@ -90,8 +162,10 @@ pub struct RuntimeConfig {
     pub fragment: bool,
     pub fragment_length: String,
     pub fragment_interval: String,
+    pub sub_headers: String,
     pub log_level: String,
     pub geo_dir: String,
+    pub plugins_dir: String,
     pub control_sock: String,
     pub custom_rules_file: String,
     pub proxy_domains: Vec<String>,
@@ -100,6 +174,7 @@ pub struct RuntimeConfig {
     pub direct_subnets: Vec<String>,
     pub remote_domain_lists: Vec<String>,
     pub remote_subnet_lists: Vec<String>,
+    pub split_rules: Vec<SplitRule>,
     pub devices: Vec<DevicePolicy>,
     pub server_ips: Vec<IpAddr>,
 }
@@ -115,7 +190,14 @@ impl Default for RuntimeConfig {
             sub_file: String::new(),
             sub_routing_file: String::new(),
             auto_interval_secs: 300,
+            auto_margin_ms: 30,
+            auto_transports: Vec::new(),
+            auto_skip_subs: Vec::new(),
             auto_subs: Vec::new(),
+            ping_mode: "proxy".into(),
+            ping_url: String::new(),
+            ping_timeout_ms: 3500,
+            ping_parallel: 8,
             chain_sub_file: String::new(),
             chain_server: String::new(),
             lan_ifaces: vec!["br-lan".into()],
@@ -132,6 +214,7 @@ impl Default for RuntimeConfig {
             sni_override_dest: true,
             dnsmasq_nftset: false,
             ipv4_only: false,
+            keepalive: false,
             socks_enabled: false,
             socks_listen: "127.0.0.1".into(),
             socks_port: 10808,
@@ -140,8 +223,10 @@ impl Default for RuntimeConfig {
             fragment: false,
             fragment_length: "100-200".into(),
             fragment_interval: "10-20".into(),
+            sub_headers: String::new(),
             log_level: "info".into(),
             geo_dir: DEFAULT_GEO_DIR.into(),
+            plugins_dir: DEFAULT_PLUGINS_DIR.into(),
             control_sock: DEFAULT_CONTROL_SOCK.into(),
             custom_rules_file: DEFAULT_CUSTOM_RULES.into(),
             proxy_domains: Vec::new(),
@@ -150,6 +235,7 @@ impl Default for RuntimeConfig {
             direct_subnets: Vec::new(),
             remote_domain_lists: Vec::new(),
             remote_subnet_lists: Vec::new(),
+            split_rules: Vec::new(),
             devices: Vec::new(),
             server_ips: Vec::new(),
         }
@@ -208,9 +294,64 @@ impl RuntimeConfig {
         out
     }
 
-    pub fn tune_json(&self) -> Value {
+    /// Deduplicated list of distinct secondary VPN servers referenced by enabled split rules
+    /// or per-device server policies, mapped to `rynet-app0`, `rynet-app1`, ...
+    pub fn split_targets(&self) -> Vec<SplitTarget> {
+        let mut out: Vec<SplitTarget> = Vec::new();
+        let mut push = |sub_id: &str, sub_file: &str, server: &str| {
+            let sub_file = sub_file.trim();
+            let server = server.trim();
+            if sub_file.is_empty() || server.is_empty() {
+                return;
+            }
+            if out.iter().any(|t| t.sub_file == sub_file && t.server == server) {
+                return;
+            }
+            let tag = format!("rynet-app{}", out.len());
+            out.push(SplitTarget {
+                tag,
+                sub_id: sub_id.trim().to_string(),
+                sub_file: sub_file.to_string(),
+                server: server.to_string(),
+            });
+        };
+        for d in &self.devices {
+            if d.enabled && d.policy == "server" {
+                push(&d.target_sub, &d.target_sub_file, &d.target_server);
+            }
+        }
+        for r in &self.split_rules {
+            if r.enabled && r.action == "server" {
+                push(&r.target_sub, &r.target_sub_file, &r.target_server);
+            }
+        }
+        out
+    }
+
+    pub fn split_tag_for(&self, targets: &[SplitTarget], sub_file: &str, server: &str) -> Option<String> {
+        let sf = sub_file.trim();
+        let sv = server.trim();
+        targets.iter().find(|t| t.sub_file == sf && t.server == sv).map(|t| t.tag.clone())
+    }
+
+    pub fn split_tag_labels(&self) -> HashMap<String, String> {
+        self.split_targets().into_iter().map(|t| (t.tag, t.server)).collect()
+    }
+
+    pub fn has_mac_split_rules(&self) -> bool {
+        self.devices.iter().any(|d| d.enabled && d.policy == "server" && crate::nft::valid_mac(&d.mac).is_some())
+            || self.split_rules.iter().any(|r| {
+                r.enabled
+                    && (r.macs.iter().any(|m| crate::nft::valid_mac(m).is_some())
+                        || r.src_macs.iter().any(|m| crate::nft::valid_mac(m).is_some()))
+            })
+    }
+
+    pub fn tune_json_with_split(&self, include_split: bool) -> Value {
         let mut v = serde_json::json!({
             "serverDns": self.normalized_server_dns(),
+            "ipv4Only": self.ipv4_only,
+            "keepalive": self.keepalive,
         });
         if self.fragment {
             v["fragment"] = serde_json::json!({
@@ -227,7 +368,45 @@ impl RuntimeConfig {
                 "profile": self.chain_server,
             });
         }
+        if include_split {
+            let targets = self.split_targets();
+            if !targets.is_empty() {
+                let mut cache: HashMap<String, String> = HashMap::new();
+                let mut arr = Vec::with_capacity(targets.len());
+                for t in targets {
+                    let text = if let Some(cached) = cache.get(&t.sub_file) {
+                        Some(cached.clone())
+                    } else if let Ok(body) = std::fs::read_to_string(&t.sub_file) {
+                        cache.insert(t.sub_file.clone(), body.clone());
+                        Some(body)
+                    } else {
+                        tracing::warn!("split target subscription file missing: {}", t.sub_file);
+                        None
+                    };
+                    if let Some(cfg_text) = text {
+                        arr.push(serde_json::json!({
+                            "config": cfg_text,
+                            "profile": t.server,
+                            "tag": t.tag,
+                        }));
+                    } else {
+                        // Fail-closed: keep tag mapped to a missing profile so Tune inserts Blackhole instead of leaking
+                        arr.push(serde_json::json!({
+                            "config": "{}",
+                            "profile": "__missing__",
+                            "tag": t.tag,
+                        }));
+                    }
+                }
+                v["servers"] = Value::Array(arr);
+            }
+        }
         v
+    }
+
+    #[allow(dead_code)]
+    pub fn tune_json(&self) -> Value {
+        self.tune_json_with_split(true)
     }
 
     pub fn sub_routing_json(&self) -> Option<Value> {
@@ -237,13 +416,82 @@ impl RuntimeConfig {
         std::fs::read_to_string(&self.sub_routing_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object)
     }
 
-    /// Translate router-friendly lists + remote lists + optional custom Mihomo rules into rv-rules Mihomo syntax.
+    /// Translate per-server split rules, device server policies, router lists, remote lists,
+    /// and optional custom Mihomo rules into `rv-rules` Mihomo syntax.
     pub fn build_user_rules(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
-        // Force-proxy TPROXY port always goes via PROXY (per-device proxy_all + proxy_subnets + dnsmasq nftset)
+        let targets = self.split_targets();
+
+        // 1. User-defined per-server / split routing rules (highest priority, evaluated in order)
+        for r in &self.split_rules {
+            if !r.enabled {
+                continue;
+            }
+            let target = match r.action.as_str() {
+                "server" => {
+                    let Some(tag) = self.split_tag_for(&targets, &r.target_sub_file, &r.target_server) else {
+                        continue;
+                    };
+                    tag
+                }
+                "proxy" => "PROXY".to_string(),
+                "direct" => "DIRECT".to_string(),
+                "block" => "REJECT".to_string(),
+                _ => continue,
+            };
+
+            let src_conds = build_src_conds(&r.src_macs, &r.src_ips);
+            match r.match_kind.as_str() {
+                "device" => {
+                    for m in &r.macs {
+                        if let Some(mac) = crate::nft::valid_mac(m) {
+                            lines.push(format!("PROCESS-NAME,{mac},{target}"));
+                        }
+                    }
+                    for entry in &r.entries {
+                        if let Some(cond) = src_cidr_cond(entry) {
+                            lines.push(format!("{cond},{target}"));
+                        }
+                    }
+                }
+                "ip" => {
+                    for entry in &r.entries {
+                        if let Some(cond) = subnet_entry_cond(entry) {
+                            emit_with_src(&mut lines, &src_conds, &cond, &target);
+                        }
+                    }
+                }
+                _ => {
+                    // "domain"
+                    for entry in &r.entries {
+                        if let Some(cond) = domain_entry_cond(entry) {
+                            emit_with_src(&mut lines, &src_conds, &cond, &target);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Per-device dedicated server policies (from Devices tab)
+        for d in &self.devices {
+            if !d.enabled || d.policy != "server" {
+                continue;
+            }
+            let Some(tag) = self.split_tag_for(&targets, &d.target_sub_file, &d.target_server) else {
+                continue;
+            };
+            if let Some(mac) = crate::nft::valid_mac(&d.mac) {
+                lines.push(format!("PROCESS-NAME,{mac},{tag}"));
+            }
+            if let Some(cond) = src_cidr_cond(&d.ip) {
+                lines.push(format!("{cond},{tag}"));
+            }
+        }
+
+        // 3. Force-proxy TPROXY port always goes via main PROXY (per-device proxy_all + proxy_subnets + dnsmasq nftset)
         lines.push(format!("INBOUND,{INBOUND_TPROXY_PROXY},PROXY"));
 
-        // Explicit direct domains & subnets take priority over proxy lists
+        // 4. Explicit direct domains & subnets take priority over generic proxy lists
         for entry in &self.direct_domains {
             if let Some(rule) = domain_entry_to_mihomo(entry, "DIRECT") {
                 lines.push(rule);
@@ -255,14 +503,14 @@ impl RuntimeConfig {
             }
         }
 
-        // Proxy domains (SNI / Host)
+        // 5. Generic proxy domains (SNI / Host)
         for entry in &self.proxy_domains {
             if let Some(rule) = domain_entry_to_mihomo(entry, "PROXY") {
                 lines.push(rule);
             }
         }
 
-        // Remote domain lists cached in geo_dir as geosite-<key>.list
+        // 6. Remote domain lists cached in geo_dir as geosite-<key>.list
         for url in &self.remote_domain_lists {
             let u = url.trim();
             if u.starts_with("https://") || u.starts_with("http://") {
@@ -271,14 +519,14 @@ impl RuntimeConfig {
             }
         }
 
-        // Proxy subnets
+        // 7. Generic proxy subnets
         for entry in &self.proxy_subnets {
             if let Some(rule) = subnet_entry_to_mihomo(entry, "PROXY") {
                 lines.push(rule);
             }
         }
 
-        // Remote subnet lists cached in geo_dir as geoip-<key>.list
+        // 8. Remote subnet lists cached in geo_dir as geoip-<key>.list
         for url in &self.remote_subnet_lists {
             let u = url.trim();
             if u.starts_with("https://") || u.starts_with("http://") {
@@ -287,7 +535,7 @@ impl RuntimeConfig {
             }
         }
 
-        // Optional custom raw Mihomo rules file
+        // 9. Optional custom raw Mihomo rules file
         if !self.custom_rules_file.is_empty()
             && let Ok(custom) = std::fs::read_to_string(&self.custom_rules_file)
         {
@@ -306,14 +554,22 @@ impl RuntimeConfig {
         self.active_server == AUTO_SERVER_TAG || self.active_sub == AUTO_ALL_SUB
     }
 
-    pub fn apply_tune(&self, profile: &mut rv_config::Profile) -> Result<(), String> {
+    fn apply_tune_inner(&self, profile: &mut rv_config::Profile, include_split: bool) -> Result<(), String> {
         let dns_cfg = self.normalized_server_dns();
         if let Err(e) = rv_net::bootstrap::configure(&dns_cfg) {
             tracing::warn!("invalid server_dns {dns_cfg:?}: {e}; falling back to auto");
             let _ = rv_net::bootstrap::configure("auto");
         }
-        rv_core::tune::Tune::from_json(&self.tune_json())?.apply(profile)?;
+        rv_core::tune::Tune::from_json(&self.tune_json_with_split(include_split))?.apply(profile)?;
         Ok(())
+    }
+
+    pub fn apply_tune(&self, profile: &mut rv_config::Profile) -> Result<(), String> {
+        self.apply_tune_inner(profile, true)
+    }
+
+    pub fn apply_tune_for_probe(&self, profile: &mut rv_config::Profile) -> Result<(), String> {
+        self.apply_tune_inner(profile, false)
     }
 
     pub fn sub_routing_json_for(&self, path: &str) -> Option<Value> {
@@ -338,6 +594,9 @@ impl RuntimeConfig {
         let mut seen = std::collections::HashSet::new();
         for src in sources {
             if src.file.is_empty() {
+                continue;
+            }
+            if self.active_sub == AUTO_ALL_SUB && self.auto_skip_subs.iter().any(|x| x == &src.id) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&src.file) else { continue };
@@ -371,7 +630,6 @@ impl RuntimeConfig {
     pub fn load_profile(&self) -> Result<rv_config::Profile, String> {
         if self.is_auto() {
             let candidates = self.collect_auto_candidates();
-            // Prefer the last live-selected server if recorded in /var/run/rynet/auto_selected.json
             let chosen = std::fs::read_to_string(DEFAULT_AUTO_SELECTED)
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -402,82 +660,158 @@ impl RuntimeConfig {
     }
 }
 
-pub fn domain_entry_to_mihomo(raw: &str, target: &str) -> Option<String> {
+fn build_src_conds(src_macs: &[String], src_ips: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in src_macs {
+        if let Some(mac) = crate::nft::valid_mac(m) {
+            out.push(format!("PROCESS-NAME,{mac}"));
+        }
+    }
+    for ip in src_ips {
+        if let Some(c) = src_cidr_cond(ip) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn emit_with_src(lines: &mut Vec<String>, src_conds: &[String], cond: &str, target: &str) {
+    if src_conds.is_empty() {
+        lines.push(format!("{cond},{target}"));
+    } else {
+        for sc in src_conds {
+            lines.push(format!("AND,(({sc}),({cond})),{target}"));
+        }
+    }
+}
+
+fn src_cidr_cond(raw: &str) -> Option<String> {
+    let s = raw.split('#').next().unwrap_or("").trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (ip, prefix) = crate::nft::parse_cidr(s)?;
+    match ip {
+        IpAddr::V4(v4) => Some(format!("SRC-IP-CIDR,{v4}/{prefix}")),
+        IpAddr::V6(v6) => Some(format!("SRC-IP-CIDR6,{v6}/{prefix}")),
+    }
+}
+
+fn domain_entry_cond(raw: &str) -> Option<String> {
     let s = raw.split('#').next().unwrap_or("").trim();
     if s.is_empty() {
         return None;
     }
     let lower = s.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("geosite:") {
-        return (!rest.is_empty()).then(|| format!("GEOSITE,{rest},{target}"));
+        return (!rest.is_empty()).then(|| format!("GEOSITE,{rest}"));
     }
     if let Some(rest) = lower.strip_prefix("full:") {
-        return (!rest.is_empty()).then(|| format!("DOMAIN,{rest},{target}"));
+        return (!rest.is_empty()).then(|| format!("DOMAIN,{rest}"));
     }
     if let Some(rest) = lower.strip_prefix("domain:") {
-        return (!rest.is_empty()).then(|| format!("DOMAIN-SUFFIX,{rest},{target}"));
+        return (!rest.is_empty()).then(|| format!("DOMAIN-SUFFIX,{rest}"));
     }
     if let Some(rest) = lower.strip_prefix("keyword:") {
-        return (!rest.is_empty()).then(|| format!("DOMAIN-KEYWORD,{rest},{target}"));
+        return (!rest.is_empty()).then(|| format!("DOMAIN-KEYWORD,{rest}"));
     }
     if let Some(rest) = s.strip_prefix("regexp:") {
-        return (!rest.is_empty()).then(|| format!("DOMAIN-REGEX,{rest},{target}"));
+        return (!rest.is_empty()).then(|| format!("DOMAIN-REGEX,{rest}"));
     }
     let clean = lower.trim_start_matches("*.").trim_start_matches("+.").trim_start_matches('.');
     if clean.is_empty() || clean.contains(char::is_whitespace) {
         return None;
     }
-    Some(format!("DOMAIN-SUFFIX,{clean},{target}"))
+    Some(format!("DOMAIN-SUFFIX,{clean}"))
 }
 
-pub fn subnet_entry_to_mihomo(raw: &str, target: &str) -> Option<String> {
+fn subnet_entry_cond(raw: &str) -> Option<String> {
     let s = raw.split('#').next().unwrap_or("").trim();
     if s.is_empty() {
         return None;
     }
     let lower = s.to_ascii_lowercase();
     if let Some(code) = lower.strip_prefix("geoip:") {
-        return (!code.is_empty()).then(|| format!("GEOIP,{code},{target}"));
+        return (!code.is_empty()).then(|| format!("GEOIP,{code}"));
     }
     let (ip, prefix) = crate::nft::parse_cidr(s)?;
     match ip {
-        IpAddr::V4(v4) => Some(format!("IP-CIDR,{v4}/{prefix},{target}")),
-        IpAddr::V6(v6) => Some(format!("IP-CIDR6,{v6}/{prefix},{target}")),
+        IpAddr::V4(v4) => Some(format!("IP-CIDR,{v4}/{prefix}")),
+        IpAddr::V6(v6) => Some(format!("IP-CIDR6,{v6}/{prefix}")),
     }
 }
 
-/// Extract plain domain suffixes suitable for dnsmasq nftset rules.
+pub fn domain_entry_to_mihomo(raw: &str, target: &str) -> Option<String> {
+    domain_entry_cond(raw).map(|c| format!("{c},{target}"))
+}
+
+pub fn subnet_entry_to_mihomo(raw: &str, target: &str) -> Option<String> {
+    subnet_entry_cond(raw).map(|c| format!("{c},{target}"))
+}
+
+fn extract_plain_domain(raw: &str) -> Option<String> {
+    let s = raw.split('#').next().unwrap_or("").trim().to_ascii_lowercase();
+    let dom = s
+        .strip_prefix("domain:")
+        .or_else(|| s.strip_prefix("full:"))
+        .or_else(|| s.strip_prefix("*."))
+        .or_else(|| s.strip_prefix("+."))
+        .or_else(|| s.strip_prefix('.'))
+        .unwrap_or(&s);
+    if !dom.is_empty()
+        && !dom.contains(':')
+        && dom.len() <= 253
+        && dom.contains('.')
+        && dom.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !dom.starts_with('.')
+        && !dom.ends_with('.')
+        && !dom.contains("..")
+    {
+        Some(dom.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract plain domain suffixes for `dns_rules4/6` (split rules targeting specific servers / block).
+pub fn plain_domains_for_dnsmasq_rules(cfg: &RuntimeConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in &cfg.split_rules {
+        if !r.enabled || r.match_kind != "domain" || r.action == "direct" {
+            continue;
+        }
+        for e in &r.entries {
+            if out.len() >= 2048 {
+                return out;
+            }
+            if let Some(d) = extract_plain_domain(e)
+                && !out.iter().any(|x| x == &d)
+            {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// Extract plain domain suffixes suitable for dnsmasq `dns_proxy4/6` nftset rules.
 pub fn plain_domains_for_dnsmasq(cfg: &RuntimeConfig) -> Vec<String> {
+    let split_doms = plain_domains_for_dnsmasq_rules(cfg);
     let mut out = Vec::new();
     let mut push = |raw: &str| {
         if out.len() >= 4096 {
             return;
         }
-        let s = raw.split('#').next().unwrap_or("").trim().to_ascii_lowercase();
-        let dom = s
-            .strip_prefix("domain:")
-            .or_else(|| s.strip_prefix("full:"))
-            .or_else(|| s.strip_prefix("*."))
-            .or_else(|| s.strip_prefix("+."))
-            .or_else(|| s.strip_prefix('.'))
-            .unwrap_or(&s);
-        if !dom.is_empty()
-            && !dom.contains(':')
-            && dom.len() <= 253
-            && dom.contains('.')
-            && dom.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-            && !dom.starts_with('.')
-            && !dom.ends_with('.')
-            && !dom.contains("..")
-            && !out.iter().any(|x| x == dom)
+        if let Some(dom) = extract_plain_domain(raw)
+            && !split_doms.iter().any(|x| x == &dom)
+            && !out.iter().any(|x| x == &dom)
         {
-            out.push(dom.to_string());
+            out.push(dom);
         }
     };
     for d in &cfg.proxy_domains {
         push(d);
     }
-    // Also include remote domain lists if already downloaded in geo_dir (capped at 4096 entries to keep dnsmasq light)
     for url in &cfg.remote_domain_lists {
         let key = rv_rules::mihomo::rule_set_key(url.trim());
         let path = cfg.geo_path().join(format!("geosite-{key}.list"));
@@ -527,5 +861,93 @@ mod tests {
         cfg.custom_dns = vec!["1.1.1.1".into(), "9.9.9.9:5353".into(), "https://dns.google/dns-query".into()];
         let addrs = cfg.custom_system_dns_addrs();
         assert_eq!(addrs, vec!["1.1.1.1:53".parse().unwrap(), "9.9.9.9:5353".parse().unwrap()]);
+    }
+
+    #[test]
+    fn split_rules_dedup_targets_and_translate_cleanly() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.devices.push(DevicePolicy {
+            name: "Apple TV".into(),
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            ip: "192.168.1.40".into(),
+            policy: "server".into(),
+            target_sub: "s1".into(),
+            target_sub_file: "/tmp/s1.txt".into(),
+            target_server: "FI-1".into(),
+            enabled: true,
+        });
+        cfg.split_rules.push(SplitRule {
+            id: "r1".into(),
+            name: "AI".into(),
+            enabled: true,
+            match_kind: "domain".into(),
+            entries: vec!["openai.com".into(), "claude.ai".into()],
+            action: "server".into(),
+            target_sub: "s2".into(),
+            target_sub_file: "/tmp/s2.txt".into(),
+            target_server: "US-1".into(),
+            ..Default::default()
+        });
+        cfg.split_rules.push(SplitRule {
+            id: "r2".into(),
+            name: "PC YouTube -> FI-1".into(),
+            enabled: true,
+            match_kind: "domain".into(),
+            entries: vec!["youtube.com".into()],
+            src_macs: vec!["11:22:33:44:55:66".into()],
+            action: "server".into(),
+            target_sub: "s1".into(),
+            target_sub_file: "/tmp/s1.txt".into(),
+            target_server: "FI-1".into(),
+            ..Default::default()
+        });
+        let targets = cfg.split_targets();
+        assert_eq!(targets.len(), 2, "FI-1 must be deduplicated across device and split rule");
+        assert_eq!(targets[0].tag, "rynet-app0");
+        assert_eq!(targets[0].server, "FI-1");
+        assert_eq!(targets[1].tag, "rynet-app1");
+        assert_eq!(targets[1].server, "US-1");
+        assert!(cfg.has_mac_split_rules());
+
+        let mihomo = cfg.build_user_rules();
+        assert!(mihomo.contains("DOMAIN-SUFFIX,openai.com,rynet-app1"));
+        assert!(mihomo.contains("AND,((PROCESS-NAME,11:22:33:44:55:66),(DOMAIN-SUFFIX,youtube.com)),rynet-app0"));
+        assert!(mihomo.contains("PROCESS-NAME,aa:bb:cc:dd:ee:ff,rynet-app0"));
+        assert!(mihomo.contains("SRC-IP-CIDR,192.168.1.40/32,rynet-app0"));
+
+        let tr = rv_rules::mihomo::translate(
+            &mihomo,
+            &rv_rules::mihomo::Targets {
+                direct: "direct".into(),
+                reject: "block".into(),
+                proxy: "proxy".into(),
+                known: vec!["rynet-app0".into(), "rynet-app1".into()],
+            },
+        );
+        assert!(tr.warnings.is_empty(), "unexpected warnings: {:?}", tr.warnings);
+        let router = rv_rules::Router::new(&serde_json::json!({ "rules": tr.rules }), &Default::default()).unwrap();
+        let c1 = rv_rules::RouteCtx {
+            domain: Some("chatgpt.openai.com"),
+            ip: None,
+            source_ip: Some("192.168.1.99".parse().unwrap()),
+            port: 443,
+            network: rv_rules::Network::Tcp,
+            protocol: Some("tls"),
+            inbound_tag: Some(INBOUND_TPROXY_RULES),
+            process: None,
+        };
+        assert_eq!(router.route(&c1), rv_rules::Decision::Outbound("rynet-app1".into()));
+
+        let c2 = rv_rules::RouteCtx {
+            domain: Some("www.youtube.com"),
+            ip: None,
+            source_ip: Some("192.168.1.77".parse().unwrap()),
+            port: 443,
+            network: rv_rules::Network::Tcp,
+            protocol: Some("tls"),
+            inbound_tag: Some(INBOUND_TPROXY_RULES),
+            process: Some("11:22:33:44:55:66"),
+        };
+        assert_eq!(router.route(&c2), rv_rules::Decision::Outbound("rynet-app0".into()));
     }
 }

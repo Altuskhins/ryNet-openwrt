@@ -21,12 +21,11 @@ const REASON_FAILOVER: u8 = 2;
 const REASON_RESELECT: u8 = 3;
 const REASON_RELOAD: u8 = 4;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(3500);
 const PROBE_OVERALL_CAP: Duration = Duration::from_secs(12);
-const PROBE_PARALLEL: usize = 8;
 const FAILOVER_DEBOUNCE_SECS: u64 = 15;
+#[cfg(test)]
 const HYSTERESIS_MIN_MS: u32 = 25;
-const HYSTERESIS_PCT: u32 = 75; // switch only if new_ms <= cur_ms * 75% AND cur_ms - new_ms >= 25ms
+const HYSTERESIS_PCT: u32 = 75; // switch only if new_ms <= cur_ms * 75% AND cur_ms - new_ms >= margin_ms
 
 pub type CandidateBuilder = Rc<dyn Fn(&RuntimeConfig, &AutoCandidate) -> Result<(Rc<Engine>, String), String>>;
 
@@ -97,11 +96,23 @@ pub struct PickOutcome {
 /// Choose the winning candidate index with anti-flapping hysteresis.
 /// - `force`: always pick the lowest-RTT candidate (startup / manual reselect).
 /// - `failover`: prefer switching away from `current_idx` if any other candidate is alive.
+#[cfg(test)]
 pub fn pick_winner(
     results: &[Option<u32>],
     current_idx: Option<usize>,
     force: bool,
     failover: bool,
+) -> Option<PickOutcome> {
+    pick_winner_with(results, current_idx, force, failover, HYSTERESIS_MIN_MS, &[])
+}
+
+pub fn pick_winner_with(
+    results: &[Option<u32>],
+    current_idx: Option<usize>,
+    force: bool,
+    failover: bool,
+    margin_ms: u32,
+    preferred: &[bool],
 ) -> Option<PickOutcome> {
     let alive_list: Vec<(usize, u32)> = results
         .iter()
@@ -113,9 +124,17 @@ pub fn pick_winner(
         return None;
     }
 
-    let best_overall = alive_list.iter().copied().min_by_key(|&(_, ms)| ms)?;
+    let pref_alive: Vec<(usize, u32)> = if preferred.len() == results.len() && preferred.iter().any(|&p| p) {
+        alive_list.iter().copied().filter(|&(i, _)| preferred[i]).collect()
+    } else {
+        Vec::new()
+    };
+    let pool = if pref_alive.is_empty() { &alive_list } else { &pref_alive };
+
+    let best_overall = pool.iter().copied().min_by_key(|&(_, ms)| ms)?;
     let best_alt = current_idx
-        .and_then(|cur| alive_list.iter().copied().filter(|&(i, _)| i != cur).min_by_key(|&(_, ms)| ms));
+        .and_then(|cur| pool.iter().copied().filter(|&(i, _)| i != cur).min_by_key(|&(_, ms)| ms))
+        .or_else(|| current_idx.and_then(|cur| alive_list.iter().copied().filter(|&(i, _)| i != cur).min_by_key(|&(_, ms)| ms)));
 
     if failover {
         if let Some((idx, ms)) = best_alt {
@@ -132,7 +151,6 @@ pub fn pick_winner(
 
     let cur = current_idx.unwrap();
     let Some(cur_ms) = results.get(cur).copied().flatten() else {
-        // Current server failed probe -> switch immediately to best alive
         let (idx, ms) = best_overall;
         return Some(PickOutcome { idx, ms, switched: idx != cur, alive });
     };
@@ -142,8 +160,13 @@ pub fn pick_winner(
         return Some(PickOutcome { idx: cur, ms: cur_ms, switched: false, alive });
     }
 
-    // Anti-flapping hysteresis: require >= 25ms AND >= 25% faster to switch
-    let much_faster = cur_ms.saturating_sub(best_ms) >= HYSTERESIS_MIN_MS
+    // If current server is NOT in preferred transports while a preferred one is alive, switch.
+    if !pref_alive.is_empty() && !preferred.get(cur).copied().unwrap_or(false) {
+        return Some(PickOutcome { idx: best_idx, ms: best_ms, switched: true, alive });
+    }
+
+    let min_ms = margin_ms.max(10);
+    let much_faster = cur_ms.saturating_sub(best_ms) >= min_ms
         && (best_ms as u64) * 100 <= (cur_ms as u64) * (HYSTERESIS_PCT as u64);
     if much_faster {
         Some(PickOutcome { idx: best_idx, ms: best_ms, switched: true, alive })
@@ -161,23 +184,39 @@ async fn probe_candidates(cfg: &RuntimeConfig, candidates: &[AutoCandidate]) -> 
     let dns_cfg = cfg.normalized_server_dns();
     let _ = rv_net::bootstrap::configure(&dns_cfg);
 
+    let mode = match cfg.ping_mode.to_ascii_lowercase().as_str() {
+        "tcp" => Mode::Tcp,
+        "icmp" => Mode::Icmp,
+        _ => Mode::Proxy,
+    };
+    let timeout = Duration::from_millis(cfg.ping_timeout_ms.clamp(1500, 10_000));
+    let parallel = cfg.ping_parallel.clamp(2, 24);
+    let custom_url = (!cfg.ping_url.trim().is_empty())
+        .then(|| rv_core::ping::ProbeUrl::parse(cfg.ping_url.trim()))
+        .flatten();
+    let custom_url = Rc::new(custom_url);
+
     let protect = protect_mark(cfg.effective_outbound_mark());
-    let sem = Rc::new(Semaphore::new(PROBE_PARALLEL));
+    let sem = Rc::new(Semaphore::new(parallel));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Option<u32>)>();
 
     let mut handles = Vec::with_capacity(n);
     for (idx, cand) in candidates.iter().enumerate() {
         let mut prof = cand.profile.clone();
-        if cfg.apply_tune(&mut prof).is_err() {
+        if cfg.apply_tune_for_probe(&mut prof).is_err() {
             let _ = tx.send((idx, None));
             continue;
         }
         let sem_c = sem.clone();
         let tx_c = tx.clone();
         let prot_c = protect.clone();
+        let url_c = custom_url.clone();
         handles.push(tokio::task::spawn_local(async move {
             let _permit = sem_c.acquire().await.ok();
-            let r = rv_core::ping::ping_with(&prof, Mode::Proxy, Some(prot_c), PROBE_TIMEOUT).await.ok();
+            let r = match url_c.as_ref() {
+                Some(u) => rv_core::ping::ping_url(&prof, mode, Some(prot_c), timeout, u).await.ok(),
+                None => rv_core::ping::ping_with(&prof, mode, Some(prot_c), timeout).await.ok(),
+            };
             let _ = tx_c.send((idx, r));
         }));
     }
@@ -304,7 +343,19 @@ pub async fn run_auto_loop(
 
         let total = candidates.len();
         let now = now_secs();
-        match pick_winner(&results, current_idx, force, failover) {
+        let preferred: Vec<bool> = if cfg.auto_transports.is_empty() {
+            Vec::new()
+        } else {
+            candidates
+                .iter()
+                .map(|c| {
+                    let k = rv_core::describe::kind(&c.profile).to_ascii_lowercase();
+                    cfg.auto_transports.iter().any(|want| k.contains(&want.trim().to_ascii_lowercase()))
+                })
+                .collect()
+        };
+        let margin_ms = if cfg.auto_margin_ms == 0 { 30 } else { cfg.auto_margin_ms };
+        match pick_winner_with(&results, current_idx, force, failover, margin_ms, &preferred) {
             Some(win) => {
                 let cand = &candidates[win.idx];
                 let need_swap = win.switched || state.borrow().resolved_server.is_empty();
@@ -425,5 +476,11 @@ mod tests {
         // Forced reselect ignores hysteresis
         let w6 = pick_winner(&r2, Some(1), true, false).unwrap();
         assert_eq!((w6.idx, w6.ms, w6.switched), (0, 55, true));
+
+        // Preferred transport picks alive preferred server even if non-preferred is slightly faster
+        let r7 = vec![Some(40), Some(70), Some(90)];
+        let pref = vec![false, true, false];
+        let w7 = pick_winner_with(&r7, None, false, false, 30, &pref).unwrap();
+        assert_eq!((w7.idx, w7.ms), (1, 70));
     }
 }

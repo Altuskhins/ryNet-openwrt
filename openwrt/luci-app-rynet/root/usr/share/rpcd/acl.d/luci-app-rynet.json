@@ -8,10 +8,14 @@
 					"listSubs",
 					"listServers",
 					"listDevices",
+					"listSplitRules",
+					"listPlugins",
+					"pluginLogs",
 					"getLocalLinks",
 					"getCustomRules",
 					"getLogs",
-					"inspectRouting"
+					"inspectRouting",
+					"exportConfig"
 				],
 				"service": [ "list" ]
 			},
@@ -29,10 +33,22 @@
 					"selectServer",
 					"reselectAuto",
 					"pingServers",
+					"checkServices",
 					"saveRouting",
+					"saveSplitRules",
 					"saveCustomRules",
 					"saveDevices",
 					"saveSettings",
+					"pluginUploadChunk",
+					"pluginInspect",
+					"pluginInstall",
+					"pluginEnable",
+					"pluginDeny",
+					"pluginGlobal",
+					"pluginRemove",
+					"pluginClearLogs",
+					"pluginImportServers",
+					"importConfig",
 					"updateGeo",
 					"clearLogs"
 				]

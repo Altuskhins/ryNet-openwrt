@@ -198,6 +198,55 @@ fn protocols_need_an_enabled_plugin() {
     assert!(other.main_outbound().unwrap().kind.is_proxy(), "still a server, just not usable yet");
 }
 
+#[test]
+fn another_process_installing_toggling_and_removing_is_picked_up() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let body = format!(
+        r#"{EXPORTS} (func (export "rn_init") (result i32) i32.const 0) (func (export "rn_event") (param i32 i32 i32) (result i32) i32.const 0)"#
+    );
+    let m = manifest(json!({ "id": "dev.rynet.hot", "protocols": ["hotproto"] }));
+    let other = fresh_dir();
+    assert!(init(&other).is_empty());
+    install(&module(&body, &m), Vec::new()).unwrap();
+    let dir = fresh_dir();
+    assert!(init(&dir).is_empty());
+    assert!(for_protocol("hotproto").is_none());
+    let wait = || std::thread::sleep(RESCAN + std::time::Duration::from_millis(50));
+    for f in ["dev.rynet.hot.wasm", "dev.rynet.hot.json"] {
+        std::fs::copy(other.join(f), dir.join(f)).unwrap();
+    }
+    wait();
+    let p = for_protocol("hotproto").expect("installed by the other process");
+    let off = Grants { enabled: false, ..p.grants() };
+    write_grants(&dir, "dev.rynet.hot", &off).unwrap();
+    wait();
+    assert!(for_protocol("hotproto").is_none(), "turned off by the other process");
+    assert!(Arc::ptr_eq(&p, &by_id("dev.rynet.hot").unwrap()), "the loaded module is kept, only the grants are reread");
+    std::fs::remove_file(dir.join("dev.rynet.hot.wasm")).unwrap();
+    wait();
+    assert!(by_id("dev.rynet.hot").is_none(), "removed by the other process");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn counters_from_the_vpn_process_reach_the_screen() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = install_wat(
+        &format!(
+            r#"{EXPORTS} (func (export "rn_init") (result i32) i32.const 0) (func (export "rn_event") (param i32 i32 i32) (result i32) i32.const 0)"#
+        ),
+        json!({ "id": "dev.rynet.count" }),
+    );
+    p.diag.conns.fetch_add(5, Relaxed);
+    p.diag.changed();
+    let dir = p.dir.clone().unwrap();
+    assert!(init(&dir).is_empty());
+    let fresh = by_id("dev.rynet.count").unwrap();
+    assert!(!Arc::ptr_eq(&p, &fresh));
+    assert_eq!(fresh.summary()["diag"]["connections"], 5);
+}
+
 fn testplug() -> Option<Vec<u8>> {
     let path = std::env::var_os("RYNET_TEST_PLUGINS")
         .map(PathBuf::from)
@@ -205,7 +254,7 @@ fn testplug() -> Option<Vec<u8>> {
     match std::fs::read(path.join("rynet_testplug.wasm")) {
         Ok(b) => Some(b),
         Err(_) => {
-            eprintln!("skipped: plugins are not built");
+            eprintln!("skipped: build plugins first (core/verify/plugins.sh)");
             None
         }
     }
@@ -366,7 +415,7 @@ fn plugin_file(name: &str) -> Option<Vec<u8>> {
 
 fn interop(server_env: &str, plugins: &[&str]) -> Option<(String, u16)> {
     let Some(addr) = std::env::var(server_env).ok() else {
-        eprintln!("skipped: {server_env} is not set");
+        eprintln!("skipped: {server_env} is not set (core/verify/plugins.sh)");
         return None;
     };
     let dir = fresh_dir();
@@ -485,7 +534,7 @@ fn naive_talks_to_sing_box() {
 fn amneziawg_talks_to_amneziawg_go() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(cfg) = std::env::var("RYNET_AWG") else {
-        eprintln!("skipped: RYNET_AWG is not set");
+        eprintln!("skipped: RYNET_AWG is not set (core/verify/plugins.sh)");
         return;
     };
     let cfg: Value = serde_json::from_str(&cfg).unwrap();
@@ -669,7 +718,7 @@ fn simple_obfs_is_a_stream_transport_for_any_protocol() {
 fn wireguard_rides_a_turn_relay() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (Ok(awg), Ok(turn)) = (std::env::var("RYNET_AWG"), std::env::var("RYNET_TURN")) else {
-        eprintln!("skipped: RYNET_AWG and RYNET_TURN are needed");
+        eprintln!("skipped: RYNET_AWG and RYNET_TURN are needed (core/verify/plugins.sh)");
         return;
     };
     let awg: Value = serde_json::from_str(&awg).unwrap();
@@ -720,4 +769,121 @@ fn wireguard_rides_a_turn_relay() {
     for id in ["dev.rynet.turn", "dev.rynet.amneziawg"] {
         assert_eq!(by_id(id).unwrap().diag.traps.load(Relaxed), 0, "{}", logs(id));
     }
+}
+
+#[test]
+fn warp_registers_and_reaches_cloudflare() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var("RYNET_WARP_LIVE").is_err() {
+        eprintln!("skipped: RYNET_WARP_LIVE is not set");
+        return;
+    }
+    let dir = fresh_dir();
+    assert!(init(&dir).is_empty());
+    install(&plugin_file("warp").expect("plugin warp is not built"), Vec::new()).unwrap();
+    let mut g = json!({});
+    for (env, key) in [("RYNET_WARP_MASK", "mask"), ("RYNET_WARP_ENDPOINT", "endpoint"), ("RYNET_WARP_PORT", "port")] {
+        if let Ok(v) = std::env::var(env) {
+            g[key] = json!(v);
+        }
+    }
+    set_global("dev.rynet.warp", &g).unwrap();
+    let v = provider::servers("dev.rynet.warp").unwrap_or_else(|e| panic!("{e}\n{}", logs("dev.rynet.warp")));
+    let link = v["links"].as_str().unwrap().lines().next().unwrap().to_string();
+    let (_, ob) = outbound::parse_link(&link).expect("the warp link parses");
+    let kv = std::fs::read(dir.join("dev.rynet.warp.kv.json")).unwrap();
+    assert!(!kv.windows(7).any(|w| w == b"private") || !seal::sealing(), "the device key is sealed on disk");
+    run(async {
+        let proxy = Proxy::build(&profile("warp", ob["settings"].clone()), "proxy", None).unwrap();
+        let t0 = std::time::Instant::now();
+        let mut s = proxy
+            .connect(rv_vless::Address::Domain("www.cloudflare.com".into()), 80)
+            .await
+            .unwrap_or_else(|e| panic!("warp: {e}\n{}", logs("dev.rynet.warp")));
+        s.write_all(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut body = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut body)).await.expect("trace in 20 s").unwrap();
+        let text = String::from_utf8_lossy(&body);
+        eprintln!("warp: trace in {:?}\n{}", t0.elapsed(), text.lines().filter(|l| l.starts_with("warp=") || l.starts_with("colo=")).collect::<Vec<_>>().join(" "));
+        assert!(text.contains("warp=on") || text.contains("warp=plus"), "{text}");
+    });
+}
+
+#[test]
+fn mullvad_signs_in_and_lists_servers_from_a_mock_api() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(file) = std::env::var_os("RYNET_MULLVAD_MOCK_WASM").and_then(|p| std::fs::read(p).ok()) else {
+        eprintln!("skipped: RYNET_MULLVAD_MOCK_WASM is not set");
+        return;
+    };
+    let dir = fresh_dir();
+    assert!(init(&dir).is_empty());
+    install(&file, Vec::new()).unwrap();
+    set_global("dev.rynet.mullvad", &json!({ "account": "1111 2222 3333 4444" })).unwrap();
+    let e = provider::servers("dev.rynet.mullvad").unwrap_err();
+    assert!(e.contains("не нашёл такой номер"), "{e}");
+    set_global("dev.rynet.mullvad", &json!({ "account": "1234 5678 9012 3456" })).unwrap();
+    let listed = list();
+    assert!(listed[0]["global"].get("account").is_none(), "the account number never goes back to the interface");
+    assert_eq!(listed[0]["secrets"], json!(["account"]));
+    set_global("dev.rynet.mullvad", &json!({ "per_city": "all" })).unwrap();
+    let v = provider::servers("dev.rynet.mullvad").unwrap_or_else(|e| panic!("{e}\n{}", logs("dev.rynet.mullvad")));
+    let links: Vec<&str> = v["links"].as_str().unwrap().lines().collect();
+    assert_eq!(links.len(), 4, "{links:?}");
+    assert!(v["expire"].as_u64().unwrap() > 1_800_000_000);
+    let (name, ob) = outbound::parse_link(links[0]).unwrap();
+    assert!(name.contains("Gothenburg"), "{name}");
+    assert_eq!(ob["protocol"], "mullvad");
+    assert_eq!(ob["settings"]["server"], "185.213.154.68");
+    let again = provider::servers("dev.rynet.mullvad").unwrap();
+    assert_eq!(again["links"], v["links"], "a second refresh reuses the device");
+    if let Ok(api) = std::env::var("RYNET_MULLVAD_MOCK_API") {
+        let mut c = std::net::TcpStream::connect(api.trim_start_matches("http://")).unwrap();
+        std::io::Write::write_all(&mut c, b"DELETE /accounts/v1/devices HTTP/1.0\r\n\r\n").unwrap();
+        std::io::Read::read_to_end(&mut c, &mut Vec::new()).unwrap();
+        provider::servers("dev.rynet.mullvad").unwrap();
+        assert!(logs("dev.rynet.mullvad").to_string().contains("was removed from the account"), "{}", logs("dev.rynet.mullvad"));
+    }
+}
+
+#[test]
+fn stand_wireguard_directly_and_through_turn() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(cfg) = std::env::var("RYNET_STAND_WG") else {
+        eprintln!("skipped: RYNET_STAND_WG is not set");
+        return;
+    };
+    let cfg: Value = serde_json::from_str(&cfg).unwrap();
+    let dir = fresh_dir();
+    assert!(init(&dir).is_empty());
+    for p in ["awg", "turn"] {
+        install(&plugin_file(p).unwrap_or_else(|| panic!("plugin {p} is not built")), Vec::new()).unwrap();
+    }
+    let wg = |server: &Value, port: &Value| {
+        json!({ "server": server, "server_port": port, "private_key": cfg["private"], "peer_public_key": cfg["public"],
+                "local_address": [cfg["address"]], "dns": ["1.1.1.1"] })
+    };
+    let mut ways = vec![("direct", json!({ "outbounds": [{ "tag": "proxy", "protocol": "wireguard", "settings": wg(&cfg["server"], &cfg["port"]) }] }))];
+    if let Some(t) = cfg.get("turn") {
+        let ob = json!({ "tag": "proxy", "protocol": "wireguard", "settings": wg(&t["peer_host"], &t["peer_port"]),
+            "streamSettings": { "network": "turn", "turnSettings": { "turn_host": t["host"], "turn_port": t["port"], "username": t["user"], "password": t["pass"], "dtls": true } } });
+        ways.push(("turn", json!({ "outbounds": [ob] })));
+    }
+    run(async {
+        for (what, text) in ways {
+            let prof = rv_config::parse_subscription(&text.to_string()).unwrap().remove(0);
+            let proxy = Proxy::build(&prof, "proxy", None).unwrap();
+            let t0 = std::time::Instant::now();
+            let mut s = tokio::time::timeout(Duration::from_secs(30), proxy.connect(rv_vless::Address::Ipv4([1, 1, 1, 1]), 80))
+                .await
+                .unwrap_or_else(|_| panic!("{what}: connect hangs\n{}\n{}", logs("dev.rynet.amneziawg"), logs("dev.rynet.turn")))
+                .unwrap_or_else(|e| panic!("{what}: {e}\n{}\n{}", logs("dev.rynet.amneziawg"), logs("dev.rynet.turn")));
+            s.write_all(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut body = Vec::new();
+            tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut body)).await.expect("reply in 20 s").unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.starts_with("HTTP/1.1 "), "{what}: {text}");
+            eprintln!("{what}: internet through the stand in {:?}", t0.elapsed());
+        }
+    });
 }

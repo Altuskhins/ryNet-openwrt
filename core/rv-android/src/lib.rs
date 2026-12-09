@@ -101,7 +101,6 @@ fn prepare(
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default(),
         background: opts_json.get("background").and_then(|v| v.as_bool()).unwrap_or(false),
-        ..Default::default()
     };
     if rv_core::engine::tunnel_dns(&mut profile_owned, &opts, &[]) {
         tracing::info!(target: "rv::core", "dns: none set, names go to {} through the tunnel, local ones to the system resolver", rv_core::engine::TUNNEL_DNS);
@@ -209,6 +208,7 @@ fn start(
                     while engine_net.changed().await.is_ok() {
                         tracing::info!(target: "rv::core", "network changed: pools reset");
                         h.current().reset_pools();
+                        rv_core::pipe::cut_on_network_change();
                     }
                 });
             }
@@ -556,6 +556,48 @@ pub extern "system" fn Java_dev_yzewe_rynet_core_Native_countries<'l>(
     let remarks = jstr(&mut env, &remarks);
     let tune = jstr(&mut env, &tune);
     let r = countries(&mut env, &service, &config, &remarks, parallel, timeout_ms, &tune);
+    drop(config);
+    purge();
+    match r {
+        Ok(s) => env.new_string(s).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(e) => {
+            throw(&mut env, &e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn services(env: &mut JNIEnv, service: &JObject, config: &str, remarks: &str, timeout_ms: jint, tune: &str) -> Result<String, String> {
+    let all = rv_config::parse_subscription_dial(config).map_err(|e| e.to_string())?;
+    let tune_json: serde_json::Value = serde_json::from_str(tune).unwrap_or_default();
+    rv_net::bootstrap::configure(tune_json.get("serverDns").and_then(|v| v.as_str()).unwrap_or("auto")).map_err(|e| e.to_string())?;
+    let tune = rv_core::tune::Tune::from_json(&tune_json)?;
+    let mut profile = rv_config::find_profile(&all, remarks).ok_or("server not found")?;
+    tune.apply(&mut profile)?;
+    let protect = if service.is_null() { None } else { Some(make_protect(env, service)?) };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let timeout = std::time::Duration::from_millis(if timeout_ms > 0 { timeout_ms as u64 } else { 10000 });
+    let res = rt.block_on(rv_core::services::services(&profile, protect, timeout));
+    rt.shutdown_background();
+    let map: serde_json::Map<String, serde_json::Value> = res.into_iter().map(|(k, a)| (k.to_string(), serde_json::json!(a.name()))).collect();
+    Ok(serde_json::Value::Object(map).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_yzewe_rynet_core_Native_services<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    service: JObject<'l>,
+    config: JString<'l>,
+    remarks: JString<'l>,
+    timeout_ms: jint,
+    tune: JString<'l>,
+) -> jni::sys::jstring {
+    journal::init();
+    let config = jstr(&mut env, &config);
+    let remarks = jstr(&mut env, &remarks);
+    let tune = jstr(&mut env, &tune);
+    let r = services(&mut env, &service, &config, &remarks, timeout_ms, &tune);
     drop(config);
     purge();
     match r {

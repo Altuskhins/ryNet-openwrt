@@ -74,6 +74,7 @@ fn condition(kind: &str, value: &str, line: usize, cx: &mut Ctx<'_>) -> Result<V
             vec![("sourceIP", list(value.to_string()))]
         }
         "IN-NAME" | "INBOUND" => vec![("inboundTag", list(value.to_string()))],
+        "PROCESS-NAME" => vec![("processName", list(value.to_string()))],
         "GEOIP" => vec![("ip", list(format!("geoip:{}", value.to_ascii_lowercase())))],
         "DST-PORT" => vec![("port", json!(value.replace('/', ",")))],
         "SRC-PORT" => {
