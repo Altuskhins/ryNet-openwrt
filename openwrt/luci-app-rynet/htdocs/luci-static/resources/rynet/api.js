@@ -158,7 +158,7 @@ return baseclass.extend({
 
 	_readAiCache: function() {
 		try {
-			return JSON.parse(window.localStorage.getItem('rynet_ai_cache_v1') || '{}') || {};
+			return JSON.parse(window.localStorage.getItem('rynet_ai_cache_v2') || '{}') || {};
 		} catch (e) {
 			return {};
 		}
@@ -166,8 +166,15 @@ return baseclass.extend({
 
 	_writeAiCache: function(cache) {
 		try {
-			window.localStorage.setItem('rynet_ai_cache_v1', JSON.stringify(cache));
+			window.localStorage.setItem('rynet_ai_cache_v2', JSON.stringify(cache));
 		} catch (e) {}
+	},
+
+	_packAi: function(services, details) {
+		if (!services) return null;
+		var out = Object.assign({}, services);
+		if (details && typeof details === 'object') out._details = details;
+		return out;
 	},
 
 	getCachedAi: function(subId, server) {
@@ -176,7 +183,7 @@ return baseclass.extend({
 		var entry = this._readAiCache()[key];
 		if (!entry || !entry.services) return null;
 		if ((Date.now() - (entry.ts || 0)) > 30 * 60 * 1000) return null;
-		return entry.services;
+		return this._packAi(entry.services, entry.details);
 	},
 
 	fetchAi: function(subId, server, force) {
@@ -192,9 +199,9 @@ return baseclass.extend({
 			delete self._aiInFlight[key];
 			if (r && r.services) {
 				var c = self._readAiCache();
-				c[key] = { ts: Date.now(), services: r.services };
+				c[key] = { ts: Date.now(), services: r.services, details: r.details || {} };
 				self._writeAiCache(c);
-				return r.services;
+				return self._packAi(r.services, r.details);
 			}
 			return null;
 		}).catch(function() {
@@ -217,10 +224,16 @@ return baseclass.extend({
 			return wrap;
 		}
 		if (!services) return wrap;
+		var details = services._details || {};
 		[['chatgpt', 'GPT'], ['claude', 'Claude'], ['gemini', 'Gemini']].forEach(function(pair) {
-			var v = services[pair[0]] || 'unknown';
+			var key = pair[0], label = pair[1];
+			var v = services[key] || 'unknown';
+			var d = details[key] || '';
 			var c = v === 'ok' ? 'rynet-badge-direct' : (v === 'blocked' ? 'rynet-badge-block' : 'rynet-badge-muted');
-			wrap.appendChild(E('span', { 'class': 'rynet-badge ' + c }, pair[1] + (v === 'ok' ? ' ✓' : (v === 'blocked' ? ' ✕' : ' ?'))));
+			var sym = v === 'ok' ? ' ✓' : (v === 'blocked' ? ' ✕' : ' ?');
+			var stateRu = v === 'ok' ? 'доступен' : (v === 'blocked' ? 'заблокирован' : 'не удалось определить');
+			var tip = label + ': ' + stateRu + (d ? ' (' + d + ')' : '') + (onRefresh ? ' — нажмите, чтобы перепроверить' : '');
+			wrap.appendChild(E('span', { 'class': 'rynet-badge ' + c, 'title': tip }, label + sym));
 		});
 		return wrap;
 	}

@@ -610,6 +610,13 @@ fn cmd_geo(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_services(args: &[String]) -> Result<(), String> {
+    if std::env::var_os("RUST_LOG").is_some() {
+        let filter = tracing_subscriber::EnvFilter::from_default_env();
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).without_time())
+            .try_init();
+    }
     plugins::init_plugins(None);
     let file = flag_value(args, "--file").ok_or("usage: rynetd services --file <sub_file> --server <name> [--server-dns auto] [--timeout 8000]")?;
     let server = flag_value(args, "--server").ok_or("missing --server")?;
@@ -636,13 +643,21 @@ fn cmd_services(args: &[String]) -> Result<(), String> {
     let res = rt.block_on(async move {
         rv_net::set_system_servers(system_dns);
         let prot = protect_mark(mark);
-        rv_core::services::services(&prof, Some(prot), Duration::from_millis(timeout_ms)).await
+        rv_core::services::services_detailed(&prof, Some(prot), Duration::from_millis(timeout_ms)).await
     });
     let mut map = serde_json::Map::new();
-    for (name, access) in res {
-        map.insert(name.to_string(), json!(access.name()));
+    let mut details = serde_json::Map::new();
+    for (name, check) in res {
+        map.insert(name.to_string(), json!(check.access.name()));
+        if let Some(d) = check.detail {
+            details.insert(name.to_string(), json!(d));
+        }
     }
-    println!("{}", serde_json::to_string(&json!({ "ok": true, "server": server, "services": map })).map_err(|e| e.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string(&json!({ "ok": true, "server": server, "services": map, "details": details }))
+            .map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
