@@ -1,12 +1,15 @@
-.rynet-wrap {
+:root {
 	--rn-card-bg: var(--background-color-high, rgba(128, 128, 128, 0.06));
-	--rn-card-border: var(--border-color-medium, rgba(128, 128, 128, 0.22));
+	--rn-card-border: var(--border-color-medium, rgba(128, 128, 128, 0.25));
 	--rn-muted: var(--text-color-medium, #80868b);
 	--rn-accent: var(--primary, #3b82f6);
 	--rn-ok: #10b981;
 	--rn-warn: #f59e0b;
 	--rn-err: #ef4444;
 	--rn-radius: 10px;
+}
+
+.rynet-wrap {
 	display: flex;
 	flex-direction: column;
 	gap: 14px;
@@ -159,8 +162,33 @@
 .rynet-field {
 	display: flex;
 	flex-direction: column;
-	gap: 4px;
+	gap: 5px;
+	flex: 0 0 auto;
+	width: 100%;
+	box-sizing: border-box;
+}
+
+.rynet-row > .rynet-field {
 	flex: 1 1 180px;
+	width: auto;
+}
+
+.rynet-modal-form {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	width: 100%;
+	box-sizing: border-box;
+}
+
+.rynet-modal-form input[type="text"],
+.rynet-modal-form input[type="number"],
+.rynet-modal-form input[type="password"],
+.rynet-modal-form select,
+.rynet-modal-form textarea {
+	width: 100%;
+	max-width: 100%;
+	box-sizing: border-box;
 }
 
 .rynet-field label {

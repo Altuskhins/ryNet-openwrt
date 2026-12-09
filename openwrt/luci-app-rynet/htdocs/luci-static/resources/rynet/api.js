@@ -8,7 +8,7 @@ return baseclass.extend({
 		var link = document.createElement('link');
 		link.id = 'rynet-css';
 		link.rel = 'stylesheet';
-		link.href = L.resource('view/rynet/rynet.css') + '?v=4';
+		link.href = L.resource('view/rynet/rynet.css') + '?v=5';
 		document.head.appendChild(link);
 	},
 

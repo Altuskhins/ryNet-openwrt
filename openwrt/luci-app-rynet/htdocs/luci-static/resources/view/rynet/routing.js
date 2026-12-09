@@ -362,7 +362,7 @@ return view.extend({
 			}, editIdx >= 0 ? 'Сохранить правило' : 'Добавить правило');
 
 			ui.showModal(editIdx >= 0 ? 'Редактировать правило' : 'Новое правило маршрутизации', [
-				E('div', { 'style': 'display:flex;flex-direction:column;gap:12px' }, [
+				E('div', { 'class': 'rynet-modal-form' }, [
 					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Название правила'), nameIn]),
 					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Что сопоставлять'), kindBar]),
 					macFieldWrap,
