@@ -23,6 +23,36 @@ return view.extend({
 		var servers = srvInfo.servers || [];
 		var pings = {};
 		var aiStatus = {};
+		var aiLoading = {};
+
+		function checkServerAi(subId, remarks, force) {
+			if (!subId || !remarks || remarks === '__auto__') return;
+			var key = subId + '::' + remarks;
+			if (!force) {
+				var cached = api.getCachedAi(subId, remarks);
+				if (cached) {
+					aiStatus[key] = cached;
+					renderServers();
+					return;
+				}
+			}
+			if (aiLoading[key]) return;
+			aiLoading[key] = true;
+			renderServers();
+			api.fetchAi(subId, remarks, !!force).then(function(res) {
+				delete aiLoading[key];
+				if (res) aiStatus[key] = res;
+				renderServers();
+			});
+		}
+
+		function syncActiveServerAi() {
+			var sub = isAutoMode() ? (statusInfo.resolved_sub || '') : activeSubId();
+			var srv = isAutoMode() ? (statusInfo.resolved_server || '') : activeServerName();
+			if (sub && srv && srv !== '__auto__') {
+				checkServerAi(sub, srv, false);
+			}
+		}
 		var selectedSub = '';
 		var collapsedGroups = {};
 		var sortByPing = false;
@@ -111,6 +141,7 @@ return view.extend({
 				renderAutoBar();
 				renderServerTabs();
 				renderServers();
+				syncActiveServerAi();
 			});
 		}
 
@@ -412,7 +443,9 @@ return view.extend({
 					api.selectServer(s.sub_id, s.remarks).then(function(r) {
 						if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
 						else ui.addNotification(null, E('p', 'Активный сервер: ' + s.remarks), 'info');
-						return reloadAll();
+						return reloadAll().then(function() {
+							checkServerAi(s.sub_id, s.remarks, false);
+						});
 					});
 				}
 			}, s.active ? 'Активен' : (s.supported ? 'Выбрать' : 'Не подд.'));
@@ -434,42 +467,15 @@ return view.extend({
 				}
 			}, 'Пинг');
 
-			var btnCheckAi = E('button', {
-				'class': 'btn cbi-button-neutral',
-				'title': 'Проверить доступность ChatGPT, Claude и Gemini',
-				'disabled': !s.supported ? '' : null,
-				'click': function() {
-					btnCheckAi.disabled = true;
-					btnCheckAi.textContent = '…';
-					api.checkServices(s.sub_id, s.remarks).then(function(r) {
-						btnCheckAi.disabled = false;
-						btnCheckAi.textContent = 'ИИ';
-						if (r && r.services) {
-							aiStatus[key] = r.services;
-							renderServers();
-						} else if (r && r.error) {
-							ui.addNotification(null, E('p', r.error), 'danger');
-						}
-					}).catch(function() {
-						btnCheckAi.disabled = false;
-						btnCheckAi.textContent = 'ИИ';
-					});
-				}
-			}, 'ИИ');
-
 			var nameCell = [E('strong', {}, s.remarks || '—')];
 			if (isResolvedAuto) {
 				nameCell.push(E('span', { 'class': 'rynet-badge rynet-badge-direct', 'style': 'margin-left:6px' }, '⚡ Авто'));
 			}
-			var ai = aiStatus[key];
-			if (ai) {
-				var aiWrap = E('div', { 'class': 'rynet-ai-bar', 'style': 'margin-top:4px' });
-				[['chatgpt', 'GPT'], ['claude', 'Claude'], ['gemini', 'Gemini']].forEach(function(pair) {
-					var v = ai[pair[0]] || 'unknown';
-					var c = v === 'ok' ? 'rynet-badge-direct' : (v === 'blocked' ? 'rynet-badge-block' : 'rynet-badge-muted');
-					aiWrap.appendChild(E('span', { 'class': 'rynet-badge ' + c }, pair[1] + (v === 'ok' ? ' ✓' : (v === 'blocked' ? ' ✕' : ' ?'))));
-				});
-				nameCell.push(aiWrap);
+			var ai = aiStatus[key] || api.getCachedAi(s.sub_id, s.remarks);
+			if (aiLoading[key] || ai) {
+				nameCell.push(E('div', { 'style': 'margin-top:4px' }, [
+					api.renderAiBadges(ai, !!aiLoading[key], function() { checkServerAi(s.sub_id, s.remarks, true); })
+				]));
 			}
 
 			return E('tr', { 'class': (s.active || isResolvedAuto) ? 'is-active' : '' }, [
@@ -477,7 +483,7 @@ return view.extend({
 				E('td', {}, E('span', { 'class': 'rynet-badge rynet-badge-muted' }, s.kind || '?')),
 				E('td', { 'class': 'rynet-mono' }, s.address ? (s.address + ':' + s.port) : '—'),
 				E('td', {}, pEl),
-				E('td', {}, E('div', { 'class': 'rynet-actions' }, [btnOnePing, btnCheckAi, btnSel]))
+				E('td', {}, E('div', { 'class': 'rynet-actions' }, [btnOnePing, btnSel]))
 			]);
 		}
 
@@ -678,6 +684,7 @@ return view.extend({
 		renderAutoBar();
 		renderServerTabs();
 		renderServers();
+		syncActiveServerAi();
 
 		serversCardEl = E('div', { 'class': 'rynet-card' }, [
 			E('div', { 'class': 'rynet-card-title' }, [

@@ -29,11 +29,42 @@ return view.extend({
 		var statFlowsSub = E('div', { 'class': 'rynet-stat-sub' }, '—');
 		var statSrv = E('div', { 'class': 'rynet-stat-val' }, '—');
 		var statSrvSub = E('div', { 'class': 'rynet-stat-sub' }, '—');
+		var statSrvAi = E('div', { 'style': 'margin-top:6px' });
 		var statRes = E('div', { 'class': 'rynet-stat-val' }, '—');
 		var statResSub = E('div', { 'class': 'rynet-stat-sub' }, '—');
 		var decBody = E('tbody', {});
 		var pingBadge = E('span', { 'class': 'rynet-badge rynet-badge-muted' }, '—');
 		var aiBar = E('span', { 'class': 'rynet-ai-bar' });
+		var lastActiveAiKey = '';
+		var selAiTimer = null;
+
+		function updateAiSlot(host, subId, srv, force) {
+			host.innerHTML = '';
+			if (!subId || !srv || srv === '__auto__') return;
+			var cached = !force ? api.getCachedAi(subId, srv) : null;
+			var refresh = function() { updateAiSlot(host, subId, srv, true); };
+			if (cached) {
+				host.appendChild(api.renderAiBadges(cached, false, refresh));
+				return;
+			}
+			host.appendChild(api.renderAiBadges(null, true, null));
+			api.fetchAi(subId, srv, !!force).then(function(res) {
+				host.innerHTML = '';
+				if (res) host.appendChild(api.renderAiBadges(res, false, refresh));
+			});
+		}
+
+		function syncDropdownAi(force) {
+			var v = srvSelect.value || '';
+			if (!v || v.indexOf('::') === -1) { aiBar.innerHTML = ''; return; }
+			var idx = v.indexOf('::');
+			var subId = v.slice(0, idx), srv = v.slice(idx + 2);
+			if (srv === '__auto__') {
+				subId = st.resolved_sub || '';
+				srv = st.resolved_server || '';
+			}
+			updateAiSlot(aiBar, subId, srv, force);
+		}
 
 		var srvSelect = E('select', { 'class': 'cbi-input-select', 'style': 'min-width:240px;flex:1' });
 		if (servers.length === 0) {
@@ -176,6 +207,15 @@ return view.extend({
 				btnReselect.style.display = 'none';
 			}
 
+			var curAiSub = st.auto_mode ? (st.resolved_sub || '') : (st.active_sub || '');
+			var curAiSrv = st.auto_mode ? (st.resolved_server || '') : (st.active_server || '');
+			var curAiKey = (curAiSub && curAiSrv && curAiSrv !== '__auto__') ? (curAiSub + '::' + curAiSrv) : '';
+			if (curAiKey !== lastActiveAiKey) {
+				lastActiveAiKey = curAiKey;
+				if (curAiKey) updateAiSlot(statSrvAi, curAiSub, curAiSrv, false);
+				else statSrvAi.innerHTML = '';
+			}
+
 			var ovAvail = st.storage ? Math.round((st.storage.overlay_avail_kb || 0) / 1024 * 10) / 10 : 0;
 			var tmpAvail = st.storage ? Math.round((st.storage.tmp_avail_kb || 0) / 1024) : 0;
 			var ramMb = st.rss_kb ? (st.rss_kb / 1024).toFixed(1) + ' МБ RAM' : 'Остановлен';
@@ -259,46 +299,10 @@ return view.extend({
 			}
 		}, 'Пинг');
 
-		var btnCheckAi = E('button', {
-			'class': 'btn cbi-button-neutral',
-			'title': 'Проверить доступность ChatGPT, Claude и Gemini через выбранный сервер',
-			'click': function() {
-				var v = srvSelect.value;
-				if (!v || v.indexOf('::') === -1) return;
-				var idx = v.indexOf('::');
-				var subId = v.slice(0, idx), srv = v.slice(idx + 2);
-				if (srv === '__auto__') {
-					if (st.resolved_sub && st.resolved_server) {
-						subId = st.resolved_sub;
-						srv = st.resolved_server;
-					} else {
-						ui.addNotification(null, E('p', 'Сначала дождитесь выбора сервера автобалансером.'), 'info');
-						return;
-					}
-				}
-				btnCheckAi.disabled = true;
-				aiBar.innerHTML = '';
-				aiBar.appendChild(E('span', { 'class': 'rynet-badge rynet-badge-muted' }, 'проверка ИИ…'));
-				api.checkServices(subId, srv).then(function(res) {
-					btnCheckAi.disabled = false;
-					aiBar.innerHTML = '';
-					if (!res || res.error || !res.services) {
-						aiBar.appendChild(E('span', { 'class': 'rynet-badge rynet-badge-block' }, (res && res.error) || 'ошибка'));
-						return;
-					}
-					[['chatgpt', 'ChatGPT'], ['claude', 'Claude'], ['gemini', 'Gemini']].forEach(function(pair) {
-						var stv = res.services[pair[0]] || 'unknown';
-						var c = stv === 'ok' ? 'rynet-badge-direct' : (stv === 'blocked' ? 'rynet-badge-block' : 'rynet-badge-muted');
-						var mark = stv === 'ok' ? ' ✓' : (stv === 'blocked' ? ' ✕' : ' ?');
-						aiBar.appendChild(E('span', { 'class': 'rynet-badge ' + c }, pair[1] + mark));
-					});
-				}).catch(function() {
-					btnCheckAi.disabled = false;
-					aiBar.innerHTML = '';
-					aiBar.appendChild(E('span', { 'class': 'rynet-badge rynet-badge-block' }, 'таймаут'));
-				});
-			}
-		}, 'Проверить ИИ');
+		srvSelect.addEventListener('change', function() {
+			if (selAiTimer) window.clearTimeout(selAiTimer);
+			selAiTimer = window.setTimeout(function() { syncDropdownAi(false); }, 250);
+		});
 
 		var btnApplyQuick = E('button', {
 			'class': 'btn cbi-button-apply',
@@ -355,7 +359,8 @@ return view.extend({
 				E('div', { 'class': 'rynet-card' }, [
 					E('div', { 'class': 'rynet-card-title' }, 'Активный сервер'),
 					statSrv,
-					statSrvSub
+					statSrvSub,
+					statSrvAi
 				]),
 				E('div', { 'class': 'rynet-card' }, [
 					E('div', { 'class': 'rynet-card-title' }, 'Память и Flash'),
@@ -369,7 +374,6 @@ return view.extend({
 					srvSelect,
 					pingBadge,
 					btnPingSrv,
-					btnCheckAi,
 					btnSwitchSrv,
 					btnReselect,
 					aiBar

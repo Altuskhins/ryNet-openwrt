@@ -195,9 +195,36 @@ return view.extend({
 			var srvSel = E('select', { 'class': 'cbi-input-select' },
 				api.buildServerOptions(servers, draft.target_sub ? (draft.target_sub + '::' + draft.target_server) : '', '— Выберите сервер —')
 			);
+			var srvAiSlot = E('div', { 'style': 'margin-top:4px;min-height:20px' });
+			var srvAiTimer = null;
+			function updateModalServerAi(force) {
+				srvAiSlot.innerHTML = '';
+				var v = srvSel.value || '';
+				var sep = v.indexOf('::');
+				if (sep === -1) return;
+				var sId = v.slice(0, sep), sName = v.slice(sep + 2);
+				var cached = !force ? api.getCachedAi(sId, sName) : null;
+				var refresh = function() { updateModalServerAi(true); };
+				if (cached) {
+					srvAiSlot.appendChild(api.renderAiBadges(cached, false, refresh));
+					return;
+				}
+				srvAiSlot.appendChild(api.renderAiBadges(null, true, null));
+				api.fetchAi(sId, sName, !!force).then(function(res) {
+					if (srvSel.value !== v) return;
+					srvAiSlot.innerHTML = '';
+					if (res) srvAiSlot.appendChild(api.renderAiBadges(res, false, refresh));
+				});
+			}
+			srvSel.addEventListener('change', function() {
+				if (srvAiTimer) window.clearTimeout(srvAiTimer);
+				srvAiTimer = window.setTimeout(function() { updateModalServerAi(false); }, 250);
+			});
+			if (draft.target_sub && draft.target_server) updateModalServerAi(false);
 			var srvWrap = E('div', { 'class': 'rynet-field' }, [
 				E('label', {}, 'Целевой VPN-сервер (из любой подписки)'),
-				srvSel
+				srvSel,
+				srvAiSlot
 			]);
 
 			var kindBtns = {};
