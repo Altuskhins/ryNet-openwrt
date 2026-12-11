@@ -458,14 +458,16 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     s += "\t\tether saddr @dev_direct_mac return\n";
     s += "\t\tip saddr @dev_direct_ip4 return\n";
     s += "\t\tip6 saddr @dev_direct_ip6 return\n";
-    // Explicit direct subnets
-    s += "\t\tip daddr @direct_nets4 return\n";
-    s += "\t\tip6 daddr @direct_nets6 return\n";
-    // Per-server split routing: dedicated devices & split-rule subnets/dns -> to_rules (engine dispatches per server)
+    // Per-device dedicated server takes priority over global direct_subnets
+    // (LAN/private & VPN server IPs are already bypassed above via @bypass* and @server*)
     s += "\t\tfib daddr type { unreachable, prohibit, blackhole } return\n";
     s += "\t\tether saddr @dev_split_mac jump to_rules\n";
     s += "\t\tip saddr @dev_split_ip4 jump to_rules\n";
     s += "\t\tip6 saddr @dev_split_ip6 jump to_rules\n";
+    // Explicit direct subnets
+    s += "\t\tip daddr @direct_nets4 return\n";
+    s += "\t\tip6 daddr @direct_nets6 return\n";
+    // Split-rule destination subnets & dnsmasq nftsets -> to_rules (before dev_proxy so split rules apply to proxy_all devices too)
     s += "\t\tip daddr @split_nets4 jump to_rules\n";
     s += "\t\tip daddr @dns_rules4 jump to_rules\n";
     if !cfg.ipv4_only {

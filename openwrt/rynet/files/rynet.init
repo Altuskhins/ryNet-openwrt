@@ -11,6 +11,8 @@ RUNTIME_JSON="$RUN_DIR/runtime.json"
 CONTROL_SOCK="$RUN_DIR/control.sock"
 NFT_FILE="$TMP_DIR/nftables.nft"
 INPUT_JSON="$TMP_DIR/input.json"
+RULES_STAMP="$RUN_DIR/rules.stamp"
+DM_TMP="$TMP_DIR/rynet-dnsmasq.conf"
 
 log_msg() {
 	logger -t rynet "$1"
@@ -52,12 +54,13 @@ clear_rules() {
 	while ip -6 rule del pref "$table" >/dev/null 2>&1; do :; done
 	while ip -6 rule del pref "$((table + 1))" >/dev/null 2>&1; do :; done
 	ip -6 route flush table "$table" >/dev/null 2>&1 || true
+	rm -f "$RULES_STAMP"
 
 	clear_dnsmasq_nftset
 }
 
 apply_rules() {
-	local table mark ipv4_only include_router dm_enabled dm_dir
+	local table mark ipv4_only include_router dm_enabled dm_dir want_stamp cur_stamp need_ip_rules=0
 	table="$(uci -q get rynet.main.route_table || echo 105)"
 	mark="$(uci -q get rynet.main.fwmark_tproxy || echo 0x100)"
 	ipv4_only="$(uci -q get rynet.main.ipv4_only || echo 0)"
@@ -66,23 +69,38 @@ apply_rules() {
 
 	[ -f "$NFT_FILE" ] || return 1
 
-	# Clean previous routing rules before installing fresh ones
-	while ip -4 rule del pref "$table" >/dev/null 2>&1; do :; done
-	while ip -4 rule del pref "$((table + 1))" >/dev/null 2>&1; do :; done
-	ip -4 route replace local 0.0.0.0/0 dev lo table "$table"
-	ip -4 rule add fwmark "${mark}/${mark}" lookup "$table" pref "$table"
-	if [ "$include_router" = "1" ]; then
-		ip -4 rule add fwmark "0x400/0x400" lookup "$table" pref "$((table + 1))"
+	want_stamp="${table}:${mark}:${ipv4_only}:${include_router}"
+	cur_stamp="$(cat "$RULES_STAMP" 2>/dev/null || true)"
+	if [ "$cur_stamp" != "$want_stamp" ] || ! ip -4 rule list pref "$table" 2>/dev/null | grep -q .; then
+		need_ip_rules=1
 	fi
 
-	while ip -6 rule del pref "$table" >/dev/null 2>&1; do :; done
-	while ip -6 rule del pref "$((table + 1))" >/dev/null 2>&1; do :; done
+	# Always ensure routes exist atomically without tearing down active TPROXY sockets
+	ip -4 route replace local 0.0.0.0/0 dev lo table "$table"
 	if [ "$ipv4_only" != "1" ]; then
 		ip -6 route replace local ::/0 dev lo table "$table" 2>/dev/null || true
-		ip -6 rule add fwmark "${mark}/${mark}" lookup "$table" pref "$table" 2>/dev/null || true
+	fi
+
+	# Only modify policy routing rules when parameters changed or rules are absent;
+	# avoids a brief window where existing direct/proxy TPROXY sockets drop during reload.
+	if [ "$need_ip_rules" = "1" ]; then
+		while ip -4 rule del pref "$table" >/dev/null 2>&1; do :; done
+		while ip -4 rule del pref "$((table + 1))" >/dev/null 2>&1; do :; done
+		ip -4 rule add fwmark "${mark}/${mark}" lookup "$table" pref "$table"
 		if [ "$include_router" = "1" ]; then
-			ip -6 rule add fwmark "0x400/0x400" lookup "$table" pref "$((table + 1))" 2>/dev/null || true
+			ip -4 rule add fwmark "0x400/0x400" lookup "$table" pref "$((table + 1))"
 		fi
+
+		while ip -6 rule del pref "$table" >/dev/null 2>&1; do :; done
+		while ip -6 rule del pref "$((table + 1))" >/dev/null 2>&1; do :; done
+		if [ "$ipv4_only" != "1" ]; then
+			ip -6 rule add fwmark "${mark}/${mark}" lookup "$table" pref "$table" 2>/dev/null || true
+			if [ "$include_router" = "1" ]; then
+				ip -6 rule add fwmark "0x400/0x400" lookup "$table" pref "$((table + 1))" 2>/dev/null || true
+			fi
+		fi
+		mkdir -p "$RUN_DIR"
+		printf '%s\n' "$want_stamp" > "$RULES_STAMP"
 	fi
 
 	if ! nft -f "$NFT_FILE"; then
@@ -93,10 +111,14 @@ apply_rules() {
 
 	if [ "$dm_enabled" = "1" ]; then
 		dm_dir="$(find_dnsmasq_dir)"
-		if [ -n "$dm_dir" ] && [ -f "$dm_dir/rynet.conf" ]; then
-			/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		if [ -n "$dm_dir" ] && [ -f "$DM_TMP" ]; then
+			if ! cmp -s "$DM_TMP" "$dm_dir/rynet.conf" 2>/dev/null; then
+				cp "$DM_TMP" "$dm_dir/rynet.conf"
+				/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+			fi
 		fi
 	else
+		rm -f "$DM_TMP"
 		clear_dnsmasq_nftset
 	fi
 
@@ -134,7 +156,7 @@ prepare_config() {
 	dm_enabled="$(uci -q get rynet.main.dnsmasq_nftset || echo 0)"
 	if [ "$dm_enabled" = "1" ]; then
 		dm_dir="$(find_dnsmasq_dir)"
-		[ -n "$dm_dir" ] && dm_arg="--dnsmasq $dm_dir/rynet.conf"
+		[ -n "$dm_dir" ] && dm_arg="--dnsmasq $DM_TMP"
 	fi
 
 	# shellcheck disable=SC2086
@@ -205,8 +227,8 @@ reload_service() {
 	fi
 
 	if [ -S "$CONTROL_SOCK" ] && prepare_config; then
-		if "$PROG" ctl reload "$RUNTIME_JSON" >/dev/null 2>&1; then
-			apply_rules && log_msg "ryNet hot-reloaded"
+		if apply_rules && "$PROG" ctl reload "$RUNTIME_JSON" >/dev/null 2>&1; then
+			log_msg "ryNet hot-reloaded"
 			return 0
 		fi
 	fi

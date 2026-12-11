@@ -256,6 +256,7 @@ pub async fn run_auto_loop(
     handle: AutoHandle,
     shared: SharedEngine,
     state: Rc<RefCell<DaemonState>>,
+    conns: crate::conn::ConnRegistry,
     builder: CandidateBuilder,
 ) {
     let mut initial = true;
@@ -370,6 +371,12 @@ pub async fn run_auto_loop(
                                 tokio::task::spawn_local(e.watch_balancers());
                             }
                             *shared.borrow_mut() = new_eng;
+                            if win.switched {
+                                let dropped = conns.invalidate_main_proxy();
+                                if dropped > 0 {
+                                    tracing::info!("auto switch: refreshed {dropped} main-proxy connection(s), direct/split untouched");
+                                }
+                            }
                             let mut st = state.borrow_mut();
                             st.protocol = protocol;
                             st.routing_summary = summary;

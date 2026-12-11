@@ -561,6 +561,35 @@ impl RuntimeConfig {
             let _ = rv_net::bootstrap::configure("auto");
         }
         rv_core::tune::Tune::from_json(&self.tune_json_with_split(include_split))?.apply(profile)?;
+        if include_split {
+            // Keep long-lived streaming / AI / gRPC / SSE / QUIC connections alive during
+            // 180-300s quiet pauses, even if a subscription or QUIC default uses a shorter idle.
+            const MIN_STREAM_IDLE_SECS: u64 = 300;
+            profile.conn_idle = Some(profile.conn_idle.unwrap_or(MIN_STREAM_IDLE_SECS).max(MIN_STREAM_IDLE_SECS));
+            for ob in &mut profile.outbounds {
+                if !ob.kind.is_proxy() {
+                    continue;
+                }
+                if ob.stream.sockopt.tcp_keepalive.is_none() {
+                    ob.stream.sockopt.tcp_keepalive = Some((30, 10));
+                }
+                if let rv_config::Network::Hysteria(ref mut hs) = ob.stream.network {
+                    hs.udp_idle_timeout = hs.udp_idle_timeout.max(MIN_STREAM_IDLE_SECS as u32);
+                }
+                if matches!(ob.kind, rv_config::OutboundKind::Hysteria2(_)) {
+                    let q = ob.stream.finalmask.quic.get_or_insert_with(Default::default);
+                    q.max_idle_timeout = q.max_idle_timeout.max(MIN_STREAM_IDLE_SECS);
+                    if q.keep_alive_period == 0 {
+                        q.keep_alive_period = 15;
+                    }
+                } else if let Some(ref mut q) = ob.stream.finalmask.quic {
+                    q.max_idle_timeout = q.max_idle_timeout.max(MIN_STREAM_IDLE_SECS);
+                    if q.keep_alive_period == 0 {
+                        q.keep_alive_period = 15;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

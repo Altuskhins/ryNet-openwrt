@@ -509,6 +509,7 @@ const methods = {
 			if (!validId(subId)) return { error: 'Invalid sub_id' };
 			const f = `${SUBS_DIR}/${subId}.txt`;
 			if (!access(f)) return { error: 'Subscription file missing' };
+			const main = readMain();
 			const mode = match(req.args?.mode || '', /^(tcp|proxy|icmp)$/) ? req.args.mode : (main.ping_mode || 'proxy');
 			const mark = (main.bypass_zapret !== '0') ? '0x400002d0' : (main.fwmark_outbound || '0x2d0');
 			const srvDns = main.server_dns || 'auto';

@@ -2,6 +2,7 @@
 
 mod auto;
 mod config;
+mod conn;
 mod control;
 mod mac;
 mod nft;
@@ -26,6 +27,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::auto::AutoHandle;
 use crate::config::{AutoCandidate, DEFAULT_CONTROL_SOCK, DEFAULT_SUBS_DIR, RuntimeConfig};
+use crate::conn::ConnRegistry;
 use crate::control::{DaemonState, LogBuffers, RingLayer};
 use crate::protect::{protect_mark, system_dns};
 
@@ -47,6 +49,7 @@ fn build_engine_from_profile(
     profile: &rv_config::Profile,
     routing_file: &str,
     logs: &Arc<LogBuffers>,
+    conns: &ConnRegistry,
     on_failing: Option<Failing>,
 ) -> Result<(Rc<Engine>, String), String> {
     plugins::init_plugins(Some(&cfg.plugins_dir));
@@ -68,6 +71,12 @@ fn build_engine_from_profile(
         .and_then(|r| r.get("balancers"))
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty());
+    let logs_h = logs.clone();
+    let conns_h = conns.clone();
+    let on_route: rv_core::engine::RouteHook = Arc::new(move |ev| {
+        conns_h.note_route(ev);
+        logs_h.push_decision(ev);
+    });
     let opts = Options {
         user_rules: cfg.build_user_rules(),
         routing: cfg.effective_routing_mode(),
@@ -83,7 +92,7 @@ fn build_engine_from_profile(
         sniff_override_dest: cfg.sni_override_dest,
         block_quic_matched: cfg.quic_mode == "block_matched",
         direct_protect: Some(protect_mark(cfg.effective_direct_mark())),
-        on_route: Some(logs.route_hook()),
+        on_route: Some(on_route),
     };
     let proxy_protect = protect_mark(cfg.effective_outbound_mark());
     let engine = Rc::new(Engine::new(profile, &geo, Some(proxy_protect), &opts).map_err(|e| e.to_string())?);
@@ -93,22 +102,23 @@ fn build_engine_from_profile(
     Ok((engine, protocol))
 }
 
-fn build_engine(cfg: &RuntimeConfig, logs: &Arc<LogBuffers>, auto: &AutoHandle) -> Result<(Rc<Engine>, String), String> {
+fn build_engine(cfg: &RuntimeConfig, logs: &Arc<LogBuffers>, conns: &ConnRegistry, auto: &AutoHandle) -> Result<(Rc<Engine>, String), String> {
     plugins::init_plugins(Some(&cfg.plugins_dir));
     let profile = cfg.load_profile()?;
     let hook = cfg.is_auto().then(|| auto.failing_hook());
-    build_engine_from_profile(cfg, &profile, &cfg.sub_routing_file, logs, hook)
+    build_engine_from_profile(cfg, &profile, &cfg.sub_routing_file, logs, conns, hook)
 }
 
 fn build_engine_for_candidate(
     cfg: &RuntimeConfig,
     cand: &AutoCandidate,
     logs: &Arc<LogBuffers>,
+    conns: &ConnRegistry,
     auto: &AutoHandle,
 ) -> Result<(Rc<Engine>, String), String> {
     let mut profile = cand.profile.clone();
     cfg.apply_tune(&mut profile)?;
-    build_engine_from_profile(cfg, &profile, &cand.routing_file, logs, Some(auto.failing_hook()))
+    build_engine_from_profile(cfg, &profile, &cand.routing_file, logs, conns, Some(auto.failing_hook()))
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
@@ -134,7 +144,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let auto_handle = AutoHandle::new();
-        let (eng, protocol) = build_engine(&cfg, &logs, &auto_handle)?;
+        let conns = ConnRegistry::new();
+        let (eng, protocol) = build_engine(&cfg, &logs, &conns, &auto_handle)?;
         if eng.has_balancers() {
             let e = eng.clone();
             tokio::task::spawn_local(e.watch_balancers());
@@ -169,10 +180,10 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         }));
 
         let reply_mark = cfg.effective_direct_mark();
-        let _h_proxy = tproxy::spawn_tproxy(cfg.tproxy_proxy_port, cfg.ipv4_only, shared.clone(), config::INBOUND_TPROXY_PROXY, reply_mark)
+        let _h_proxy = tproxy::spawn_tproxy(cfg.tproxy_proxy_port, cfg.ipv4_only, shared.clone(), conns.clone(), config::INBOUND_TPROXY_PROXY, reply_mark)
             .await
             .map_err(|e| format!("tproxy proxy :{}: {e}", cfg.tproxy_proxy_port))?;
-        let _h_rules = tproxy::spawn_tproxy(cfg.tproxy_rules_port, cfg.ipv4_only, shared.clone(), config::INBOUND_TPROXY_RULES, reply_mark)
+        let _h_rules = tproxy::spawn_tproxy(cfg.tproxy_rules_port, cfg.ipv4_only, shared.clone(), conns.clone(), config::INBOUND_TPROXY_RULES, reply_mark)
             .await
             .map_err(|e| format!("tproxy rules :{}: {e}", cfg.tproxy_rules_port))?;
 
@@ -205,25 +216,28 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         }
 
         let logs_a = logs.clone();
+        let conns_a = conns.clone();
         let auto_b = auto_handle.clone();
         let cand_builder: auto::CandidateBuilder = Rc::new(move |c: &RuntimeConfig, cand: &AutoCandidate| {
-            build_engine_for_candidate(c, cand, &logs_a, &auto_b)
+            build_engine_for_candidate(c, cand, &logs_a, &conns_a, &auto_b)
         });
         tokio::task::spawn_local(auto::run_auto_loop(
             auto_handle.clone(),
             shared.clone(),
             state.clone(),
+            conns.clone(),
             cand_builder,
         ));
 
         let logs_r = logs.clone();
+        let conns_r = conns.clone();
         let auto_r = auto_handle.clone();
         let rebuild: Rc<dyn Fn(&RuntimeConfig) -> Result<(Rc<Engine>, String), String>> =
-            Rc::new(move |new_cfg: &RuntimeConfig| build_engine(new_cfg, &logs_r, &auto_r));
+            Rc::new(move |new_cfg: &RuntimeConfig| build_engine(new_cfg, &logs_r, &conns_r, &auto_r));
         let sock_path = cfg.control_sock.clone();
         let ctl_sock_cleanup = sock_path.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = control::serve_control(sock_path, shared, state, logs, rebuild, auto_handle).await {
+            if let Err(e) = control::serve_control(sock_path, shared, state, logs, conns, rebuild, auto_handle).await {
                 tracing::error!("control socket error: {e}");
             }
         });

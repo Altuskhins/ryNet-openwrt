@@ -79,7 +79,7 @@ where
     }
 }
 
-pub const UDP_IDLE: Duration = Duration::from_secs(60);
+pub const UDP_IDLE: Duration = Duration::from_secs(300);
 
 pub(crate) fn udp_touch(last: &mut tokio::time::Instant, idle: std::pin::Pin<&mut tokio::time::Sleep>, limit: Duration) {
     let now = tokio::time::Instant::now();

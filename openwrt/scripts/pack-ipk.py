@@ -127,10 +127,14 @@ def main() -> None:
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 mkdir -p /etc/rynet/subs /etc/rynet/plugins /var/run/rynet /tmp/rynet/geo
 /etc/init.d/rynet enable >/dev/null 2>&1 || true
+if [ "$(uci -q get rynet.main.enabled || echo 0)" = "1" ] && [ -S /var/run/rynet/control.sock ]; then
+	/etc/init.d/rynet reload >/dev/null 2>&1 || true
+fi
 exit 0
 """
     rynet_prerm = """#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
+[ "$1" = "upgrade" ] && exit 0
 /etc/init.d/rynet stop >/dev/null 2>&1 || true
 /etc/init.d/rynet disable >/dev/null 2>&1 || true
 exit 0

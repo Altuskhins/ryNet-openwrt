@@ -321,10 +321,12 @@ return view.extend({
 					updateLabel();
 					renderServers();
 					nextChunk();
-				}).catch(function() {
+				}).catch(function(err) {
 					if (myRun !== pingRunId) return;
+					var msg = (err && err.message) ? ('' + err.message) : '';
+					var label = /timeout|timed out/i.test(msg) ? 'таймаут' : (msg ? ('ошибка: ' + msg.slice(0, 48)) : 'ошибка RPC');
 					ch.names.forEach(function(name) {
-						pings[ch.subId + '::' + name] = { error: 'таймаут' };
+						pings[ch.subId + '::' + name] = { error: label };
 					});
 					done += ch.names.length;
 					updateLabel();

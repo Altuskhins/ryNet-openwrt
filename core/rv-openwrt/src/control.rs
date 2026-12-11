@@ -12,6 +12,7 @@ use tracing_subscriber::Layer;
 
 use crate::auto::AutoHandle;
 use crate::config::RuntimeConfig;
+use crate::conn::ConnRegistry;
 use crate::tproxy::SharedEngine;
 
 const MAX_DECISIONS: usize = 200;
@@ -94,6 +95,7 @@ impl LogBuffers {
         self.logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
+    #[allow(dead_code)]
     pub fn route_hook(self: &Arc<Self>) -> RouteHook {
         let buf = self.clone();
         Arc::new(move |ev: &RouteEvent| buf.push_decision(ev))
@@ -243,6 +245,7 @@ pub async fn serve_control(
     engine: SharedEngine,
     state: Rc<RefCell<DaemonState>>,
     logs: Arc<LogBuffers>,
+    conns: ConnRegistry,
     rebuild: Rc<dyn Fn(&RuntimeConfig) -> Result<(Rc<rv_core::engine::Engine>, String), String>>,
     auto: AutoHandle,
 ) -> std::io::Result<()> {
@@ -266,6 +269,7 @@ pub async fn serve_control(
         let engine = engine.clone();
         let state = state.clone();
         let logs = logs.clone();
+        let conns = conns.clone();
         let rebuild = rebuild.clone();
         let auto = auto.clone();
         tokio::task::spawn_local(async move {
@@ -275,7 +279,7 @@ pub async fn serve_control(
             if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
                 return;
             }
-            let reply = handle_command(line.trim(), &engine, &state, &logs, &rebuild, &auto).await;
+            let reply = handle_command(line.trim(), &engine, &state, &logs, &conns, &rebuild, &auto).await;
             let mut out = serde_json::to_string(&reply).unwrap_or_else(|_| r#"{"error":"serialize"}"#.into());
             out.push('\n');
             let _ = wr.write_all(out.as_bytes()).await;
@@ -290,6 +294,7 @@ pub async fn serve_control(
     _engine: SharedEngine,
     _state: Rc<RefCell<DaemonState>>,
     _logs: Arc<LogBuffers>,
+    _conns: ConnRegistry,
     _rebuild: Rc<dyn Fn(&RuntimeConfig) -> Result<(Rc<rv_core::engine::Engine>, String), String>>,
     _auto: AutoHandle,
 ) -> std::io::Result<()> {
@@ -308,6 +313,7 @@ async fn handle_command(
     engine: &SharedEngine,
     state: &Rc<RefCell<DaemonState>>,
     logs: &Arc<LogBuffers>,
+    conns: &ConnRegistry,
     rebuild: &Rc<dyn Fn(&RuntimeConfig) -> Result<(Rc<rv_core::engine::Engine>, String), String>>,
     auto: &AutoHandle,
 ) -> Value {
@@ -359,13 +365,15 @@ async fn handle_command(
             };
             match rebuild(&new_cfg) {
                 Ok((new_engine, protocol)) => {
+                    let old_cfg = state.borrow().cfg.clone();
                     let summary = new_engine.routing_summary.clone();
                     let warnings = new_engine.warnings.clone();
                     if new_engine.has_balancers() {
                         let e = new_engine.clone();
                         tokio::task::spawn_local(e.watch_balancers());
                     }
-                    *engine.borrow_mut() = new_engine;
+                    *engine.borrow_mut() = new_engine.clone();
+                    let inv = conns.invalidate_on_reload(&old_cfg, &new_cfg, &new_engine);
                     let is_auto = new_cfg.is_auto();
                     {
                         let mut st = state.borrow_mut();
@@ -383,7 +391,12 @@ async fn handle_command(
                         }
                     }
                     auto.notify_reload();
-                    tracing::info!("engine hot-reloaded: {summary}");
+                    tracing::info!(
+                        "engine hot-reloaded: {summary} (conns: cancelled={} kept_direct={} kept_other={})",
+                        inv.cancelled,
+                        inv.kept_direct,
+                        inv.kept_other
+                    );
                     json!({ "ok": true, "routing_summary": summary, "warnings": warnings })
                 }
                 Err(e) => json!({ "error": e }),

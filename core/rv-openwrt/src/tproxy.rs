@@ -22,6 +22,7 @@ mod imp {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
+    use crate::conn::ConnRegistry;
     use crate::socks::{Counted, count_error};
     use super::SharedEngine;
 
@@ -62,7 +63,7 @@ mod imp {
         TcpListener::from_std(std_l)
     }
 
-    pub async fn serve_tcp(listener: TcpListener, engine: SharedEngine, inbound_tag: &'static str) {
+    pub async fn serve_tcp(listener: TcpListener, engine: SharedEngine, conns_reg: ConnRegistry, inbound_tag: &'static str) {
         let mut conns = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -71,12 +72,20 @@ mod imp {
                     let Ok(dst) = stream.local_addr() else { continue };
                     let _ = stream.set_nodelay(true);
                     let eng = engine.borrow().clone();
+                    let mut conn_guard = conns_reg.register(src, Some(dst), false, inbound_tag);
                     conns.spawn_local(async move {
                         rv_stats::add(Slot::TcpTotal, 1);
                         let _active = rv_stats::Active::new(Slot::TcpActive);
-                        if let Err(e) = eng.tcp_from_inbound(Counted(stream), Some(src), dst, Some(inbound_tag)).await {
-                            count_error(&e);
-                            tracing::debug!(target: "rv::tproxy", "tcp {src} -> {dst} [{inbound_tag}]: {e}");
+                        tokio::select! {
+                            res = eng.tcp_from_inbound(Counted(stream), Some(src), dst, Some(inbound_tag)) => {
+                                if let Err(e) = res {
+                                    count_error(&e);
+                                    tracing::debug!(target: "rv::tproxy", "tcp {src} -> {dst} [{inbound_tag}]: {e}");
+                                }
+                            }
+                            _ = conn_guard.cancelled() => {
+                                tracing::debug!(target: "rv::tproxy", "tcp {src} -> {dst} [{inbound_tag}]: closed on reload");
+                            }
                         }
                     });
                 }
@@ -229,7 +238,7 @@ mod imp {
         BUF.with(|b| f(&mut b.borrow_mut()))
     }
 
-    pub async fn serve_udp(sock: AsyncFd<OwnedFd>, engine: SharedEngine, inbound_tag: &'static str, reply_mark: u32) {
+    pub async fn serve_udp(sock: AsyncFd<OwnedFd>, engine: SharedEngine, conns_reg: ConnRegistry, inbound_tag: &'static str, reply_mark: u32) {
         let split_by_dst = inbound_tag == crate::config::INBOUND_TPROXY_RULES;
         let sessions: Rc<RefCell<HashMap<(SocketAddr, Option<SocketAddr>), mpsc::Sender<(SocketAddr, Vec<u8>)>>>> =
             Rc::new(RefCell::new(HashMap::new()));
@@ -261,6 +270,7 @@ mod imp {
                         let tx_reader = tx.clone();
                         let eng = engine.borrow().clone();
                         let sessions_ref = sessions.clone();
+                        let mut conn_guard = conns_reg.register(src, split_by_dst.then_some(dst), true, inbound_tag);
                         tokio::task::spawn_local(async move {
                             let _active = rv_stats::Active::new(Slot::UdpActive);
                             let reply_sock = sess_sock.clone();
@@ -315,6 +325,10 @@ mod imp {
                             let res = tokio::select! {
                                 r = eng.udp_from_inbound(Some(src), Some(inbound_tag), &mut rx, &reply) => r,
                                 _ = read_sess => Ok(()),
+                                _ = conn_guard.cancelled() => {
+                                    tracing::debug!(target: "rv::tproxy", "udp session {src} [{inbound_tag}]: closed on reload");
+                                    Ok(())
+                                }
                             };
                             if let Err(e) = res {
                                 tracing::debug!(target: "rv::tproxy", "udp session {src} [{inbound_tag}]: {e}");
@@ -343,21 +357,22 @@ pub async fn spawn_tproxy(
     port: u16,
     ipv4_only: bool,
     engine: SharedEngine,
+    conns: crate::conn::ConnRegistry,
     inbound_tag: &'static str,
     reply_mark: u32,
 ) -> io::Result<Vec<tokio::task::JoinHandle<()>>> {
     let mut handles = Vec::new();
     let tcp4 = imp::bind_tcp_tproxy(false, port)?;
-    handles.push(tokio::task::spawn_local(imp::serve_tcp(tcp4, engine.clone(), inbound_tag)));
+    handles.push(tokio::task::spawn_local(imp::serve_tcp(tcp4, engine.clone(), conns.clone(), inbound_tag)));
     let udp4 = imp::bind_udp_tproxy(false, port)?;
-    handles.push(tokio::task::spawn_local(imp::serve_udp(udp4, engine.clone(), inbound_tag, reply_mark)));
+    handles.push(tokio::task::spawn_local(imp::serve_udp(udp4, engine.clone(), conns.clone(), inbound_tag, reply_mark)));
     if !ipv4_only {
         match imp::bind_tcp_tproxy(true, port) {
-            Ok(tcp6) => handles.push(tokio::task::spawn_local(imp::serve_tcp(tcp6, engine.clone(), inbound_tag))),
+            Ok(tcp6) => handles.push(tokio::task::spawn_local(imp::serve_tcp(tcp6, engine.clone(), conns.clone(), inbound_tag))),
             Err(e) => tracing::warn!("ipv6 tcp tproxy :{port} unavailable: {e}"),
         }
         match imp::bind_udp_tproxy(true, port) {
-            Ok(udp6) => handles.push(tokio::task::spawn_local(imp::serve_udp(udp6, engine.clone(), inbound_tag, reply_mark))),
+            Ok(udp6) => handles.push(tokio::task::spawn_local(imp::serve_udp(udp6, engine.clone(), conns.clone(), inbound_tag, reply_mark))),
             Err(e) => tracing::warn!("ipv6 udp tproxy :{port} unavailable: {e}"),
         }
     }
@@ -370,6 +385,7 @@ pub async fn spawn_tproxy(
     _port: u16,
     _ipv4_only: bool,
     _engine: SharedEngine,
+    _conns: crate::conn::ConnRegistry,
     _inbound_tag: &'static str,
     _reply_mark: u32,
 ) -> io::Result<Vec<tokio::task::JoinHandle<()>>> {
