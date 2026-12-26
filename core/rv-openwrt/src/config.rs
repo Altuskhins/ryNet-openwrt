@@ -151,6 +151,8 @@ pub struct RuntimeConfig {
     /// "sniff" | "block_matched" | "off"
     pub quic_mode: String,
     pub sni_override_dest: bool,
+    pub sniff_exclude: Vec<String>,
+    pub sniff_bypass_delay_ms: u64,
     pub dnsmasq_nftset: bool,
     pub ipv4_only: bool,
     pub keepalive: bool,
@@ -212,6 +214,8 @@ impl Default for RuntimeConfig {
             sni_ports: vec![80, 443],
             quic_mode: "sniff".into(),
             sni_override_dest: true,
+            sniff_exclude: Vec::new(),
+            sniff_bypass_delay_ms: 0,
             dnsmasq_nftset: false,
             ipv4_only: false,
             keepalive: false,
@@ -345,6 +349,41 @@ impl RuntimeConfig {
                     && (r.macs.iter().any(|m| crate::nft::valid_mac(m).is_some())
                         || r.src_macs.iter().any(|m| crate::nft::valid_mac(m).is_some()))
             })
+    }
+
+    pub fn has_domain_split_rules(&self) -> bool {
+        self.split_rules.iter().any(|r| r.enabled && r.match_kind == "domain")
+    }
+
+    /// Inbounds where local SNI sniffing + 500ms first-packet buffering can be skipped completely.
+    pub fn sniff_skip_inbounds(&self) -> Vec<String> {
+        if !self.sni_override_dest && !self.has_domain_split_rules() {
+            vec![INBOUND_TPROXY_PROXY.to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Per-inbound TCP port allowlists for local SNI sniffing: on `tproxy-proxy`, when sniffing is
+    /// only needed for `sni_override_dest` or domain split rules, restrict sniffing to `sni_ports`
+    /// so server-first protocols (SSH, SMTP, MySQL) and custom TLS ports (e.g. cloudflared :7844)
+    /// dial immediately with zero 500ms wait.
+    pub fn sniff_inbound_ports(&self) -> HashMap<String, Vec<u16>> {
+        let mut map = HashMap::new();
+        if self.sni_enabled && (self.sni_override_dest || self.has_domain_split_rules()) {
+            let ports: Vec<u16> = self.sni_ports.iter().copied().filter(|&p| p > 0).collect();
+            let ports = if ports.is_empty() { vec![80, 443] } else { ports };
+            map.insert(INBOUND_TPROXY_PROXY.to_string(), ports);
+        }
+        map
+    }
+
+    pub fn build_sniff_excludes(&self) -> Vec<rv_core::engine::SniffExclude> {
+        let default_delay = self.sniff_bypass_delay_ms.min(5000);
+        self.sniff_exclude
+            .iter()
+            .filter_map(|raw| parse_sniff_exclude(raw, default_delay))
+            .collect()
     }
 
     pub fn tune_json_with_split(&self, include_split: bool) -> Value {
@@ -778,6 +817,105 @@ pub fn subnet_entry_to_mihomo(raw: &str, target: &str) -> Option<String> {
     subnet_entry_cond(raw).map(|c| format!("{c},{target}"))
 }
 
+fn parse_port_range(s: &str) -> Option<(u16, u16)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((a, b)) = s.split_once('-') {
+        let p1 = a.trim().parse::<u16>().ok()?;
+        let p2 = b.trim().parse::<u16>().ok()?;
+        if p1 == 0 || p2 == 0 {
+            return None;
+        }
+        return Some((p1.min(p2), p1.max(p2)));
+    }
+    let p = s.parse::<u16>().ok()?;
+    (p > 0).then_some((p, p))
+}
+
+/// Parse a sniff exclusion entry:
+/// - `198.41.192.0/24:7844` or `198.41.192.0/24:7844@250ms`
+/// - `198.41.192.0/24` or `1.2.3.4`
+/// - `[2606:4700::/32]:7844` or `2606:4700::/32`
+/// - `:22` or `:22-25` or `port:7844@300ms`
+pub fn parse_sniff_exclude(raw: &str, default_delay_ms: u64) -> Option<rv_core::engine::SniffExclude> {
+    let s = raw.split('#').next().unwrap_or("").trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (target, delay_ms) = if let Some((lhs, rhs)) = s.rsplit_once('@') {
+        let d_str = rhs.trim().trim_end_matches("ms").trim_end_matches("MS").trim();
+        let d = d_str.parse::<u64>().ok()?.min(5000);
+        (lhs.trim(), d)
+    } else {
+        (s, default_delay_ms.min(5000))
+    };
+    if target.is_empty() {
+        return None;
+    }
+
+    // Port-only forms: ":22", ":7844-7845", "port:22"
+    if let Some(rest) = target
+        .strip_prefix("port:")
+        .or_else(|| target.strip_prefix("PORT:"))
+        .or_else(|| target.strip_prefix(':'))
+    {
+        if !rest.contains(':') {
+            let port_range = parse_port_range(rest)?;
+            return Some(rv_core::engine::SniffExclude {
+                net: None,
+                port_range: Some(port_range),
+                delay_ms,
+            });
+        }
+    }
+
+    // Bracketed IPv6 with optional port: "[2606:4700::/32]:7844"
+    if let Some(rest) = target.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        let net = crate::nft::parse_cidr(inside)?;
+        let port_range = if after.is_empty() {
+            None
+        } else {
+            Some(parse_port_range(after.strip_prefix(':')?)?)
+        };
+        return Some(rv_core::engine::SniffExclude {
+            net: Some(net),
+            port_range,
+            delay_ms,
+        });
+    }
+
+    // Unbracketed IPv6 / IPv6 CIDR (contains >= 2 colons)
+    if target.bytes().filter(|&b| b == b':').count() >= 2 {
+        let net = crate::nft::parse_cidr(target)?;
+        return Some(rv_core::engine::SniffExclude {
+            net: Some(net),
+            port_range: None,
+            delay_ms,
+        });
+    }
+
+    // IPv4 / IPv4 CIDR with optional ":port" or ":start-end"
+    if let Some((ip_part, port_part)) = target.split_once(':') {
+        let net = crate::nft::parse_cidr(ip_part)?;
+        let port_range = parse_port_range(port_part)?;
+        return Some(rv_core::engine::SniffExclude {
+            net: Some(net),
+            port_range: Some(port_range),
+            delay_ms,
+        });
+    }
+
+    let net = crate::nft::parse_cidr(target)?;
+    Some(rv_core::engine::SniffExclude {
+        net: Some(net),
+        port_range: None,
+        delay_ms,
+    })
+}
+
 fn extract_plain_domain(raw: &str) -> Option<String> {
     let s = raw.split('#').next().unwrap_or("").trim().to_ascii_lowercase();
     let dom = s
@@ -978,5 +1116,41 @@ mod tests {
             process: Some("11:22:33:44:55:66"),
         };
         assert_eq!(router.route(&c2), rv_rules::Decision::Outbound("rynet-app0".into()));
+    }
+
+    #[test]
+    fn parses_sniff_exclusions_and_computes_inbound_sniff_policy() {
+        let e1 = parse_sniff_exclude("198.41.192.0/24:7844 # cloudflared", 250).unwrap();
+        assert_eq!(e1.net, Some(("198.41.192.0".parse().unwrap(), 24)));
+        assert_eq!(e1.port_range, Some((7844, 7844)));
+        assert_eq!(e1.delay_ms, 250);
+
+        let e2 = parse_sniff_exclude("198.41.200.0/24:7844-7845@300ms", 0).unwrap();
+        assert_eq!(e2.port_range, Some((7844, 7845)));
+        assert_eq!(e2.delay_ms, 300);
+
+        let e3 = parse_sniff_exclude(":22", 250).unwrap();
+        assert_eq!(e3.net, None);
+        assert_eq!(e3.port_range, Some((22, 22)));
+        assert_eq!(e3.delay_ms, 250);
+
+        let e4 = parse_sniff_exclude("[2606:4700::/32]:7844@150", 0).unwrap();
+        assert_eq!(e4.net, Some(("2606:4700::".parse().unwrap(), 32)));
+        assert_eq!(e4.port_range, Some((7844, 7844)));
+        assert_eq!(e4.delay_ms, 150);
+
+        let e5 = parse_sniff_exclude("2606:4700::/32", 0).unwrap();
+        assert_eq!(e5.net, Some(("2606:4700::".parse().unwrap(), 32)));
+        assert_eq!(e5.port_range, None);
+
+        let mut cfg = RuntimeConfig::default();
+        // Default: sni_enabled=true, sni_override_dest=true -> tproxy-proxy only sniffs sni_ports
+        assert!(cfg.sniff_skip_inbounds().is_empty());
+        assert_eq!(cfg.sniff_inbound_ports().get(INBOUND_TPROXY_PROXY), Some(&vec![80, 443]));
+
+        // With sni_override_dest=false and no domain split rules -> tproxy-proxy skips sniffing completely
+        cfg.sni_override_dest = false;
+        assert_eq!(cfg.sniff_skip_inbounds(), vec![INBOUND_TPROXY_PROXY.to_string()]);
+        assert!(cfg.sniff_inbound_ports().is_empty());
     }
 }

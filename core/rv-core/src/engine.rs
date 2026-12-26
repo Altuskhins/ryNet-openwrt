@@ -154,6 +154,45 @@ pub struct RouteEvent {
 
 pub type RouteHook = std::sync::Arc<dyn Fn(&RouteEvent) + Send + Sync>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SniffExclude {
+    pub net: Option<(IpAddr, u8)>,
+    pub port_range: Option<(u16, u16)>,
+    pub delay_ms: u64,
+}
+
+impl SniffExclude {
+    pub fn matches(&self, dst: SocketAddr) -> bool {
+        if self.net.is_none() && self.port_range.is_none() {
+            return false;
+        }
+        if let Some((start, end)) = self.port_range
+            && (dst.port() < start || dst.port() > end)
+        {
+            return false;
+        }
+        if let Some((net, prefix)) = self.net {
+            let ok = match (dst.ip(), net) {
+                (IpAddr::V4(a), IpAddr::V4(n)) => {
+                    let p = prefix.min(32);
+                    let mask = if p == 0 { 0u32 } else { u32::MAX << (32 - p) };
+                    (u32::from(a) & mask) == (u32::from(n) & mask)
+                }
+                (IpAddr::V6(a), IpAddr::V6(n)) => {
+                    let p = prefix.min(128);
+                    let mask = if p == 0 { 0u128 } else { u128::MAX << (128 - p) };
+                    (u128::from(a) & mask) == (u128::from(n) & mask)
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Options {
     pub user_rules: String,
@@ -167,6 +206,10 @@ pub struct Options {
     pub on_failing: Option<Failing>,
     pub dns: Vec<String>,
     pub background: bool,
+    pub sniff_disabled: bool,
+    pub sniff_skip_inbounds: Vec<String>,
+    pub sniff_inbound_ports: HashMap<String, Vec<u16>>,
+    pub sniff_excludes: Vec<SniffExclude>,
     pub sniff_override_dest: bool,
     pub block_quic_matched: bool,
     pub direct_protect: Option<Protect>,
@@ -469,6 +512,10 @@ pub struct Engine {
     protect: Option<Protect>,
     direct_protect: Option<Protect>,
     direct_dial: DialOptions,
+    sniff_disabled: bool,
+    sniff_skip_inbounds: Vec<String>,
+    sniff_inbound_ports: HashMap<String, Vec<u16>>,
+    sniff_excludes: Vec<SniffExclude>,
     sniff_override_dest: bool,
     block_quic_matched: bool,
     on_route: Option<RouteHook>,
@@ -910,6 +957,10 @@ impl Engine {
             protect,
             direct_protect,
             direct_dial,
+            sniff_disabled: opts.sniff_disabled,
+            sniff_skip_inbounds: opts.sniff_skip_inbounds.clone(),
+            sniff_inbound_ports: opts.sniff_inbound_ports.clone(),
+            sniff_excludes: opts.sniff_excludes.clone(),
             sniff_override_dest: opts.sniff_override_dest,
             block_quic_matched: opts.block_quic_matched,
             on_route: opts.on_route.clone(),
@@ -1554,6 +1605,29 @@ impl Engine {
         }
     }
 
+    fn sniff_decision(&self, dst: SocketAddr, inbound_tag: Option<&str>) -> (bool, u64) {
+        for rule in &self.sniff_excludes {
+            if rule.matches(dst) {
+                return (false, rule.delay_ms);
+            }
+        }
+        if self.sniff_disabled {
+            return (false, 0);
+        }
+        if let Some(tag) = inbound_tag {
+            if self.sniff_skip_inbounds.iter().any(|t| t == tag) {
+                return (false, 0);
+            }
+            if let Some(ports) = self.sniff_inbound_ports.get(tag)
+                && !ports.is_empty()
+                && !ports.contains(&dst.port())
+            {
+                return (false, 0);
+            }
+        }
+        (true, 0)
+    }
+
     pub async fn tcp_from<S: crate::pipe::Local>(&self, local: S, src: Option<SocketAddr>, dst: SocketAddr) -> Result<(), Error> {
         self.tcp_from_inbound(local, src, dst, None).await
     }
@@ -1574,24 +1648,30 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "app outside the vpn").into());
         }
         let t0 = Instant::now();
-        let mut first = vec![0u8; 16 * 1024 + 5];
-        let sniff_until = tokio::time::Instant::now() + Duration::from_millis(500);
-        let mut n = match tokio::time::timeout_at(sniff_until, local.read(&mut first)).await {
-            Ok(Ok(0)) => return Ok(()),
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => 0,
-        };
-        while n > 0 && n < first.len() && crate::sniff::need_more(&first[..n]) {
-            match tokio::time::timeout_at(sniff_until, local.read(&mut first[n..])).await {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(m)) => n += m,
+        let (do_sniff, first_pkt_delay_ms) = self.sniff_decision(dst, inbound_tag);
+        let (first, n, sniffed) = if do_sniff {
+            let mut first = vec![0u8; 16 * 1024 + 5];
+            let sniff_until = tokio::time::Instant::now() + Duration::from_millis(500);
+            let mut n = match tokio::time::timeout_at(sniff_until, local.read(&mut first)).await {
+                Ok(Ok(0)) => return Ok(()),
+                Ok(Ok(n)) => n,
                 Ok(Err(e)) => return Err(e.into()),
+                Err(_) => 0,
+            };
+            while n > 0 && n < first.len() && crate::sniff::need_more(&first[..n]) {
+                match tokio::time::timeout_at(sniff_until, local.read(&mut first[n..])).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(m)) => n += m,
+                    Ok(Err(e)) => return Err(e.into()),
+                }
             }
-        }
-        first.truncate(n);
-        first.shrink_to_fit();
-        let sniffed = crate::sniff::sniff(&first);
+            first.truncate(n);
+            first.shrink_to_fit();
+            let sniffed = crate::sniff::sniff(&first);
+            (first, n, sniffed)
+        } else {
+            (Vec::new(), 0, crate::sniff::Sniffed::default())
+        };
         let fake = self.is_fake(dst.ip());
         let fake_name = if fake { crate::dns::fake::name_for(dst.ip()) } else { None };
         if fake && fake_name.is_none() {
@@ -1760,6 +1840,9 @@ impl Engine {
                     remote.write_all(&first).await?;
                 }
                 remote.flush().await?;
+                if !is_direct && first.is_empty() && first_pkt_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(first_pkt_delay_ms.min(5000))).await;
+                }
                 Ok::<_, Error>(Some(remote))
             };
             let stage = Rc::new(std::cell::Cell::new("connect"));
@@ -1964,9 +2047,10 @@ impl Engine {
         if self.is_fake(dst.ip()) {
             return self.udp_fake(first, rx, reply, process.as_deref(), src).await;
         }
-        let mut quic_sni = (dst.port() == 443).then(|| crate::sniff::sniff_quic(&first.1)).flatten();
+        let (do_sniff, _) = self.sniff_decision(dst, inbound_tag);
+        let mut quic_sni = (do_sniff && dst.port() == 443).then(|| crate::sniff::sniff_quic(&first.1)).flatten();
         let mut extra: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
-        if dst.port() == 443 && quic_sni.is_none() && crate::sniff::is_quic_initial(&first.1) {
+        if do_sniff && dst.port() == 443 && quic_sni.is_none() && crate::sniff::is_quic_initial(&first.1) {
             // Chrome 131+ post-quantum ML-KEM ClientHello is split across 2 QUIC Initial datagrams
             // arriving <1ms apart; wait briefly for the continuation packet to extract SNI cleanly.
             let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
@@ -5285,5 +5369,106 @@ mod recovery_policy_tests {
         };
         let eng_sel = Engine::new(&p, &GeoData::default(), None, &sel_opts).unwrap();
         assert_eq!(eng_sel.route_tagged(&foreign_ctx).1.balancer.as_deref(), Some("auto-eu"));
+    }
+
+    #[test]
+    fn sniff_decision_respects_disable_inbounds_ports_and_excludes() {
+        let p = rv_config::parse_subscription(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=none#t",
+        )
+        .unwrap()
+        .remove(0);
+
+        let mut inbound_ports = HashMap::new();
+        inbound_ports.insert("tproxy-proxy".to_string(), vec![80, 443]);
+
+        let opts = Options {
+            sniff_disabled: false,
+            sniff_skip_inbounds: vec!["no-sniff-in".into()],
+            sniff_inbound_ports: inbound_ports,
+            sniff_excludes: vec![
+                SniffExclude {
+                    net: Some(("198.41.192.0".parse().unwrap(), 24)),
+                    port_range: Some((7844, 7844)),
+                    delay_ms: 250,
+                },
+                SniffExclude {
+                    net: None,
+                    port_range: Some((22, 22)),
+                    delay_ms: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        let eng = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
+
+        // Explicit exclude with delay (cloudflared)
+        assert_eq!(eng.sniff_decision("198.41.192.167:7844".parse().unwrap(), Some("tproxy-rules")), (false, 250));
+        // Same IP on port 443 does not match :7844 rule
+        assert_eq!(eng.sniff_decision("198.41.192.167:443".parse().unwrap(), Some("tproxy-rules")), (true, 0));
+        // Port-only exclude (:22 SSH) applies on any inbound
+        assert_eq!(eng.sniff_decision("1.2.3.4:22".parse().unwrap(), Some("tproxy-rules")), (false, 0));
+        // Inbound skip list
+        assert_eq!(eng.sniff_decision("1.2.3.4:443".parse().unwrap(), Some("no-sniff-in")), (false, 0));
+        // Inbound port allowlist: tproxy-proxy sniffs 443, skips 7844 & 3306
+        assert_eq!(eng.sniff_decision("1.2.3.4:443".parse().unwrap(), Some("tproxy-proxy")), (true, 0));
+        assert_eq!(eng.sniff_decision("1.2.3.4:3306".parse().unwrap(), Some("tproxy-proxy")), (false, 0));
+
+        // Global sniff_disabled = true still honors explicit exclude delay_ms
+        let opts_off = Options {
+            sniff_disabled: true,
+            sniff_excludes: opts.sniff_excludes.clone(),
+            ..Default::default()
+        };
+        let eng_off = Engine::new(&p, &GeoData::default(), None, &opts_off).unwrap();
+        assert_eq!(eng_off.sniff_decision("1.2.3.4:443".parse().unwrap(), Some("tproxy-rules")), (false, 0));
+        assert_eq!(eng_off.sniff_decision("198.41.192.7:7844".parse().unwrap(), Some("tproxy-proxy")), (false, 250));
+    }
+
+    #[test]
+    fn sniff_disabled_avoids_500ms_wait_on_server_first_protocol() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            // Mock server-first TCP server (like SSH): sends banner immediately upon connect
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dst = listener.local_addr().unwrap();
+            tokio::task::spawn_local(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let _ = s.write_all(b"SSH-2.0-Mock\r\n").await;
+                    let _ = s.flush().await;
+                    let mut buf = [0u8; 64];
+                    let _ = s.read(&mut buf).await;
+                }
+            });
+
+            let p = rv_config::parse_subscription(
+                "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=none#t",
+            )
+            .unwrap()
+            .remove(0);
+            let opts = Options {
+                routing: RoutingMode::Direct,
+                sniff_disabled: true,
+                ..Default::default()
+            };
+            let eng = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
+
+            let (mut client, server_side) = tokio::io::duplex(4096);
+            let t0 = Instant::now();
+            let task = tokio::task::spawn_local(async move {
+                let _ = eng.tcp_from_inbound(server_side, None, dst, Some("tproxy-rules")).await;
+            });
+
+            let mut banner = [0u8; 14];
+            tokio::time::timeout(Duration::from_millis(250), client.read_exact(&mut banner))
+                .await
+                .expect("server-first banner must arrive immediately without 500ms sniff wait")
+                .unwrap();
+            assert_eq!(&banner, b"SSH-2.0-Mock\r\n");
+            assert!(t0.elapsed() < Duration::from_millis(250));
+            drop(client);
+            let _ = task.await;
+        });
     }
 }

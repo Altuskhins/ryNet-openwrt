@@ -718,6 +718,7 @@ const methods = {
 			sni_ports: '',
 			quic_mode: '',
 			sni_override_dest: '',
+			sniff_bypass_delay_ms: '',
 			dnsmasq_nftset: '',
 			proxy_domains: [],
 			proxy_subnets: [],
@@ -725,6 +726,7 @@ const methods = {
 			direct_subnets: [],
 			remote_domain_lists: [],
 			remote_subnet_lists: [],
+			sniff_exclude: [],
 			custom_rules: ''
 		},
 		call: function(req) {
@@ -738,6 +740,12 @@ const methods = {
 			if (exists(a, 'sni_ports') && a.sni_ports != null) uci.set('rynet', 'main', 'sni_ports', trim(a.sni_ports) || '80 443');
 			if (a.quic_mode && match(a.quic_mode, /^(sniff|block_matched|off)$/)) uci.set('rynet', 'main', 'quic_mode', a.quic_mode);
 			if (exists(a, 'sni_override_dest') && a.sni_override_dest != null) uci.set('rynet', 'main', 'sni_override_dest', a.sni_override_dest === '1' ? '1' : '0');
+			if (exists(a, 'sniff_bypass_delay_ms') && a.sniff_bypass_delay_ms != null) {
+				let d = int(a.sniff_bypass_delay_ms) || 0;
+				if (d < 0) d = 0;
+				if (d > 5000) d = 5000;
+				uci.set('rynet', 'main', 'sniff_bypass_delay_ms', '' + d);
+			}
 			if (exists(a, 'dnsmasq_nftset') && a.dnsmasq_nftset != null) uci.set('rynet', 'main', 'dnsmasq_nftset', a.dnsmasq_nftset === '1' ? '1' : '0');
 
 			if (!uci.get('rynet', 'rules')) uci.set('rynet', 'rules', 'routing');
@@ -754,6 +762,7 @@ const methods = {
 			setList('direct_subnets', 'direct_subnets');
 			setList('remote_domain_lists', 'remote_domain_lists');
 			setList('remote_subnet_lists', 'remote_subnet_lists');
+			setList('sniff_exclude', 'sniff_exclude');
 
 			if (exists(a, 'custom_rules') && a.custom_rules != null) {
 				mkdir('/etc/rynet', 0o700);
@@ -1152,7 +1161,7 @@ const methods = {
 			}
 			if (type(b.rules) === 'object') {
 				if (!uci.get('rynet', 'rules')) uci.set('rynet', 'rules', 'routing');
-				for (let k in ['proxy_domains', 'proxy_subnets', 'direct_domains', 'direct_subnets', 'remote_domain_lists', 'remote_subnet_lists']) {
+				for (let k in ['proxy_domains', 'proxy_subnets', 'direct_domains', 'direct_subnets', 'remote_domain_lists', 'remote_subnet_lists', 'sniff_exclude']) {
 					if (exists(b.rules, k)) {
 						const arr = asList(b.rules[k]);
 						if (length(arr) > 0) uci.set('rynet', 'rules', k, arr);

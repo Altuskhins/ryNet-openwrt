@@ -59,6 +59,7 @@ return view.extend({
 		var sniPorts = uci.get('rynet', 'main', 'sni_ports') || '80 443';
 		var quicMode = uci.get('rynet', 'main', 'quic_mode') || 'sniff';
 		var sniOverride = uci.get('rynet', 'main', 'sni_override_dest') !== '0';
+		var sniffBypassDelay = uci.get('rynet', 'main', 'sniff_bypass_delay_ms') || '0';
 		var dnsmasqNft = uci.get('rynet', 'main', 'dnsmasq_nftset') === '1';
 
 		var proxyDomains = api.arrayToLines(uci.get('rynet', 'rules', 'proxy_domains'));
@@ -67,6 +68,7 @@ return view.extend({
 		var directSubnets = api.arrayToLines(uci.get('rynet', 'rules', 'direct_subnets'));
 		var remoteDomLists = api.arrayToLines(uci.get('rynet', 'rules', 'remote_domain_lists'));
 		var remoteSubLists = api.arrayToLines(uci.get('rynet', 'rules', 'remote_subnet_lists'));
+		var sniffExclude = api.arrayToLines(uci.get('rynet', 'rules', 'sniff_exclude'));
 
 		// ── Scope selector cards ──
 		var uiMode = (scope === 'all_lan' && routingMode === 'smart') ? 'smart_ru' : scope;
@@ -524,6 +526,7 @@ return view.extend({
 			E('option', { 'value': 'off', 'selected': quicMode === 'off' ? '' : null }, 'Выкл (не перехватывать UDP 443)')
 		]);
 		var sniOverrideChk = E('input', { 'type': 'checkbox', 'checked': sniOverride ? '' : null });
+		var sniffDelayIn = E('input', { 'type': 'number', 'min': '0', 'max': '5000', 'step': '50', 'class': 'cbi-input-text', 'value': sniffBypassDelay, 'style': 'width:90px', 'placeholder': '0' });
 		var dnsmasqChk = E('input', { 'type': 'checkbox', 'checked': dnsmasqNft ? '' : null });
 
 		var taProxyDom = E('textarea', { 'class': 'rynet-textarea', 'placeholder': 'youtube.com\ninstagram.com\nfull:api.openai.com\nkeyword:discord\ngeosite:youtube' }, proxyDomains);
@@ -532,6 +535,7 @@ return view.extend({
 		var taDirectSub = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:90px', 'placeholder': '192.168.0.0/16\n10.0.0.0/8' }, directSubnets);
 		var taRemoteDom = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:70px', 'placeholder': 'https://example.com/domains.txt (кэшируется в /tmp, 0 байт flash)' }, remoteDomLists);
 		var taRemoteSub = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:70px', 'placeholder': 'https://example.com/subnets.txt (кэшируется в /tmp, 0 байт flash)' }, remoteSubLists);
+		var taSniffExcl = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:70px', 'placeholder': '198.41.192.0/24:7844@250ms\n198.41.200.0/24:7844@250ms\n:22\n:3306' }, sniffExclude);
 		var taCustom = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:110px', 'placeholder': '# Синтаксис Mihomo:\n# SRC-IP-CIDR,192.168.1.50/32,PROXY\n# AND,((SRC-IP-CIDR,192.168.1.60/32),(DOMAIN-SUFFIX,youtube.com)),DIRECT' }, customInfo.text || '');
 
 		function appendUnique(textarea, items) {
@@ -601,6 +605,7 @@ return view.extend({
 						sniPortsIn.value.trim() || '80 443',
 						quicSel.value,
 						sniOverrideChk.checked ? '1' : '0',
+						String(Math.max(0, Math.min(5000, parseInt(sniffDelayIn.value, 10) || 0))),
 						dnsmasqChk.checked ? '1' : '0',
 						api.linesToArray(taProxyDom.value),
 						api.linesToArray(taProxySub.value),
@@ -608,6 +613,7 @@ return view.extend({
 						api.linesToArray(taDirectSub.value),
 						api.linesToArray(taRemoteDom.value),
 						api.linesToArray(taRemoteSub.value),
+						api.linesToArray(taSniffExcl.value),
 						taCustom.value
 					);
 				}).then(function(r) {
@@ -663,7 +669,7 @@ return view.extend({
 					domPresetBar,
 					taProxyDom,
 					E('div', { 'class': 'rynet-row', 'style': 'margin-top:10px' }, [
-						E('label', { 'class': 'rynet-switch' }, [sniChk, 'SNI-инспекция TLS/HTTP']),
+						E('label', { 'class': 'rynet-switch' }, [sniChk, 'SNI-инспекция TLS/HTTP (в nftables и ядре)']),
 						E('span', { 'class': 'rynet-note' }, 'Порты TCP:'),
 						sniPortsIn
 					]),
@@ -676,6 +682,19 @@ return view.extend({
 					]),
 					E('div', { 'class': 'rynet-row' }, [
 						E('label', { 'class': 'rynet-switch' }, [dnsmasqChk, 'Также заполнять nftset через dnsmasq-full (для не-TLS портов)'])
+					]),
+					E('details', { 'style': 'margin-top:10px', 'open': (sniffExclude || Number(sniffBypassDelay) > 0) ? '' : null }, [
+						E('summary', { 'class': 'rynet-note', 'style': 'cursor:pointer;font-weight:600' }, 'Исключения из сниффинга (CIDR / порты, обход серверного SNI)'),
+						E('div', { 'class': 'rynet-note', 'style': 'margin:6px 0' }, 'Совпавшие цели подключаются без буферизации 500 мс и локального SNI-сниффинга. Формат: CIDR:порт, :порт или CIDR:порт@250ms (задержка 1-го пакета после dial для обхода серверного destOverride, напр. cloudflared).'),
+						E('div', { 'class': 'rynet-presets' }, [
+							E('button', { 'type': 'button', 'class': 'rynet-chip', 'click': function() { appendUnique(taSniffExcl, ['198.41.192.0/24:7844@250ms', '198.41.200.0/24:7844@250ms']); } }, '+ Cloudflared (7844)'),
+							E('button', { 'type': 'button', 'class': 'rynet-chip', 'click': function() { appendUnique(taSniffExcl, [':22', ':25', ':587', ':3306']); } }, '+ SSH / SMTP / MySQL')
+						]),
+						taSniffExcl,
+						E('div', { 'class': 'rynet-row', 'style': 'margin-top:6px' }, [
+							E('span', { 'class': 'rynet-note' }, 'Задержка 1-го пакета по умолчанию для исключений (мс):'),
+							sniffDelayIn
+						])
 					])
 				]),
 				E('div', { 'class': 'rynet-card' }, [

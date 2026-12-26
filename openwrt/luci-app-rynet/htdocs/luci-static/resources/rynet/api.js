@@ -35,9 +35,9 @@ return baseclass.extend({
 		method: 'saveRouting',
 		params: [
 			'scope', 'routing_mode', 'include_router', 'sni_enabled', 'sni_ports',
-			'quic_mode', 'sni_override_dest', 'dnsmasq_nftset',
+			'quic_mode', 'sni_override_dest', 'sniff_bypass_delay_ms', 'dnsmasq_nftset',
 			'proxy_domains', 'proxy_subnets', 'direct_domains', 'direct_subnets',
-			'remote_domain_lists', 'remote_subnet_lists', 'custom_rules'
+			'remote_domain_lists', 'remote_subnet_lists', 'sniff_exclude', 'custom_rules'
 		],
 		expect: {}
 	}),

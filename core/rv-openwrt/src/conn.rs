@@ -453,7 +453,10 @@ fn routing_rules_differ(old: &RuntimeConfig, new: &RuntimeConfig) -> bool {
         || old.remote_domain_lists != new.remote_domain_lists
         || old.remote_subnet_lists != new.remote_subnet_lists
         || old.sni_enabled != new.sni_enabled
+        || old.sni_ports != new.sni_ports
         || old.sni_override_dest != new.sni_override_dest
+        || old.sniff_exclude != new.sniff_exclude
+        || old.sniff_bypass_delay_ms != new.sniff_bypass_delay_ms
         || old.quic_mode != new.quic_mode
 }
 

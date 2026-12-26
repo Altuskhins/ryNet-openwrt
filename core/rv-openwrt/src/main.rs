@@ -89,6 +89,10 @@ fn build_engine_from_profile(
         on_failing,
         dns: cfg.custom_dns.clone(),
         background: has_native_balancers,
+        sniff_disabled: !cfg.sni_enabled,
+        sniff_skip_inbounds: cfg.sniff_skip_inbounds(),
+        sniff_inbound_ports: cfg.sniff_inbound_ports(),
+        sniff_excludes: cfg.build_sniff_excludes(),
         sniff_override_dest: cfg.sni_override_dest,
         block_quic_matched: cfg.quic_mode == "block_matched",
         direct_protect: Some(protect_mark(cfg.effective_direct_mark())),
@@ -682,12 +686,19 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     plugins::init_plugins(Some(&cfg.plugins_dir));
     let profile = cfg.load_profile()?;
     let geo = rv_core::geo::load_dir(&cfg.geo_path());
+    let sniff_skip_inbounds = cfg.sniff_skip_inbounds();
+    let sniff_inbound_ports = cfg.sniff_inbound_ports();
+    let sniff_excludes = cfg.build_sniff_excludes();
     let opts = Options {
         user_rules: cfg.build_user_rules(),
         routing: cfg.effective_routing_mode(),
         ipv4_only: cfg.ipv4_only,
         sub_routing: cfg.sub_routing_json(),
         dns: cfg.custom_dns.clone(),
+        sniff_disabled: !cfg.sni_enabled,
+        sniff_skip_inbounds: sniff_skip_inbounds.clone(),
+        sniff_inbound_ports: sniff_inbound_ports.clone(),
+        sniff_excludes: sniff_excludes.clone(),
         sniff_override_dest: cfg.sni_override_dest,
         block_quic_matched: cfg.quic_mode == "block_matched",
         ..Default::default()
@@ -700,6 +711,17 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         .collect();
     if let Value::Object(obj) = &mut view {
         obj.insert("split_targets".into(), Value::Array(split_targets));
+        obj.insert(
+            "sniff".into(),
+            json!({
+                "enabled": cfg.sni_enabled,
+                "override_dest": cfg.sni_override_dest,
+                "skip_inbounds": sniff_skip_inbounds,
+                "inbound_ports": sniff_inbound_ports,
+                "excludes_count": sniff_excludes.len(),
+                "bypass_delay_ms": cfg.sniff_bypass_delay_ms,
+            }),
+        );
     }
     println!("{}", serde_json::to_string(&view).map_err(|e| e.to_string())?);
     Ok(())

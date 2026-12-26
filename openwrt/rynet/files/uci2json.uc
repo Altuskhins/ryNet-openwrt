@@ -161,6 +161,8 @@ const out = {
 	sni_ports: sniPorts,
 	quic_mode: main.quic_mode || 'sniff',
 	sni_override_dest: asBool(main.sni_override_dest, true),
+	sniff_exclude: asList(rules.sniff_exclude),
+	sniff_bypass_delay_ms: asInt(main.sniff_bypass_delay_ms, 0),
 	dnsmasq_nftset: asBool(main.dnsmasq_nftset, false),
 	ipv4_only: asBool(main.ipv4_only, false),
 	keepalive: asBool(main.keepalive, false),
