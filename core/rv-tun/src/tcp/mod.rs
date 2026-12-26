@@ -10,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -37,6 +37,7 @@ const HOLD: Duration = Duration::from_millis(10);
 const HOLD_BYTES: usize = 64 * 1024;
 const MAX_CONNS: usize = 8192;
 const TX_CAP: usize = 256 * 1024;
+const GSO_MAX: usize = 65535 - 40 - 60;
 const RX_MIN: usize = 256 * 1024;
 const RX_MAX: usize = 1024 * 1024;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -120,7 +121,7 @@ struct Ooo {
 
 const OOO_MAX: usize = 64;
 
-pub(crate) type Out<'a> = dyn FnMut(&[&[u8]]) + 'a;
+pub(crate) type Out<'a> = dyn FnMut(&[&[u8]], usize) + 'a;
 
 struct Tcb {
     app: SocketAddr,
@@ -147,6 +148,7 @@ struct Tcb {
     max_wnd: u32,
     snd_ws: u8,
     mss: usize,
+    gso: bool,
     tx: Chain,
     tx_cap: usize,
     fin_queued: bool,
@@ -201,6 +203,21 @@ impl Tcb {
             self.adv_right = right;
         }
         f as u16
+    }
+
+    fn poll_room(&mut self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+        if let Some(e) = self.error {
+            return Poll::Ready(Err(e.into()));
+        }
+        if self.closed || self.fin_queued || self.rst {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let room = self.tx_cap.saturating_sub(self.tx.len());
+        if room == 0 {
+            store(&mut self.writer, cx);
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(room))
     }
 
     fn window_update_due(&self) -> bool {
@@ -560,6 +577,7 @@ impl Tcb {
         let mut sb = [0u8; 28];
         let k = self.sack_opts(&mut sb);
         let mss = self.mss.min(seg_cap) - k;
+        let max = if self.gso { mss.max(GSO_MAX.min(seg_cap)) } else { mss };
         if self.rtx_one {
             self.rtx_one = false;
             let wnd = self.window_field();
@@ -580,11 +598,14 @@ impl Tcb {
             let unsent = self.unsent();
             let room = self.send_room();
             if unsent > 0 && room > 0 {
-                let len = unsent.min(room).min(mss);
+                let mut len = unsent.min(room).min(max);
+                if len > mss && len < unsent {
+                    len -= len % mss;
+                }
                 if len < mss && len < unsent && self.in_flight() > 0 && (len as u32) < self.max_wnd / 2 {
                     break;
                 }
-                if !sent_any && len == unsent && len < HOLD_BYTES && !self.fin_queued && self.in_flight() > 0 {
+                if !sent_any && len == unsent && len <= mss && len < HOLD_BYTES && !self.fin_queued && self.in_flight() > 0 {
                     let at = *self.hold_at.get_or_insert(now + HOLD);
                     if now < at {
                         held = true;
@@ -709,14 +730,19 @@ impl Tcb {
                 n += 1;
             });
         }
-        c.add(&hdr[ip..hl]);
-        for p in &parts[1..n] {
-            c.add(p);
-        }
-        let sum = c.finish();
+        let gso = if self.gso && len > 0 { self.mss - opts.len() } else { 0 };
+        let sum = if gso > 0 {
+            !c.finish()
+        } else {
+            c.add(&hdr[ip..hl]);
+            for p in &parts[1..n] {
+                c.add(p);
+            }
+            c.finish()
+        };
         hdr[ip + 16..ip + 18].copy_from_slice(&sum.to_be_bytes());
         parts[0] = &hdr[..hl];
-        out(&parts[..n]);
+        out(&parts[..n], gso);
     }
 }
 
@@ -780,6 +806,7 @@ pub(crate) struct Stack {
     mss6: usize,
     rng: u64,
     seg_cap: usize,
+    pub(crate) gso: bool,
 }
 
 impl Stack {
@@ -799,6 +826,7 @@ impl Stack {
             mss6: mtu - 60,
             rng: seed | 1,
             seg_cap: usize::MAX,
+            gso: false,
         }
     }
 
@@ -896,6 +924,7 @@ impl Stack {
                 max_wnd: s.wnd as u32,
                 snd_ws,
                 mss,
+                gso: self.gso,
                 tx: Chain::default(),
                 tx_cap,
                 fin_queued: false,
@@ -1089,17 +1118,7 @@ impl Socket {
 impl Socket {
     pub fn poll_fill(&mut self, cx: &mut Context<'_>, src: Pin<&mut dyn AsyncRead>) -> Poll<io::Result<usize>> {
         let mut t = self.conn.tcb.borrow_mut();
-        if let Some(e) = t.error {
-            return Poll::Ready(Err(e.into()));
-        }
-        if t.closed || t.fin_queued || t.rst {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        let room = t.tx_cap.saturating_sub(t.tx.len());
-        if room == 0 {
-            store(&mut t.writer, cx);
-            return Poll::Pending;
-        }
+        let room = ready!(t.poll_room(cx))?;
         let space = t.tx.tail_space(room);
         let mut rb = ReadBuf::new(space);
         let r = src.poll_read(cx, &mut rb);
@@ -1184,17 +1203,7 @@ impl AsyncWrite for Socket {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let mut t = this.conn.tcb.borrow_mut();
-        if let Some(e) = t.error {
-            return Poll::Ready(Err(e.into()));
-        }
-        if t.closed || t.fin_queued || t.rst {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        let room = t.tx_cap.saturating_sub(t.tx.len());
-        if room == 0 {
-            store(&mut t.writer, cx);
-            return Poll::Pending;
-        }
+        let room = ready!(t.poll_room(cx))?;
         let n = room.min(data.len());
         t.tx.push(&data[..n]);
         drop(t);

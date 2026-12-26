@@ -89,6 +89,7 @@ fn build_engine_from_profile(
         on_failing,
         dns: cfg.custom_dns.clone(),
         background: has_native_balancers,
+        proxy_hosts: Vec::new(),
         sniff_disabled: !cfg.sni_enabled,
         sniff_skip_inbounds: cfg.sniff_skip_inbounds(),
         sniff_inbound_ports: cfg.sniff_inbound_ports(),

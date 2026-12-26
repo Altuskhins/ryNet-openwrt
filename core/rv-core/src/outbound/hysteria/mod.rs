@@ -52,7 +52,7 @@ pub struct Client {
     insecure: bool,
     pins: rv_tls::Pins,
     alpn: Vec<Vec<u8>>,
-    salamander: Option<(String, Option<(u32, u32)>)>,
+    masks: Vec<UdpMask>,
     quic: QuicParams,
     udp_idle: Duration,
     protect: Option<Protect>,
@@ -72,7 +72,6 @@ struct Conn {
     active: Cell<usize>,
     idle_since: Cell<Option<tokio::time::Instant>>,
     idle_timer: Cell<bool>,
-    _awake: Option<rv_stats::KeepAlive>,
 }
 
 impl Drop for Conn {
@@ -152,18 +151,7 @@ impl Client {
         let Security::Tls(tls) = &ob.stream.security else {
             return Err(Error::Config("hysteria2 requires tls".into()));
         };
-        let mut salamander = None;
-        for m in &ob.stream.finalmask.udp {
-            match m {
-                UdpMask::Salamander { password, packet_size } if salamander.is_none() => {
-                    salamander = Some((password.clone(), *packet_size))
-                }
-                UdpMask::Salamander { .. } => {
-                    return Err(Error::Unsupported("several salamander masks".into()));
-                }
-                UdpMask::Other(t) => return Err(Error::Unsupported(format!("finalmask udp {t}"))),
-            }
-        }
+        let masks = crate::quic::masks(ob)?;
         let quic = ob.stream.finalmask.quic.clone().unwrap_or_default();
         if quic.init_stream_window > quic.max_stream_window || quic.init_conn_window > quic.max_conn_window {
             return Err(Error::Config("initial QUIC receive window exceeds its maximum".into()));
@@ -189,7 +177,7 @@ impl Client {
             insecure: tls.allow_insecure,
             pins: rv_tls::Pins { sha256: tls.pinned_sha256.clone(), names: tls.verify_names.clone() },
             alpn,
-            salamander,
+            masks,
             quic,
             udp_idle,
             protect,
@@ -253,14 +241,15 @@ impl Client {
         );
         let l = Lease::new(&c, self.me.clone());
         *self.conn.borrow_mut() = Some(c.clone());
-        spawn_readers(&c);
+        spawn_readers(&c, self.quic.keep_alive_period > 0);
         Ok((c, l))
     }
 
     fn client_config(&self, bps: Arc<AtomicU64>) -> Result<quinn::ClientConfig, Error> {
-        let crypto = crate::quic::crypto(&self.server_name, self.insecure, &self.pins, &self.alpn)?;
+        let chrome = !self.quic.disable_chrome_parrot;
+        let crypto = crate::quic::crypto(&self.server_name, self.insecure, &self.pins, &self.alpn, chrome)?;
 
-        crate::quic::client_config(crypto, &self.quic, 0, true, bps)
+        crate::quic::client_config(crypto, &self.quic, 0, true, bps, chrome)
     }
 
     async fn dial(&self) -> Result<Conn, Error> {
@@ -271,7 +260,7 @@ impl Client {
             n => self.hop_ports[proto::random_u32() as usize % n],
         };
         let server = SocketAddr::new(ip, port);
-        let endpoint = crate::quic::socket_endpoint(server, &self.quic, self.salamander.as_ref(), self.protect.as_ref(), 4)?;
+        let endpoint = crate::quic::socket_endpoint(server, &self.quic, &self.masks, self.protect.as_ref(), 4, !self.quic.disable_chrome_parrot)?;
         let bps = Arc::new(AtomicU64::new(0));
         let t0 = std::time::Instant::now();
         rv_stats::add(rv_stats::Slot::Handshakes, 1);
@@ -328,7 +317,6 @@ impl Client {
             active: Cell::new(0),
             idle_since: Cell::new(None),
             idle_timer: Cell::new(false),
-            _awake: (q.keep_alive_period > 0).then(rv_stats::KeepAlive::new),
         })
     }
 
@@ -372,12 +360,19 @@ impl Client {
             }
         }
         let _unregister = Unregister(&conn, id);
-        let send = |dst: SocketAddr, data: &[u8]| {
+        let mut destination = proto::UdpDestination::default();
+        let mut send = |dst: SocketAddr, data: &[u8]| {
             let max = conn.quic.max_datagram_size().unwrap_or(1200);
-            for d in proto::udp_datagrams(id, &dst.to_string(), data, max) {
+            let packets = proto::udp_datagrams(id, destination.format(dst), data, max);
+            let mut sent = packets.len() != 0;
+            for d in packets {
                 if let Err(e) = conn.quic.send_datagram(Bytes::from(d)) {
                     tracing::debug!("hysteria udp send: {e}");
+                    sent = false;
                 }
+            }
+            if sent {
+                rv_stats::add(rv_stats::Slot::VpnUp, data.len() as u64);
             }
         };
         send(first_dst, &first);
@@ -408,18 +403,16 @@ impl Client {
                     crate::udp_touch(&mut last, idle.as_mut(), self.udp_idle);
                 }
                 _ = &mut idle => {
-                    let deadline = last + self.udp_idle;
-                    if tokio::time::Instant::now() >= deadline {
+                    if crate::udp_expired(last, idle.as_mut(), self.udp_idle) {
                         return Ok(());
                     }
-                    idle.as_mut().reset(deadline);
                 }
             }
         }
     }
 }
 
-fn spawn_readers(c: &Rc<Conn>) {
+fn spawn_readers(c: &Rc<Conn>, keepalive: bool) {
     let quic = c.quic.clone();
     let conn = Rc::downgrade(c);
     tokio::task::spawn_local(async move {
@@ -435,7 +428,9 @@ fn spawn_readers(c: &Rc<Conn>) {
         }
     });
     let quic = c.quic.clone();
+    let awake = keepalive.then(rv_stats::KeepAlive::new);
     tokio::task::spawn_local(async move {
+        let _awake = awake;
         let mut held = Vec::new();
         while let Ok(s) = quic.accept_uni().await {
             held.push(s);
@@ -556,10 +551,87 @@ mod fingerprint_tests {
     }
 
     #[tokio::test]
+    async fn chrome_initial_shape() {
+        let crypto = crate::quic::crypto("test.local", true, &rv_tls::Pins::default(), &[b"h3".to_vec()], true).unwrap();
+        let q = rv_config::QuicParams::default();
+        let cfg = crate::quic::client_config(crypto, &q, 0, true, Arc::new(AtomicU64::new(0)), true).unwrap();
+        let mut endpoint_cfg = quinn::EndpointConfig::default();
+        endpoint_cfg.grease_quic_bit(false).quic_go_compat(true).chrome_parrot(true);
+        endpoint_cfg.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(0)));
+        let endpoint =
+            quinn::Endpoint::new(endpoint_cfg, None, std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), Arc::new(quinn::TokioRuntime)).unwrap();
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let connecting = endpoint.connect_with(cfg, receiver.local_addr().unwrap(), "test.local").unwrap();
+        let mut packets = Vec::new();
+        for index in 0..2u64 {
+            let mut packet = [0; 2048];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut packet)).await.unwrap().unwrap();
+            assert_eq!(n, 1250);
+            assert_eq!(packet[5], 8, "destination CID");
+            assert_eq!(packet[14], 0, "source CID");
+            let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13().unwrap().quic_suite().unwrap();
+            let keys = suite.keys(&packet[6..14], rustls::Side::Server, rustls::quic::Version::V1);
+            let mut at = 15;
+            assert_eq!(packet[at], 0);
+            at += 1;
+            at += 1 << (packet[at] >> 6);
+            let sample = packet[at + 4..at + 20].to_vec();
+            let (head, payload) = packet.split_at_mut(at);
+            keys.remote.header.decrypt_in_place(&sample, &mut head[0], &mut payload[..4]).unwrap();
+            let pn_len = (head[0] & 3) as usize + 1;
+            let (head, payload) = packet[..n].split_at_mut(at + pn_len);
+            let pn = head[at..at + pn_len].iter().fold(0u64, |v, b| v << 8 | *b as u64);
+            assert_eq!(pn, index + 1);
+            let plain = keys.remote.packet.decrypt_in_place(pn, head, payload).unwrap();
+            let varint = |p: &[u8], i: &mut usize| {
+                let len = 1 << (p[*i] >> 6);
+                let mut v = (p[*i] & 0x3f) as u64;
+                for k in 1..len {
+                    v = v << 8 | p[*i + k] as u64;
+                }
+                *i += len;
+                v
+            };
+            let (mut i, mut frames, mut pings) = (0, Vec::new(), 0);
+            while i < plain.len() {
+                match plain[i] {
+                    0 => i += 1,
+                    1 => {
+                        pings += 1;
+                        i += 1
+                    }
+                    6 => {
+                        i += 1;
+                        let off = varint(plain, &mut i);
+                        let len = varint(plain, &mut i) as usize;
+                        frames.push((off, plain[i..i + len].to_vec()));
+                        i += len;
+                    }
+                    t => panic!("unexpected frame {t:#x}"),
+                }
+            }
+            assert!(pings >= 2, "PING frames in Initial {index}");
+            packets.push(frames);
+        }
+        let frames: Vec<_> = packets.iter().flatten().cloned().collect();
+        let end = frames.iter().map(|(o, d)| *o as usize + d.len()).max().unwrap();
+        let mut hello = vec![0; end];
+        for (o, d) in &frames {
+            hello[*o as usize..*o as usize + d.len()].copy_from_slice(d);
+        }
+        assert!(packets[0].iter().any(|(o, _)| *o == 0), "the first Initial starts the ClientHello");
+        assert!(packets[0].iter().any(|(o, d)| *o as usize + d.len() == end), "the first Initial carries its tail");
+        assert!(hello.windows(4).any(|w| w == b"ORIG"), "google_connection_options");
+        assert!(hello.windows(4).any(|w| w == [0x44, 0xcd, 0x00, 0x05]), "ALPS");
+        drop(connecting);
+        endpoint.close(0u8.into(), b"");
+    }
+
+    #[tokio::test]
     async fn quic_go_initial_padding_and_packet_number() {
         for doq in [false, true] {
             let alpn = if doq { crate::dns::DOQ_ALPN.iter().map(|p| p.to_vec()).collect() } else { vec![b"h3".to_vec()] };
-            let crypto = crate::quic::crypto("test.local", true, &rv_tls::Pins::default(), &alpn).unwrap();
+            let crypto = crate::quic::crypto("test.local", true, &rv_tls::Pins::default(), &alpn, false).unwrap();
             let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
             let mut transport = quinn::TransportConfig::default();
             transport.initial_mtu(1280);
@@ -632,7 +704,7 @@ mod pool_tests {
             insecure: true,
             pins: rv_tls::Pins::default(),
             alpn: vec![b"h3".to_vec()],
-            salamander: None,
+            masks: Vec::new(),
             quic,
             udp_idle: crate::UDP_IDLE,
             protect: None,
@@ -663,9 +735,9 @@ mod pool_tests {
 
     async fn connected(server: &quinn::Endpoint, peer: SocketAddr, q: &QuicParams) -> (Rc<Conn>, quinn::Connection) {
         let dial = async {
-            let endpoint = crate::quic::socket_endpoint(peer, q, None, None, 4).unwrap();
-            let crypto = crate::quic::crypto("test.local", true, &rv_tls::Pins::default(), &[b"h3".to_vec()]).unwrap();
-            let cfg = crate::quic::client_config(crypto, q, 0, true, Arc::new(AtomicU64::new(0))).unwrap();
+            let endpoint = crate::quic::socket_endpoint(peer, q, &[], None, 4, false).unwrap();
+            let crypto = crate::quic::crypto("test.local", true, &rv_tls::Pins::default(), &[b"h3".to_vec()], false).unwrap();
+            let cfg = crate::quic::client_config(crypto, q, 0, true, Arc::new(AtomicU64::new(0)), false).unwrap();
             let quic = endpoint.connect_with(cfg, peer, "test.local").unwrap().await.unwrap();
             let control = quic.open_uni().await.unwrap();
             Conn {
@@ -678,11 +750,47 @@ mod pool_tests {
                 active: Cell::new(0),
                 idle_since: Cell::new(None),
                 idle_timer: Cell::new(false),
-                _awake: None,
             }
         };
         let (c, s) = tokio::join!(dial, async { server.accept().await.unwrap().await.unwrap() });
         (Rc::new(c), s)
+    }
+
+    #[tokio::test]
+    async fn udp_send_preserves_destination_and_fragmented_payload() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (server, peer) = server();
+                let q = QuicParams::default();
+                let (c, remote) = connected(&server, peer, &q).await;
+                let client = client(peer, q);
+                *client.conn.borrow_mut() = Some(c);
+                let (tx, mut rx) = mpsc::channel(1);
+                let first = ("192.0.2.1:53".parse().unwrap(), vec![0; 64]);
+                let session = client.udp_session(first, &mut rx, &|_, _| {});
+                let check = async {
+                    let mut defrag = proto::Defragger::default();
+                    for (i, addr) in ["192.0.2.1:53", "192.0.2.1:53", "192.0.2.1:443", "[2001:db8::1]:443"].into_iter().enumerate() {
+                        let data = vec![i as u8; if i == 3 { 4096 } else { 64 }];
+                        if i != 0 {
+                            tx.send((addr.parse().unwrap(), data.clone())).await.unwrap();
+                        }
+                        loop {
+                            let wire = remote.read_datagram().await.unwrap();
+                            let msg = proto::parse_udp(&wire).unwrap();
+                            assert_eq!(msg.addr, addr);
+                            if let Some(payload) = defrag.feed(&msg) {
+                                assert_eq!(payload, data);
+                                break;
+                            }
+                        }
+                    }
+                    drop(tx);
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(session, check) }).await.unwrap();
+                result.unwrap();
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -695,7 +803,7 @@ mod pool_tests {
                 let (c, remote) = connected(&server, peer, &q).await;
                 let client = client(peer, q);
                 *client.conn.borrow_mut() = Some(c.clone());
-                spawn_readers(&c);
+                spawn_readers(&c, false);
                 let got = Rc::new(Cell::new(0));
                 let (tx, mut rx) = mpsc::channel(8);
                 let seen = got.clone();

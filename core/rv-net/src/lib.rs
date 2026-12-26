@@ -20,15 +20,62 @@ fn raw_socket(socket: &Socket) -> RawFd {
 }
 use std::sync::Arc;
 use std::time::Duration;
-use std::{future::poll_fn, net::SocketAddr, pin::Pin, task::Poll};
+use std::{
+    future::poll_fn,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub mod bootstrap;
 mod coalesce;
 pub use coalesce::Coalesced;
 mod fragment;
+pub mod pace;
 pub use fragment::{FragmentConfig, FragmentStream};
+
+pub fn poll_write_all<W: AsyncWrite + Unpin + ?Sized>(
+    io: &mut W,
+    cx: &mut Context<'_>,
+    data: &[u8],
+    at: &mut usize,
+) -> Poll<io::Result<()>> {
+    while *at < data.len() {
+        let n = ready!(Pin::new(&mut *io).poll_write(cx, &data[*at..]))?;
+        if n == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        *at += n;
+    }
+    Poll::Ready(Ok(()))
+}
+
+pub fn dns_frame(msg: &[u8]) -> Vec<u8> {
+    let mut frame = (msg.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(msg);
+    frame
+}
+
+pub async fn dns_tcp<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S, query: &[u8]) -> io::Result<Vec<u8>> {
+    io.write_all(&dns_frame(query)).await?;
+    io.flush().await?;
+    let mut len = [0u8; 2];
+    io.read_exact(&mut len).await?;
+    let mut reply = vec![0u8; u16::from_be_bytes(len) as usize];
+    io.read_exact(&mut reply).await?;
+    Ok(reply)
+}
+
+pub fn host_part(host: &str) -> String {
+    if host.contains(':') { format!("[{host}]") } else { host.to_string() }
+}
+
+pub fn authority(host: &str, port: u16, default: u16) -> String {
+    if port == default { host_part(host) } else { format!("{}:{port}", host_part(host)) }
+}
 
 pub type Protect = Arc<dyn Fn(RawFd) -> io::Result<()> + Send + Sync>;
 
@@ -64,14 +111,17 @@ static HOSTS: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<St
 
 pub fn set_hosts(hosts: std::collections::HashMap<String, Vec<IpAddr>>) {
     let lock = HOSTS.get_or_init(Default::default);
+    LOOKED_UP.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *lock.write().unwrap() = hosts;
 }
 
 pub fn add_hosts(hosts: std::collections::HashMap<String, Vec<IpAddr>>) {
     let lock = HOSTS.get_or_init(Default::default);
+    let mut looked_up = LOOKED_UP.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = lock.write().unwrap_or_else(|e| e.into_inner());
     for (h, ips) in hosts {
         if !ips.is_empty() {
+            looked_up.remove(&h);
             map.insert(h, ips);
         }
     }
@@ -129,6 +179,24 @@ impl Answers {
     }
 }
 
+static LOOKED_UP: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static LOOKUP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn lookup_epoch() -> u64 {
+    LOOKUP_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn forget_looked_up(host: Option<&str>) {
+    let mut names = LOOKED_UP.lock().unwrap_or_else(|e| e.into_inner());
+    let gone = match host {
+        Some(h) => names.take(h).into_iter().collect(),
+        None => std::mem::take(&mut *names),
+    };
+    if let Some(hosts) = HOSTS.get().filter(|_| !gone.is_empty()) {
+        hosts.write().unwrap_or_else(|e| e.into_inner()).retain(|h, _| !gone.contains(h));
+    }
+}
+
 static SYSTEM_ANSWERS: std::sync::Mutex<Option<Answers>> = std::sync::Mutex::new(None);
 
 fn system_answers() -> std::sync::MutexGuard<'static, Option<Answers>> {
@@ -136,6 +204,8 @@ fn system_answers() -> std::sync::MutexGuard<'static, Option<Answers>> {
 }
 
 pub fn forget_lookups() {
+    LOOKUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    forget_looked_up(None);
     *system_answers() = None;
     bootstrap::forget();
 }
@@ -149,6 +219,7 @@ pub async fn resolve_protected(host: &str, protect: Option<&Protect>) -> io::Res
     {
         return Ok(ips);
     }
+    let epoch = lookup_epoch();
     let mode = bootstrap::mode();
     let auto = mode == bootstrap::Bootstrap::Auto;
     if (auto || mode == bootstrap::Bootstrap::System)
@@ -158,12 +229,15 @@ pub async fn resolve_protected(host: &str, protect: Option<&Protect>) -> io::Res
     }
     if mode != bootstrap::Bootstrap::System && !(auto && bootstrap::resting(std::time::Instant::now())) {
         let r = Box::pin(bootstrap::resolve(host, protect, mode)).await;
-        if auto {
+        if auto && epoch == lookup_epoch() {
             bootstrap::note(r.as_ref().map(|_| ()), std::time::Instant::now());
         }
         match r {
             Ok(ips) => {
-                add_hosts([(host.to_string(), ips.clone())].into());
+                if epoch == lookup_epoch() {
+                    add_hosts([(host.to_string(), ips.clone())].into());
+                    LOOKED_UP.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_string());
+                }
                 return Ok(ips);
             }
             Err(e) if !auto => return Err(e),
@@ -212,7 +286,9 @@ pub async fn resolve_protected(host: &str, protect: Option<&Protect>) -> io::Res
             Ok(_) => io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address")),
         });
     }
-    system_answers().get_or_insert_with(Answers::default).put(host, &out, std::time::Instant::now());
+    if epoch == lookup_epoch() {
+        system_answers().get_or_insert_with(Answers::default).put(host, &out, std::time::Instant::now());
+    }
     Ok(out)
 }
 
@@ -223,17 +299,13 @@ pub fn set_system_servers(servers: fn() -> Vec<IpAddr>) {
 }
 
 async fn udp_lookup(host: &str, protect: Option<&Protect>) -> io::Result<Vec<IpAddr>> {
-    use ring::rand::SecureRandom;
     let all = SYSTEM_SERVERS.get().map(|f| f()).unwrap_or_default();
     let v6 = !all.iter().any(IpAddr::is_ipv4);
     let servers: Vec<IpAddr> = all.into_iter().filter(|ip| ip.is_ipv6() == v6).take(3).collect();
     if servers.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no network DNS"));
     }
-    let mut id = [0; 2];
-    ring::rand::SystemRandom::new().fill(&mut id).map_err(|_| io::Error::other("DNS RNG"))?;
-    let id = u16::from_ne_bytes(id);
-    let q = dns_query(host, id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad DNS name"))?;
+    let (id, q) = bootstrap::packet(host, 1)?;
     let sock = udp_socket(v6, protect)?;
     for server in &servers {
         let _ = sock.send_to(&q, SocketAddr::new(*server, 53)).await;
@@ -354,7 +426,14 @@ impl Family {
 }
 
 pub async fn dial_tcp(host: &str, port: u16, opts: &DialOptions) -> io::Result<TcpStream> {
-    dial_tcp_resolved(resolve_protected(host, opts.protect.as_ref()).await?, port, opts).await
+    let r = dial_tcp_resolved(resolve_protected(host, opts.protect.as_ref()).await?, port, opts).await;
+    if r.is_err() {
+        forget_looked_up(Some(host));
+        if let Some(a) = system_answers().as_mut() {
+            a.0.remove(host);
+        }
+    }
+    r
 }
 
 pub async fn dial_tcp_resolved(ips: Vec<IpAddr>, port: u16, opts: &DialOptions) -> io::Result<TcpStream> {
@@ -453,7 +532,9 @@ async fn attempt(ip: IpAddr, port: u16, opts: &DialOptions) -> io::Result<TcpStr
     let addr = SocketAddr::new(ip, port);
     match socket.connect(&addr.into()) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(115) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
         Err(e) => return Err(e),
     }
     let stream: std::net::TcpStream = socket.into();
@@ -538,6 +619,12 @@ pub(crate) fn order_ips(ips: &[IpAddr], prioritize_ipv6: bool, interleave: u32) 
 pub fn udp_socket(ipv6: bool, protect: Option<&Protect>) -> io::Result<tokio::net::UdpSocket> {
     let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(target_vendor = "apple")]
+    if socket.send_buffer_size().is_ok_and(|size| size < 65536) {
+        if let Err(e) = socket.set_send_buffer_size(65536) {
+            tracing::debug!(%e, "could not raise UDP datagram limit");
+        }
+    }
     socket.set_nonblocking(true)?;
     if let Some(protect) = protect {
         protect(raw_socket(&socket))?;
@@ -551,6 +638,25 @@ pub fn udp_socket(ipv6: bool, protect: Option<&Protect>) -> io::Result<tokio::ne
 pub fn icmp_allowed() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)).is_ok())
+}
+
+#[cfg(target_vendor = "apple")]
+fn icmp_checksum(bytes: &[u8]) -> u16 {
+    let mut sum: u32 = bytes.chunks(2).map(|pair| u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]) as u32).sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(target_vendor = "apple")]
+fn ipv4_payload(packet: &[u8]) -> Option<&[u8]> {
+    let first = *packet.first()?;
+    let size = usize::from(first & 15) * 4;
+    if first >> 4 != 4 || size < 20 || *packet.get(9)? != 1 {
+        return None;
+    }
+    packet.get(size..)
 }
 
 #[cfg(unix)]
@@ -571,12 +677,25 @@ pub async fn icmp_ping(ip: IpAddr, protect: Option<&Protect>, timeout: Duration)
     pkt.extend_from_slice(&seq.to_be_bytes());
     pkt.extend_from_slice(b"rynet-ping-rynet-ping-rynet-ping");
     let start = std::time::Instant::now();
+    #[cfg(target_vendor = "apple")]
+    if ip.is_ipv4() {
+        let checksum = icmp_checksum(&pkt);
+        pkt[2..4].copy_from_slice(&checksum.to_be_bytes());
+    }
     sock.send(&pkt).await?;
     let mut buf = [0u8; 1500];
     tokio::time::timeout(timeout, async {
         loop {
             let n = sock.recv(&mut buf).await?;
-            if n >= 8 && buf[0] == reply && buf[6..8] == seq.to_be_bytes() {
+            let body = &buf[..n];
+            #[cfg(target_vendor = "apple")]
+            let body = if ip.is_ipv4() {
+                let Some(payload) = ipv4_payload(body) else { continue };
+                payload
+            } else {
+                body
+            };
+            if body.len() >= 8 && body[0] == reply && body[6..8] == seq.to_be_bytes() {
                 return Ok(start.elapsed());
             }
         }
@@ -602,6 +721,15 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn nonblocking_connect_completes_on_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = DialOptions::default();
+        let stream = tokio::time::timeout(Duration::from_secs(2), attempt(addr.ip(), addr.port(), &opts)).await.unwrap().unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
 
     #[test]
     fn huge_interleave_orders_like_a_whole_family() {
@@ -649,6 +777,33 @@ mod tests {
         let ips = dns_answer(&r, 0x1234).unwrap();
         assert_eq!(ips, vec![IpAddr::from([1, 2, 3, 4]), IpAddr::from([5, 6, 7, 8])]);
         assert!(dns_answer(&r, 0x9999).is_none());
+    }
+
+    #[tokio::test]
+    async fn udp_socket_sends_large_ipv4_datagrams() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = udp_socket(false, None).unwrap();
+        let data = vec![42u8; 60_000];
+        assert_eq!(client.send_to(&data, peer.local_addr().unwrap()).await.unwrap(), data.len());
+        let mut buf = vec![0; 65536];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], data.as_slice());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_echo_packet_handles_ip_options_and_truncation() {
+        let mut frame = vec![0u8; 24];
+        frame[0] = 0x46;
+        frame[9] = 1;
+        frame.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(ipv4_payload(&frame), Some(&frame[24..]));
+        assert_eq!(ipv4_payload(&frame[..23]), None);
+        frame[0] = 0x44;
+        assert_eq!(ipv4_payload(&frame), None);
+        assert_eq!(ipv4_payload(&[]), None);
+        assert_eq!(icmp_checksum(&[8, 0, 0, 0, 0, 0, 0, 1]), 0xf7fe);
+        assert_eq!(icmp_checksum(&[8, 0, 0xf7, 0xfe, 0, 0, 0, 1]), 0);
     }
 
     #[cfg(unix)]

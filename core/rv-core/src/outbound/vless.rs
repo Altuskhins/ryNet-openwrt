@@ -63,14 +63,6 @@ impl VlessOutbound {
         Ok(Box::new(VlessStream::new(s, &req)?))
     }
 
-    pub async fn udp_session(
-        &self,
-        (first_dst, first): (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-        reply: &dyn Fn(SocketAddr, &[u8]),
-    ) -> Result<(), Error> {
-        self.udp_session_id((first_dst, first), rx, reply, None).await
-    }
     pub(crate) async fn udp_session_id(
         &self,
         (first_dst, first): (SocketAddr, Vec<u8>),
@@ -101,6 +93,7 @@ pub(crate) async fn xudp_session(
     let mut opened = xudp::encode(&mut wbuf, true, &Address::from_ip(first_dst.ip()), first_dst.port(), &gid, &first);
     if opened {
         crate::udp_write(&mut stream, &wbuf).await?;
+        rv_stats::add(rv_stats::Slot::VpnUp, first.len() as u64);
     }
 
     let mut parser = xudp::Parser::default();
@@ -114,17 +107,22 @@ pub(crate) async fn xudp_session(
                 let Some((dst, data)) = pkt else { return Ok(()) };
                 last_dst = dst;
                 wbuf.clear();
+                let mut payload = 0;
                 if xudp::encode(&mut wbuf, !opened, &Address::from_ip(dst.ip()), dst.port(), &gid, &data) {
                     opened = true;
+                    payload += data.len();
                 }
                 if opened {
                     crate::udp_drain(rx, &mut wbuf, |w, dst, data| {
                         last_dst = dst;
-                        xudp::encode(w, false, &Address::from_ip(dst.ip()), dst.port(), &gid, data);
+                        if xudp::encode(w, false, &Address::from_ip(dst.ip()), dst.port(), &gid, data) {
+                            payload += data.len();
+                        }
                     });
                 }
                 if !wbuf.is_empty() {
                     crate::udp_write(&mut stream, &wbuf).await?;
+                    rv_stats::add(rv_stats::Slot::VpnUp, payload as u64);
                 }
                 crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
             }
@@ -151,11 +149,9 @@ pub(crate) async fn xudp_session(
                 crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
             }
             _ = &mut idle => {
-                let deadline = last + UDP_IDLE;
-                if tokio::time::Instant::now() >= deadline {
+                if crate::udp_expired(last, idle.as_mut(), UDP_IDLE) {
                     return Ok(());
                 }
-                idle.as_mut().reset(deadline);
             }
         }
     }

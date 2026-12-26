@@ -81,17 +81,3 @@ pub fn leftover() -> Option<bool> {
 }
 
 pub fn down() {}
-
-pub struct FdGuard(Option<std::os::fd::OwnedFd>);
-
-impl FdGuard {
-    pub fn new(fd: RawFd) -> Self {
-        Self(Some(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }))
-    }
-
-    pub fn release(mut self) {
-        if let Some(fd) = self.0.take() {
-            let _ = std::os::fd::IntoRawFd::into_raw_fd(fd);
-        }
-    }
-}

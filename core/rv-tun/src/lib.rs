@@ -1,3 +1,43 @@
+#[cfg(test)]
+macro_rules! idle_handler {
+    ($($name:ident)*) => { $(idle_handler! { @$name })* };
+    (@tcp) => {
+        fn tcp(&self, _: crate::TcpConn, _: SocketAddr, _: SocketAddr) -> crate::LocalBoxFuture<()> {
+            Box::pin(async {})
+        }
+    };
+    (@dns_stream) => {
+        fn dns_stream(&self, _: usize) -> crate::LocalBoxFuture<std::io::Result<crate::BoxStream>> {
+            Box::pin(async { Err(std::io::Error::other("none")) })
+        }
+    };
+    (@dns_label) => {
+        fn dns_label(&self, _: usize) -> String {
+            String::new()
+        }
+    };
+    (@dns_route) => {
+        fn dns_route(&self, _: &[u8]) -> DnsRoute {
+            DnsRoute::Servers(Vec::new())
+        }
+    };
+    (@dns_direct) => {
+        fn dns_direct(&self, _: SocketAddr, _: Vec<u8>) -> crate::LocalBoxFuture<Option<Vec<u8>>> {
+            Box::pin(async { None })
+        }
+    };
+    (@udp_route) => {
+        fn udp_route(&self, _: SocketAddr, _: SocketAddr) -> Option<u64> {
+            None
+        }
+    };
+    (@udp) => {
+        fn udp(&self, _: mpsc::Receiver<(SocketAddr, Vec<u8>)>, _: crate::UdpReply) -> crate::LocalBoxFuture<()> {
+            Box::pin(async {})
+        }
+    };
+}
+
 mod conn;
 mod dns;
 pub mod packet;
@@ -64,6 +104,7 @@ pub trait Handler: 'static {
         Box::pin(async { None })
     }
     fn dns_direct(&self, server: SocketAddr, msg: Vec<u8>) -> LocalBoxFuture<Option<Vec<u8>>>;
+    fn forwarded(&self, _tcp: bool, _src: SocketAddr) {}
     fn udp_route(&self, src: SocketAddr, dst: SocketAddr) -> Option<u64>;
     fn udp(&self, rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>, reply: UdpReply) -> LocalBoxFuture<()>;
 }
@@ -100,11 +141,19 @@ const UDP_FAILED_MAX: usize = 1024;
 
 #[derive(Default)]
 struct UdpSessions {
+    generation: u64,
+    cancel: std::sync::Arc<tokio::sync::Notify>,
     live: HashMap<UdpKey, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     failed: HashMap<UdpKey, Instant>,
 }
 
 impl UdpSessions {
+    fn reset(&mut self) {
+        self.cancel.notify_waiters();
+        self.live.clear();
+        self.failed.clear();
+    }
+
     fn ended(&mut self, key: UdpKey, failed: bool) {
         if !self.live.get(&key).is_some_and(|tx| tx.is_closed()) {
             return;
@@ -398,7 +447,47 @@ impl Nat {
 #[cfg(unix)]
 struct Tun {
     fd: AsyncFd<OwnedFd>,
+    vnet: bool,
     packets: Rc<Packets>,
+}
+
+#[cfg(target_os = "linux")]
+fn vnet(fd: RawFd, user: bool) -> bool {
+    const TUNGETIFF: libc::c_ulong = 0x8004_54d2;
+    const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+    const CSUM_TSO4_TSO6: libc::c_ulong = 7;
+    let mut ifr = [0u8; 40];
+    let on = unsafe { libc::ioctl(fd, TUNGETIFF as _, ifr.as_mut_ptr()) } == 0
+        && u16::from_ne_bytes([ifr[16], ifr[17]]) as i32 & libc::IFF_VNET_HDR != 0;
+    if on {
+        unsafe { libc::ioctl(fd, TUNSETOFFLOAD as _, if user { CSUM_TSO4_TSO6 } else { 0 }) };
+    }
+    on
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn vnet(_: RawFd, _: bool) -> bool {
+    false
+}
+
+#[cfg(unix)]
+const VNET_HDR: usize = 10;
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn vnet_hdr(parts: &[&[u8]], len: usize, gso: usize) -> [u8; VNET_HDR] {
+    let mut h = [0; VNET_HDR];
+    if gso > 0 {
+        let (ip, kind) = if parts[0][0] >> 4 == 4 { (20u16, 1) } else { (40, 4) };
+        h[0] = 1;
+        h[6..8].copy_from_slice(&ip.to_ne_bytes());
+        h[8..10].copy_from_slice(&16u16.to_ne_bytes());
+        if len - parts[0].len() > gso {
+            h[1] = kind;
+            h[2..4].copy_from_slice(&(parts[0].len() as u16).to_ne_bytes());
+            h[4..6].copy_from_slice(&(gso as u16).to_ne_bytes());
+        }
+    }
+    h
 }
 
 #[cfg(unix)]
@@ -407,14 +496,14 @@ impl Tun {
         Ok(Ready { guard: self.fd.readable().await? })
     }
     fn write(&self, pkt: &[u8]) -> io::Result<()> {
-        self.send(&[pkt]);
+        self.send(&[pkt], 0);
         Ok(())
     }
 
-    fn send(&self, parts: &[&[u8]]) {
+    fn send(&self, parts: &[&[u8]], gso: usize) {
         if !self.packets.blocked.get() {
             let mut rest = Vec::new();
-            match self.put(parts, &mut rest) {
+            match self.put(parts, gso, &mut rest) {
                 Ok(()) => {
                     if !rest.is_empty() {
                         self.packets.blocked.set(true);
@@ -432,26 +521,35 @@ impl Tun {
                 }
             }
         }
-        self.packets.push(parts.concat());
+        if gso == 0 {
+            return self.packets.push(parts.concat());
+        }
+        let pkt = parts.concat();
+        let Some(p) = packet::parse(&pkt).filter(packet::tcp_splittable) else { return };
+        let mut hdr = [0u8; packet::TCP_PIECE_HDR];
+        for (i, data) in pkt[p.payload_offset..].chunks(gso).enumerate() {
+            let h = packet::tcp_piece(&pkt, &p, i * gso, data.len(), &mut hdr);
+            self.packets.push_parts(&[&hdr[..h], data]);
+        }
     }
 
-    fn put(&self, parts: &[&[u8]], rest: &mut Vec<Vec<u8>>) -> io::Result<()> {
+    fn put(&self, parts: &[&[u8]], gso: usize, rest: &mut Vec<Vec<u8>>) -> io::Result<()> {
         let nb = &self.packets.nobufs;
         let len: usize = parts.iter().map(|p| p.len()).sum();
         if nb.level.get() > 0 {
             nb.tick(Instant::now());
             if len > nb.cap()
-                && let Some(r) = self.put_split(parts, rest)
+                && let Some(r) = self.put_split(parts, gso, rest)
             {
                 return r;
             }
         }
         loop {
-            match Self::writev_fd(self.fd.get_ref(), parts) {
+            match self.writev(parts, gso) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
                     if len > nb.hit(len, Instant::now())
-                        && let Some(r) = self.put_split(parts, rest)
+                        && let Some(r) = self.put_split(parts, gso, rest)
                     {
                         return r;
                     }
@@ -462,7 +560,7 @@ impl Tun {
         }
     }
 
-    fn put_split(&self, parts: &[&[u8]], rest: &mut Vec<Vec<u8>>) -> Option<io::Result<()>> {
+    fn put_split(&self, parts: &[&[u8]], gso: usize, rest: &mut Vec<Vec<u8>>) -> Option<io::Result<()>> {
         let head = parts.first()?;
         let tcp = match head.first()? >> 4 {
             4 => head.get(9) == Some(&packet::PROTO_TCP),
@@ -477,13 +575,14 @@ impl Tun {
         let nb = &self.packets.nobufs;
         let hl = p.payload_offset;
         let total = p.total_len - hl;
+        let piece = || nb.cap().saturating_sub(hl).max(536).min(if gso > 0 { gso } else { usize::MAX });
         let mut hdr = [0u8; packet::TCP_PIECE_HDR];
         let (mut off, mut wrote) = (0, false);
         while off < total {
-            let n = nb.cap().saturating_sub(hl).max(536).min(total - off);
+            let n = piece().min(total - off);
             let h = packet::tcp_piece(&pkt, &p, off, n, &mut hdr);
             let data = &pkt[hl + off..hl + off + n];
-            match Self::writev_fd(self.fd.get_ref(), &[&hdr[..h], data]) {
+            match self.writev(&[&hdr[..h], data], 0) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -491,7 +590,7 @@ impl Tun {
                         return Some(Err(e));
                     }
                     while off < total {
-                        let n = nb.cap().saturating_sub(hl).max(536).min(total - off);
+                        let n = piece().min(total - off);
                         let h = packet::tcp_piece(&pkt, &p, off, n, &mut hdr);
                         rest.push([&hdr[..h], &pkt[hl + off..hl + off + n]].concat());
                         off += n;
@@ -511,10 +610,10 @@ impl Tun {
     }
 
     #[cfg(not(target_vendor = "apple"))]
-    fn writev_fd(fd: &OwnedFd, parts: &[&[u8]]) -> io::Result<()> {
-        let mut iov = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; 8];
+    fn writev(&self, parts: &[&[u8]], gso: usize) -> io::Result<()> {
+        let mut iov = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; 9];
         let mut len = 0;
-        for (v, p) in iov.iter_mut().zip(parts) {
+        for (v, p) in iov[1..].iter_mut().zip(parts) {
             *v = libc::iovec { iov_base: p.as_ptr() as *mut _, iov_len: p.len() };
             len += p.len();
         }
@@ -524,11 +623,16 @@ impl Tun {
             tests::NOBUFS_CALLS.set(tests::NOBUFS_CALLS.get() + 1);
             return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
         }
-        let n = unsafe { libc::writev(fd.as_raw_fd(), iov.as_ptr(), parts.len().min(8) as i32) };
-        written(n, len)
+        let fd = self.fd.get_ref().as_raw_fd();
+        if !self.vnet {
+            return written(unsafe { libc::writev(fd, iov[1..].as_ptr(), parts.len().min(8) as i32) }, len);
+        }
+        let hdr = vnet_hdr(parts, len, gso);
+        iov[0] = libc::iovec { iov_base: hdr.as_ptr() as *mut _, iov_len: VNET_HDR };
+        written(unsafe { libc::writev(fd, iov.as_ptr(), parts.len().min(8) as i32 + 1) }, len + VNET_HDR)
     }
     #[cfg(target_vendor = "apple")]
-    fn writev_fd(fd: &OwnedFd, parts: &[&[u8]]) -> io::Result<()> {
+    fn writev(&self, parts: &[&[u8]], _: usize) -> io::Result<()> {
         let af: u32 =
             if parts.first().and_then(|p| p.first()).is_some_and(|b| b >> 4 == 6) { libc::AF_INET6 as u32 } else { libc::AF_INET as u32 };
         let hdr = af.to_be_bytes();
@@ -539,14 +643,14 @@ impl Tun {
             *v = libc::iovec { iov_base: p.as_ptr() as *mut _, iov_len: p.len() };
             len += p.len();
         }
-        let n = unsafe { libc::writev(fd.as_raw_fd(), iov.as_ptr(), (parts.len().min(8) + 1) as i32) };
+        let n = unsafe { libc::writev(self.fd.get_ref().as_raw_fd(), iov.as_ptr(), (parts.len().min(8) + 1) as i32) };
         written(n, len)
     }
 
     async fn flush(&self) -> io::Result<()> {
         self.packets.ready().await;
         let mut guard = self.fd.writable().await?;
-        self.packets.drain(TUN_BATCH, |pkt, rest| match guard.try_io(|_| self.put(&[pkt], rest)) {
+        self.packets.drain(TUN_BATCH, |pkt, rest| match guard.try_io(|_| self.put(&[pkt], 0, rest)) {
             Ok(r) => r,
             Err(_) => Err(io::ErrorKind::WouldBlock.into()),
         })
@@ -554,7 +658,7 @@ impl Tun {
 
     fn flush_now(&self) {
         if !self.packets.blocked.get() {
-            let _ = self.packets.drain(TUN_QUEUE, |pkt, rest| self.put(&[pkt], rest));
+            let _ = self.packets.drain(TUN_QUEUE, |pkt, rest| self.put(&[pkt], 0, rest));
         }
     }
 
@@ -634,7 +738,7 @@ impl Tun {
         (self.send)(pkt);
         Ok(())
     }
-    fn send(&self, parts: &[&[u8]]) {
+    fn send(&self, parts: &[&[u8]], _: usize) {
         (self.send)(&parts.concat());
     }
     async fn flush(&self) -> io::Result<()> {
@@ -718,7 +822,7 @@ async fn run_inner(
     let mut lport6 = l6.as_ref().map(|l| l.local_addr().map(|a| a.port())).transpose()?.unwrap_or(0);
     #[cfg(unix)]
     let tun = Rc::new(match AsyncFd::try_new(unsafe { OwnedFd::from_raw_fd(cfg.fd) }) {
-        Ok(fd) => Tun { fd, packets: Rc::new(Packets::default()) },
+        Ok(fd) => Tun { vnet: vnet(cfg.fd, !system), fd, packets: Rc::new(Packets::default()) },
         Err(e) => {
             let (fd, e) = e.into_parts();
             let _ = fd.into_raw_fd();
@@ -735,12 +839,21 @@ async fn run_inner(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
     let dns = dns::Client::new(handler.clone(), cfg.network.clone(), tun.packets.clone());
     let mut nat = Nat::new();
+    let mut network = cfg.network;
+    let mut net_alive = true;
     let mut udp = UdpSessions::default();
     let mut retry4: Option<ListenerRetry> = None;
     let mut retry6: Option<ListenerRetry> = None;
-    let mut buf = vec![0u8; cfg.mtu.clamp(1500, 65535) + 64];
+    #[cfg(unix)]
+    let (gso, head) = if tun.vnet { (true, VNET_HDR) } else { (false, 0) };
+    #[cfg(windows)]
+    let (gso, head) = (false, 0);
+    let mut buf = vec![0u8; if gso { 65535 } else { cfg.mtu.clamp(1500, 65535) } + 64];
     let mut scratch = Vec::with_capacity(1500);
     let mut user = (!system).then(|| tcp::Stack::new(cfg.mtu));
+    if let Some(u) = &mut user {
+        u.gso = gso;
+    }
     let shared = user.as_ref().map(|u| u.shared());
     let mut sleep = Box::pin(tokio::time::sleep(Duration::from_secs(3600)));
     let mut armed: Option<tokio::time::Instant> = None;
@@ -757,16 +870,23 @@ async fn run_inner(
         tokio::select! {
             biased;
             _ = &mut stop => return Ok(()),
+            changed = network.changed(), if net_alive => {
+                if changed.is_ok() {
+                    udp.reset();
+                } else {
+                    net_alive = false;
+                }
+            },
             r = tun.flush() => r?,
             _ = &mut sleep, if armed.is_some() => {
                 armed = None;
                 if let Some(u) = &mut user {
-                    u.on_timer(tokio::time::Instant::now(), &mut |parts| send_tcp(&tun, parts));
-                    u.flush(tokio::time::Instant::now(), &mut |parts| send_tcp(&tun, parts), false);
+                    u.on_timer(tokio::time::Instant::now(), &mut |parts, gso| send_tcp(&tun, parts, gso));
+                    u.flush(tokio::time::Instant::now(), &mut |parts, gso| send_tcp(&tun, parts, gso), false);
                 }
             },
             _ = notified(&shared) => if let Some(u) = &mut user {
-                u.flush(tokio::time::Instant::now(), &mut |parts| send_tcp(&tun, parts), false);
+                u.flush(tokio::time::Instant::now(), &mut |parts, gso| send_tcp(&tun, parts, gso), false);
             },
             ev = ev_rx.recv() => match ev {
                 Some(Event::Closed(p)) => nat.close(p),
@@ -801,7 +921,7 @@ async fn run_inner(
                     }
                     match guard.try_read(&mut buf) {
                         Ok(0) => return Ok(()),
-                        Ok(n) => handle_packet(&mut buf[..n], cfg.v4, cfg.v6, lport4, lport6, &mut nat, &mut user, now, &mut udp, &handler, &ev_tx, &tun, &dns, &mut scratch)?,
+                        Ok(n) => handle_packet(&mut buf[head.min(n)..n], cfg.v4, cfg.v6, lport4, lport6, &mut nat, &mut user, now, &mut udp, &handler, &ev_tx, &tun, &dns, &mut scratch)?,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             guard.clear_ready();
                             break;
@@ -813,10 +933,10 @@ async fn run_inner(
                 tcp::trim_pool(now.into_std());
                 tun.packets.trim(now.into_std());
                 if let Some(u) = &mut user && u.has_dirty() {
-                    u.flush(now, &mut |parts| send_tcp(&tun, parts), true);
+                    u.flush(now, &mut |parts, gso| send_tcp(&tun, parts, gso), true);
                     if u.has_deferred() {
                         tokio::task::yield_now().await;
-                        u.flush_deferred(tokio::time::Instant::now(), &mut |parts| send_tcp(&tun, parts));
+                        u.flush_deferred(tokio::time::Instant::now(), &mut |parts, gso| send_tcp(&tun, parts, gso));
                     }
                 }
             }
@@ -824,7 +944,7 @@ async fn run_inner(
     }
 }
 
-fn send_tcp(tun: &Tun, parts: &[&[u8]]) {
+fn send_tcp(tun: &Tun, parts: &[&[u8]], gso: usize) {
     #[cfg(feature = "chaos")]
     {
         thread_local! {
@@ -843,7 +963,7 @@ fn send_tcp(tun: &Tun, parts: &[&[u8]]) {
             return;
         }
     }
-    tun.send(parts)
+    tun.send(parts, gso)
 }
 
 async fn notified(shared: &Option<Rc<tcp::Shared>>) {
@@ -980,17 +1100,7 @@ fn handle_packet(
     let (local, peer, lport) = match (p.src, v4, v6) {
         (IpAddr::V4(_), Some((l, pe)), _) => (IpAddr::V4(l), IpAddr::V4(pe), lport4),
         (IpAddr::V6(_), _, Some((l, pe))) => (IpAddr::V6(l), IpAddr::V6(pe), lport6),
-        _ => {
-            match p.proto {
-                PROTO_TCP if p.tcp_flags & packet::TCP_RST == 0 => packet::build_tcp_rst(&pkt[..p.total_len], &p, scratch),
-                PROTO_UDP => packet::build_port_unreachable(&pkt[..p.total_len], &p, scratch),
-                _ => return Ok(()),
-            }
-            if !scratch.is_empty() {
-                tun.write(scratch)?;
-            }
-            return Ok(());
-        }
+        _ => return refuse(tun, pkt, &p, scratch),
     };
     if local_only(p.dst, local, peer) {
         return Ok(());
@@ -999,15 +1109,10 @@ fn handle_packet(
         && !(matches!(p.proto, PROTO_UDP | PROTO_TCP) && p.dst_port == 53)
         && !(user.is_none() && p.src == local && p.src_port == lport)
     {
-        match p.proto {
-            PROTO_TCP if p.tcp_flags & packet::TCP_RST == 0 => packet::build_tcp_rst(&pkt[..p.total_len], &p, scratch),
-            PROTO_UDP => packet::build_port_unreachable(&pkt[..p.total_len], &p, scratch),
-            _ => return Ok(()),
-        }
-        if !scratch.is_empty() {
-            tun.write(scratch)?;
-        }
-        return Ok(());
+        return refuse(tun, pkt, &p, scratch);
+    }
+    if p.forwarded_flow() {
+        handler.forwarded(p.proto == PROTO_TCP, SocketAddr::new(p.src, p.src_port));
     }
     match p.proto {
         PROTO_TCP => match user {
@@ -1022,14 +1127,7 @@ fn handle_packet(
                         tokio::task::spawn_local(handler.tcp(TcpConn::user(sock), src, dst));
                     }
                 }
-                tcp::Verdict::Reject => {
-                    if p.tcp_flags & packet::TCP_RST == 0 {
-                        packet::build_tcp_rst(&pkt[..p.total_len], &p, scratch);
-                        if !scratch.is_empty() {
-                            tun.write(scratch)?;
-                        }
-                    }
-                }
+                tcp::Verdict::Reject => refuse(tun, pkt, &p, scratch)?,
             },
             None => tcp_packet(pkt, &p, local, peer, lport, nat, tun)?,
         },
@@ -1045,14 +1143,22 @@ fn handle_packet(
                     None => false,
                 };
                 if !accepted {
-                    packet::build_port_unreachable(&pkt[..p.total_len], &p, scratch);
-                    return tun.write(scratch);
+                    return refuse(tun, pkt, &p, scratch);
                 }
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn refuse(tun: &Tun, pkt: &[u8], p: &packet::Parsed, scratch: &mut Vec<u8>) -> io::Result<()> {
+    match p.proto {
+        PROTO_TCP if p.tcp_flags & packet::TCP_RST == 0 => packet::build_tcp_rst(&pkt[..p.total_len], p, scratch),
+        PROTO_UDP => packet::build_port_unreachable(&pkt[..p.total_len], p, scratch),
+        _ => return Ok(()),
+    }
+    if scratch.is_empty() { Ok(()) } else { tun.write(scratch) }
 }
 
 fn local_only(dst: IpAddr, local: IpAddr, peer: IpAddr) -> bool {
@@ -1077,10 +1183,9 @@ fn udp_packet(
     tun: &Rc<Tun>,
 ) -> bool {
     let generation = handler.generation();
-    if generation != UDP_GEN.get() {
-        UDP_GEN.set(generation);
-        udp.live.clear();
-        udp.failed.clear();
+    if generation != udp.generation {
+        udp.generation = generation;
+        udp.reset();
     }
     if let Some(tx) = udp.live.get(&key) {
         rv_stats::add(rv_stats::Slot::Up, data.len() as u64);
@@ -1115,19 +1220,20 @@ fn udp_packet(
     udp.live.insert(key, tx);
     let reply = UdpReply { app: key.0, tun: tun.clone() };
     let fut = handler.udp(rx, reply);
+    let cancelled = udp.cancel.clone().notified_owned();
     let ev = ev.clone();
     tokio::task::spawn_local(async move {
         let _active = rv_stats::Active::new(rv_stats::Slot::UdpActive);
         let born = Instant::now();
-        fut.await;
+        tokio::select! {
+            biased;
+            _ = cancelled => return,
+            _ = fut => {}
+        }
         let failed = born.elapsed() < UDP_FAIL_FAST;
         let _ = ev.send(if failed { Event::UdpFailed(key) } else { Event::UdpClosed(key) });
     });
     true
-}
-
-thread_local! {
-    static UDP_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 fn tcp_packet(pkt: &mut [u8], p: &Parsed, local: IpAddr, peer: IpAddr, lport: u16, nat: &mut Nat, tun: &Tun) -> io::Result<()> {
@@ -1282,12 +1388,17 @@ mod tests {
     }
 
     #[cfg(not(target_vendor = "apple"))]
-    #[tokio::test]
-    async fn tun_eagain_waits_for_writable_without_losing_packets() {
+    fn socket_tun() -> (Tun, std::os::unix::net::UnixDatagram) {
         let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         fd.set_nonblocking(true).unwrap();
         peer.set_nonblocking(true).unwrap();
-        let tun = Tun { fd: AsyncFd::new(OwnedFd::from(fd)).unwrap(), packets: Rc::new(Packets::default()) };
+        (Tun { fd: AsyncFd::new(OwnedFd::from(fd)).unwrap(), vnet: false, packets: Rc::new(Packets::default()) }, peer)
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[tokio::test]
+    async fn tun_eagain_waits_for_writable_without_losing_packets() {
+        let (tun, peer) = socket_tun();
         let filler = vec![0x55; 1024];
         let mut filled = 0;
         loop {
@@ -1350,10 +1461,7 @@ mod tests {
     #[cfg(not(target_vendor = "apple"))]
     #[tokio::test]
     async fn enobufs_writes_tcp_in_pieces_instead_of_dropping_it() {
-        let (fd, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
-        fd.set_nonblocking(true).unwrap();
-        peer.set_nonblocking(true).unwrap();
-        let tun = Tun { fd: AsyncFd::new(OwnedFd::from(fd)).unwrap(), packets: Rc::new(Packets::default()) };
+        let (tun, peer) = socket_tun();
         NOBUFS_OVER.set(20_000);
         let recv = || {
             let mut b = vec![0u8; 70_000];
@@ -1371,7 +1479,7 @@ mod tests {
             assert_eq!(seq(&got[1]), seq(&got[0]).wrapping_add((got[0].len() - 40) as u32));
         };
         let pkt = tcp_pkt(60_000, 77);
-        tun.send(&[&pkt[..40], &pkt[40..]]);
+        tun.send(&[&pkt[..40], &pkt[40..]], 0);
         check(&recv(), &pkt);
         assert_eq!((NOBUFS_CALLS.get(), tun.packets.nobufs.level.get()), (1, 1));
         let pkt = tcp_pkt(50_000, 9);
@@ -1385,13 +1493,121 @@ mod tests {
         assert_eq!((nb.level.get(), nb.cap()), (0, usize::MAX));
         NOBUFS_OVER.set(9_000);
         let pkt = tcp_pkt(60_000, 5);
-        tun.send(&[&pkt]);
+        tun.send(&[&pkt], 0);
         let got = recv();
         assert!(got.iter().all(|g| g.len() <= NOBUFS_CAPS[1]), "{:?}", got.iter().map(Vec::len).collect::<Vec<_>>());
         assert_eq!(got.iter().map(|g| g.len() - 40).sum::<usize>(), 60_000);
         assert_eq!(nb.level.get(), 2);
         assert!(nb.mss() + 100 <= NOBUFS_CAPS[1]);
         NOBUFS_OVER.set(usize::MAX);
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[tokio::test]
+    async fn gso_goes_out_whole_or_in_app_sized_pieces() {
+        let (mut tun, peer) = socket_tun();
+        tun.vnet = true;
+        let recv = || {
+            let mut b = vec![0u8; 70_000];
+            let n = peer.recv(&mut b).ok()?;
+            Some((b[..VNET_HDR].to_vec(), b[VNET_HDR..n].to_vec()))
+        };
+        let u16s = |h: &[u8]| [2, 4, 6, 8].map(|i| u16::from_ne_bytes([h[i], h[i + 1]]));
+        let pkt = tcp_pkt(60_000, 77);
+        tun.send(&[&pkt[..40], &pkt[40..]], 1460);
+        let (h, p) = recv().unwrap();
+        assert_eq!((h[0], h[1], u16s(&h)), (1, 1, [40, 1460, 20, 16]));
+        assert_eq!(p, pkt);
+        tun.send(&[&pkt[..40], &pkt[40..1040]], 1460);
+        let (h, _) = recv().unwrap();
+        assert_eq!((h[0], h[1], u16s(&h)), (1, 0, [0, 0, 20, 16]), "короче MSS — без нарезки");
+        let mut v6 = vec![0x60; 60];
+        v6.resize(3060, 0);
+        tun.send(&[&v6[..60], &v6[60..]], 1440);
+        let (h, _) = recv().unwrap();
+        assert_eq!((h[0], h[1], u16s(&h)), (1, 4, [60, 1440, 40, 16]));
+        tun.write(&pkt[..40]).unwrap();
+        assert_eq!(recv().unwrap().0, [0; VNET_HDR], "готовый пакет — пустой заголовок");
+        let whole = |got: Vec<(Vec<u8>, Vec<u8>)>| {
+            assert!(got.iter().all(|(h, p)| h[..] == [0; VNET_HDR] && p.len() <= 1500), "куски не длиннее MSS");
+            got.iter().flat_map(|(_, p)| p[40..].to_vec()).collect::<Vec<u8>>() == pkt[40..]
+        };
+        NOBUFS_OVER.set(20_000);
+        tun.send(&[&pkt[..40], &pkt[40..]], 1460);
+        assert!(whole(std::iter::from_fn(recv).collect()), "ENOBUFS");
+        NOBUFS_OVER.set(usize::MAX);
+        tun.packets.blocked.set(true);
+        tun.send(&[&pkt[..40], &pkt[40..]], 1460);
+        assert!(recv().is_none());
+        while !tun.packets.empty() {
+            tun.flush().await.unwrap();
+        }
+        assert!(whole(std::iter::from_fn(recv).collect()), "очередь");
+    }
+
+    #[cfg(target_os = "linux")]
+    struct Echo;
+
+    #[cfg(target_os = "linux")]
+    impl Handler for Echo {
+        idle_handler!(dns_stream dns_label dns_route dns_direct udp_route udp);
+        fn tcp(&self, s: TcpConn, _: SocketAddr, _: SocketAddr) -> LocalBoxFuture<()> {
+            Box::pin(async move {
+                let (mut r, mut w) = tokio::io::split(s);
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "нужен unshare -rn"]
+    async fn the_kernel_trades_large_segments_with_us() {
+        use std::io::{Read, Write};
+        let ip = |a: &str| assert!(std::process::Command::new("ip").args(a.split(' ')).status().unwrap().success(), "ip {a}");
+        let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let mut ifr = [0u8; 40];
+        ifr[..4].copy_from_slice(b"gso0");
+        ifr[16..18].copy_from_slice(&0x5001u16.to_ne_bytes());
+        assert_eq!(unsafe { libc::ioctl(fd, 0x4004_54ca, ifr.as_mut_ptr()) }, 0);
+        ip("addr add 172.19.0.1/30 dev gso0");
+        ip("addr add fdfe:dcba:9876::1/126 dev gso0 nodad");
+        ip("link set gso0 up mtu 1500");
+        ip("route add 198.18.0.0/15 dev gso0");
+        ip("route add 2001:db8::/32 dev gso0");
+        let (_net, network) = watch::channel(0);
+        let v4 = Some(("172.19.0.1".parse().unwrap(), "172.19.0.2".parse().unwrap()));
+        let v6 = Some(("fdfe:dcba:9876::1".parse().unwrap(), "fdfe:dcba:9876::2".parse().unwrap()));
+        let cfg = Config { fd, mtu: 1500, v4, v6, network, stack: Stack::User };
+        let (stop, rx) = oneshot::channel();
+        let count = || {
+            let dev = std::fs::read_to_string("/proc/net/dev").unwrap();
+            let l = dev.lines().find_map(|l| l.trim().strip_prefix("gso0:")).unwrap();
+            let f: Vec<u64> = l.split_whitespace().map(|v| v.parse().unwrap()).collect();
+            [f[1], f[9]]
+        };
+        let check = tokio::task::spawn_blocking(move || {
+            for to in ["198.18.0.1:443", "[2001:db8::1]:443"] {
+                let data: Vec<u8> = (0..8_000_003u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+                let before = count();
+                let mut s = std::net::TcpStream::connect(to).unwrap();
+                let (mut w, sent) = (s.try_clone().unwrap(), data.clone());
+                let t = std::thread::spawn(move || {
+                    w.write_all(&sent).unwrap();
+                    w.shutdown(std::net::Shutdown::Write).unwrap();
+                });
+                let mut got = Vec::new();
+                s.read_to_end(&mut got).unwrap();
+                t.join().unwrap();
+                assert!(got == data, "{to}: данные те же");
+                let after = count();
+                assert!(after.iter().zip(before).all(|(a, b)| a - b < 2000), "{to}: {before:?} {after:?}, по 1500 было бы 5500");
+            }
+            stop.send(()).unwrap();
+        });
+        tokio::task::LocalSet::new().run_until(run(cfg, Rc::new(Echo), rx, |r| r.unwrap())).await.unwrap();
+        check.await.unwrap();
     }
 
     #[test]
@@ -1419,7 +1635,7 @@ mod tests {
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0);
         let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        (Rc::new(Tun { fd: AsyncFd::new(w).unwrap(), packets: Rc::new(Packets::default()) }), r)
+        (Rc::new(Tun { fd: AsyncFd::new(w).unwrap(), vnet: false, packets: Rc::new(Packets::default()) }), r)
     }
 
     #[cfg(not(target_vendor = "apple"))]
@@ -1451,7 +1667,7 @@ mod tests {
         let (tun, r) = pipe_tun();
         let reply = UdpReply { app: "172.19.0.1:5000".parse().unwrap(), tun: tun.clone() };
         reply.send("1.1.1.1:443".parse().unwrap(), &[1; 20]);
-        tun.send(&[&[0x45; 40], &[2; 100]]);
+        tun.send(&[&[0x45; 40], &[2; 100]], 0);
         assert_eq!(pipe_read(&r).len(), 140, "TCP ушёл сразу, без копии в очередь");
         assert_eq!(tun.packets.pending.borrow().len(), 1, "UDP ждёт пачку");
         tun.flush().await.unwrap();
@@ -1463,21 +1679,7 @@ mod tests {
     }
 
     impl Handler for FailingUdp {
-        fn tcp(&self, _: TcpConn, _: SocketAddr, _: SocketAddr) -> LocalBoxFuture<()> {
-            Box::pin(async {})
-        }
-        fn dns_stream(&self, _: usize) -> LocalBoxFuture<io::Result<BoxStream>> {
-            Box::pin(async { Err(io::Error::other("none")) })
-        }
-        fn dns_label(&self, _: usize) -> String {
-            String::new()
-        }
-        fn dns_route(&self, _: &[u8]) -> DnsRoute {
-            DnsRoute::Servers(Vec::new())
-        }
-        fn dns_direct(&self, _: SocketAddr, _: Vec<u8>) -> LocalBoxFuture<Option<Vec<u8>>> {
-            Box::pin(async { None })
-        }
+        idle_handler!(tcp dns_stream dns_label dns_route dns_direct);
         fn udp_route(&self, _: SocketAddr, _: SocketAddr) -> Option<u64> {
             Some(0)
         }
@@ -1487,28 +1689,78 @@ mod tests {
         }
     }
 
-    struct LiveUdp;
+    async fn switch_udp_network(fail: bool) {
+        use std::os::unix::net::UnixDatagram;
+
+        let (tun, app) = UnixDatagram::pair().unwrap();
+        let app = OwnedFd::from(app);
+        let (net, network) = watch::channel(0);
+        let cfg = Config {
+            fd: tun.into_raw_fd(),
+            mtu: 1500,
+            v4: Some(("172.19.0.1".parse().unwrap(), "172.19.0.2".parse().unwrap())),
+            v6: None,
+            network,
+            stack: Stack::User,
+        };
+        let (started, mut sessions) = mpsc::unbounded_channel();
+        let handler = Rc::new(LiveUdp { started: Some(started), fail });
+        let (stop, rx) = oneshot::channel();
+        let task = tokio::task::spawn_local(run(cfg, handler, rx, |r| r.unwrap()));
+        let mut pkt = Vec::new();
+        packet::build_udp("172.19.0.1:5000".parse().unwrap(), "192.0.2.1:443".parse().unwrap(), b"x", &mut pkt);
+        Tun::write_fd(&app, &pkt).unwrap();
+        let mut first = sessions.recv().await.unwrap();
+        if fail {
+            assert!((&mut first).await.is_err());
+        } else {
+            assert_eq!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        }
+        net.send(1).unwrap();
+        if !fail {
+            tokio::time::timeout(Duration::from_millis(500), first).await
+                .expect("pending setup must stop without another packet").unwrap_err();
+        }
+        Tun::write_fd(&app, &pkt).unwrap();
+        let _second = tokio::time::timeout(Duration::from_millis(500), sessions.recv()).await
+            .expect("same flow must start immediately on the new network").unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_change_cancels_pending_udp() {
+        tokio::time::timeout(Duration::from_secs(1), tokio::task::LocalSet::new().run_until(switch_udp_network(false))).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_change_clears_udp_backoff() {
+        tokio::time::timeout(Duration::from_secs(1), tokio::task::LocalSet::new().run_until(switch_udp_network(true))).await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct LiveUdp {
+        started: Option<mpsc::UnboundedSender<oneshot::Receiver<()>>>,
+        fail: bool,
+    }
 
     impl Handler for LiveUdp {
-        fn tcp(&self, _: TcpConn, _: SocketAddr, _: SocketAddr) -> LocalBoxFuture<()> {
-            Box::pin(async {})
-        }
-        fn dns_stream(&self, _: usize) -> LocalBoxFuture<io::Result<BoxStream>> {
-            Box::pin(async { Err(io::Error::other("none")) })
-        }
-        fn dns_label(&self, _: usize) -> String {
-            String::new()
-        }
-        fn dns_route(&self, _: &[u8]) -> DnsRoute {
-            DnsRoute::Servers(Vec::new())
-        }
-        fn dns_direct(&self, _: SocketAddr, _: Vec<u8>) -> LocalBoxFuture<Option<Vec<u8>>> {
-            Box::pin(async { None })
-        }
+        idle_handler!(tcp dns_stream dns_label dns_route dns_direct);
         fn udp_route(&self, _: SocketAddr, _: SocketAddr) -> Option<u64> {
             Some(0)
         }
         fn udp(&self, mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>, _: UdpReply) -> LocalBoxFuture<()> {
+            if let Some(started) = &self.started {
+                let (guard, done) = oneshot::channel();
+                started.send(done).unwrap();
+                let fail = self.fail;
+                return Box::pin(async move {
+                    let _keep = (guard, rx);
+                    if !fail {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
             Box::pin(async move { while rx.recv().await.is_some() {} })
         }
     }
@@ -1519,7 +1771,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (tun, _r) = pipe_tun();
-                let handler: Rc<dyn Handler> = Rc::new(LiveUdp);
+                let handler: Rc<dyn Handler> = Rc::new(LiveUdp::default());
                 let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
                 let mut udp = UdpSessions::default();
                 let dst = "1.1.1.1:443".parse().unwrap();
@@ -1592,7 +1844,15 @@ mod tests {
         let mut retry = None;
         listener_backoff(&mut retry, Duration::from_millis(50), io::Error::from_raw_os_error(libc::EMFILE)).unwrap();
         let now = tokio::time::Instant::now();
-        tokio::select! { biased; _ = accept(&a, &retry) => panic!("accept bypassed backoff"), r = accept(&b, &None) => { r.unwrap(); } }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            tokio::select! {
+                biased;
+                _ = accept(&a, &retry) => panic!("accept bypassed backoff"),
+                r = accept(&b, &None) => { r.unwrap(); break; }
+                _ = tokio::task::yield_now() => assert!(Instant::now() < deadline, "second listener stalled"),
+            }
+        }
         assert_eq!(tokio::time::Instant::now(), now);
         let q = Packets::default();
         q.push(vec![4, 5]);
@@ -1630,8 +1890,16 @@ mod tests {
         let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mut l = Some(TcpListener::bind((local, 0)).await.unwrap());
         let mut port = l.as_ref().unwrap().local_addr().unwrap().port();
-        unsafe { libc::shutdown(l.as_ref().unwrap().as_raw_fd(), libc::SHUT_RDWR) };
-        let e = accept(&l, &None).await.unwrap_err();
+        #[cfg(not(target_vendor = "apple"))]
+        let e = {
+            unsafe { libc::shutdown(l.as_ref().unwrap().as_raw_fd(), libc::SHUT_RDWR) };
+            accept(&l, &None).await.unwrap_err()
+        };
+        #[cfg(target_vendor = "apple")]
+        let e = {
+            drop(l.take());
+            io::Error::from_raw_os_error(libc::EBADF)
+        };
         assert!(listener_dead(&e), "{e}");
 
         let mut retry = None;
@@ -1644,29 +1912,15 @@ mod tests {
     }
 
     impl Handler for DnsOnly {
+        idle_handler!(dns_stream dns_label dns_direct udp_route udp);
         fn tcp(&self, _: TcpConn, _: SocketAddr, _: SocketAddr) -> LocalBoxFuture<()> {
             self.tcp_calls.set(self.tcp_calls.get() + 1);
             Box::pin(async {})
-        }
-        fn dns_stream(&self, _: usize) -> LocalBoxFuture<io::Result<BoxStream>> {
-            Box::pin(async { Err(io::Error::other("none")) })
-        }
-        fn dns_label(&self, _: usize) -> String {
-            String::new()
         }
         fn dns_route(&self, q: &[u8]) -> DnsRoute {
             let mut r = q.to_vec();
             r[2] = 0x81;
             DnsRoute::Reply(r)
-        }
-        fn dns_direct(&self, _: SocketAddr, _: Vec<u8>) -> LocalBoxFuture<Option<Vec<u8>>> {
-            Box::pin(async { None })
-        }
-        fn udp_route(&self, _: SocketAddr, _: SocketAddr) -> Option<u64> {
-            None
-        }
-        fn udp(&self, _: mpsc::Receiver<(SocketAddr, Vec<u8>)>, _: UdpReply) -> LocalBoxFuture<()> {
-            Box::pin(async {})
         }
     }
 
@@ -1686,9 +1940,11 @@ mod tests {
                 let mut nat = Nat::new();
                 for (dst, want_dns) in [("192.168.77.1:53", true), ("192.168.77.1:443", false)] {
                     let key = FlowKey { src: "10.0.0.2:40000".parse().unwrap(), dst: dst.parse().unwrap() };
-                    let port = nat.alloc(key).unwrap();
                     let sock = tokio::net::TcpSocket::new_v4().unwrap();
-                    sock.bind((local, port).into()).unwrap();
+                    sock.bind((local, 0).into()).unwrap();
+                    let port = sock.local_addr().unwrap().port();
+                    nat.next = port;
+                    assert_eq!(nat.alloc(key), Some(port));
                     let (client, accepted) = tokio::join!(sock.connect(addr), listener.accept());
                     let mut client = client.unwrap();
                     spawn_conn(accepted.unwrap(), Some(local), &mut nat, &handler, &dns, &ev_tx);

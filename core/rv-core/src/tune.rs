@@ -1,7 +1,15 @@
+use std::borrow::Cow;
+
 use rv_config::{Fragment, Freedom, Outbound, OutboundKind, Profile, Range, StreamSettings};
 
 const VIA: &str = "chain-";
 const APP: &str = "rynet-app";
+
+pub(crate) fn members(profile: &Profile) -> Vec<&rv_config::Outbound> {
+    let mut all = profile.balancer_members();
+    all.retain(|o| !o.tag.starts_with(APP));
+    all
+}
 pub(crate) const FRAGMENT: &str = "rynet-fragment";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,16 +22,24 @@ pub struct Frag {
 pub struct Tune {
     pub via: Option<Profile>,
     pub servers: Vec<(Profile, String)>,
+    pub groups: Vec<(String, Vec<Profile>)>,
     pub missing: Vec<String>,
     pub fragment: Option<Frag>,
     pub keepalive: bool,
     pub ipv4_only: bool,
 }
 
+fn named(v: &serde_json::Value) -> Option<(Cow<'_, str>, &str)> {
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty());
+    let config = text("file").and_then(|f| rv_config::read_file(f).ok()).map(Cow::Owned).or_else(|| text("config").map(Cow::Borrowed))?;
+    Some((config, text("profile")?))
+}
+
 impl Tune {
     pub fn is_empty(&self) -> bool {
         self.via.is_none()
             && self.servers.is_empty()
+            && self.groups.is_empty()
             && self.missing.is_empty()
             && self.fragment.is_none()
             && !self.keepalive
@@ -32,32 +48,35 @@ impl Tune {
 
     pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
         let mut t = Tune::default();
-        if let Some(c) = v.get("chain").filter(|c| c.is_object()) {
-            let config = c.get("config").and_then(|x| x.as_str()).unwrap_or_default();
-            let name = c.get("profile").and_then(|x| x.as_str()).unwrap_or_default();
-            if !config.is_empty() && !name.is_empty() {
-                let all = rv_config::parse_subscription(config).map_err(|e| e.to_string())?;
-                let p = rv_config::find_profile(&all, name).ok_or_else(|| {
-                    if crate::lang::english() {
-                        format!("Chain: no server \"{name}\"")
-                    } else {
-                        format!("Цепочка: нет сервера «{name}»")
-                    }
-                })?;
-                t.via = Some(p);
-            }
+        if let Some((config, name)) = v.get("chain").and_then(named) {
+            let all = rv_config::parse_subscription(&config).map_err(|e| e.to_string())?;
+            let p = rv_config::find_profile(&all, name).ok_or_else(|| {
+                if crate::lang::english() {
+                    format!("Chain: no server \"{name}\"")
+                } else {
+                    format!("Цепочка: нет сервера «{name}»")
+                }
+            })?;
+            t.via = Some(p);
         }
         for a in v.get("servers").and_then(|a| a.as_array()).into_iter().flatten() {
-            let config = a.get("config").and_then(|x| x.as_str()).unwrap_or_default();
-            let name = a.get("profile").and_then(|x| x.as_str()).unwrap_or_default();
+            let Some((config, name)) = named(a) else { continue };
             let tag = a.get("tag").and_then(|x| x.as_str()).unwrap_or_default();
-            if config.is_empty() || name.is_empty() || !tag.starts_with(APP) || tag.contains(',') {
+            if !tag.starts_with(APP) || tag.contains(',') {
                 continue;
             }
-            let all = rv_config::parse_subscription(config).map_err(|e| e.to_string())?;
-            match rv_config::find_profile(&all, name) {
-                Some(p) => t.servers.push((p, tag.to_string())),
-                None => t.missing.push(tag.to_string()),
+            let all = rv_config::parse_subscription(&config).map_err(|e| e.to_string())?;
+            let mut group: Vec<Profile> = rv_config::find_profile(&all, name).into_iter().collect();
+            for b in a.get("backups").and_then(|x| x.as_array()).into_iter().flatten() {
+                let Some((config, name)) = named(b) else { continue };
+                if let Some(p) = rv_config::parse_subscription(&config).ok().and_then(|all| rv_config::find_profile(&all, name)) {
+                    group.push(p);
+                }
+            }
+            match group.len() {
+                0 => t.missing.push(tag.to_string()),
+                1 => t.servers.push((group.remove(0), tag.to_string())),
+                _ => t.groups.push((tag.to_string(), group)),
             }
         }
         if let Some(f) = v.get("fragment").filter(|f| f.is_object()) {
@@ -73,8 +92,29 @@ impl Tune {
         if let Some(via) = &self.via {
             chain(profile, via)?;
         }
-        for (server, tag) in &self.servers {
+        let entry = self.via.as_ref().and_then(|v| v.main_outbound().map(|e| (v.remarks.clone(), format!("{VIA}{}", e.tag))));
+        let mut pins: Vec<(&Profile, String)> = self.servers.iter().map(|(p, t)| (p, t.clone())).collect();
+        for (tag, group) in &self.groups {
+            pins.extend(group.iter().enumerate().map(|(i, p)| (p, format!("{tag}~{i}"))));
+            let routing = profile.routing.get_or_insert_with(|| serde_json::json!({ "rules": [] }));
+            if let Some(r) = routing.as_object_mut() {
+                let list = r.entry("balancers").or_insert_with(|| serde_json::json!([]));
+                if let Some(a) = list.as_array_mut() {
+                    a.push(serde_json::json!({ "tag": tag, "selector": [format!("{tag}~")], "strategy": { "type": "fallback" } }));
+                }
+            }
+        }
+        for (server, tag) in &pins {
+            let (server, tag) = (*server, tag);
+            let before = profile.outbounds.len();
             pin(profile, server, tag);
+            let Some((_, entry_tag)) = entry.as_ref().filter(|(via, _)| *via != server.remarks) else { continue };
+            for ob in profile.outbounds[before..].iter_mut().filter(|o| o.kind.is_proxy() && o.stream.sockopt.dialer_proxy.is_none()) {
+                if !matches!(ob.kind, OutboundKind::Hysteria2(_) | OutboundKind::Unsupported { .. }) {
+                    ob.stream.sockopt.dialer_proxy = Some(entry_tag.clone());
+                    ob.stream.sockopt.dialer_proxy_ip = true;
+                }
+            }
         }
         for tag in &self.missing {
             profile.outbounds.push(Outbound {
@@ -101,8 +141,11 @@ impl Tune {
 
 fn pin(profile: &mut Profile, server: &Profile, tag: &str) {
     let Some(main) = server.main_outbound().or_else(|| server.outbounds.first()).map(|o| o.tag.clone()) else { return };
-    let renamed = |t: &str| if t == main { tag.to_string() } else { format!("{tag}-{t}") };
-    for ob in &server.outbounds {
+    graft(profile, server, |t| if t == main { tag.to_string() } else { format!("{tag}-{t}") });
+}
+
+fn graft(profile: &mut Profile, from: &Profile, renamed: impl Fn(&str) -> String) {
+    for ob in &from.outbounds {
         let mut ob = ob.clone();
         ob.tag = renamed(&ob.tag);
         if let Some(dp) = ob.stream.sockopt.dialer_proxy.take() {
@@ -146,15 +189,7 @@ fn chain(profile: &mut Profile, via: &Profile) -> Result<(), String> {
     if let OutboundKind::Unsupported { reason, .. } = &main.kind {
         return Err(reason.clone());
     }
-    let renamed = |t: &str| format!("{VIA}{t}");
-    for ob in &via.outbounds {
-        let mut ob = ob.clone();
-        ob.tag = renamed(&ob.tag);
-        if let Some(dp) = ob.stream.sockopt.dialer_proxy.take() {
-            ob.stream.sockopt.dialer_proxy = Some(renamed(&dp));
-        }
-        profile.outbounds.push(ob);
-    }
+    graft(profile, via, |t| format!("{VIA}{t}"));
     Ok(())
 }
 
@@ -231,6 +266,47 @@ mod tests {
         assert!(!entry.stream.sockopt.dialer_proxy_ip);
         assert!(matches!(&p.outbound(FRAGMENT).unwrap().kind, OutboundKind::Freedom(f) if f.fragment.is_some()));
         assert!(matches!(main.kind, OutboundKind::Vless(_)));
+    }
+
+    #[test]
+    fn servers_are_read_from_files() {
+        let path = std::env::temp_dir().join(format!("rynet-tune-{}.json", std::process::id()));
+        std::fs::write(&path, EXIT).unwrap();
+        let v = serde_json::json!({
+            "chain": {"file": path, "profile": "exit"},
+            "servers": [{"file": path, "profile": "exit", "tag": "rynet-app0"}, {"file": "/nope", "profile": "exit", "tag": "rynet-app1"}],
+        });
+        let t = Tune::from_json(&v);
+        std::fs::remove_file(&path).unwrap();
+        let t = t.unwrap();
+        assert_eq!(t.via.unwrap().remarks, "exit");
+        assert_eq!(t.servers.iter().map(|(_, tag)| tag.as_str()).collect::<Vec<_>>(), ["rynet-app0"]);
+    }
+
+    #[test]
+    fn rule_server_backups_become_a_fallback_balancer() {
+        let v = serde_json::json!({"servers": [{"config": EXIT, "profile": "exit", "tag": "rynet-app0", "backups": [{"config": ENTRY, "profile": "entry"}]}]});
+        let t = Tune::from_json(&v).unwrap();
+        assert_eq!(t.groups.len(), 1);
+        let mut p = profile(EXIT);
+        t.apply(&mut p).unwrap();
+        assert!(matches!(p.outbound("rynet-app0~0").unwrap().kind, OutboundKind::Vless(_)));
+        assert!(matches!(p.outbound("rynet-app0~1").unwrap().kind, OutboundKind::Trojan(_)));
+        assert!(members(&p).is_empty(), "a rule server never answers for the chosen one");
+        let b = &p.routing.as_ref().unwrap()["balancers"][0];
+        assert_eq!(b["tag"], "rynet-app0");
+        assert_eq!(b["strategy"]["type"], "fallback");
+    }
+
+    #[test]
+    fn chain_also_carries_rule_servers() {
+        let v = serde_json::json!({"servers": [{"config": EXIT, "profile": "exit", "tag": "rynet-app0"}]});
+        let mut t = Tune::from_json(&v).unwrap();
+        t.via = Some(profile(ENTRY));
+        let mut p = profile(EXIT);
+        t.apply(&mut p).unwrap();
+        let app = p.outbound("rynet-app0").unwrap();
+        assert!(app.stream.sockopt.dialer_proxy.as_deref().is_some_and(|d| d.starts_with(VIA)));
     }
 
     #[test]

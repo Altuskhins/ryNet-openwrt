@@ -1,4 +1,5 @@
 pub mod basic;
+pub mod custom;
 pub mod dial;
 pub mod hysteria;
 pub mod shadowsocks;
@@ -117,6 +118,11 @@ impl Proxy {
         reply: &dyn Fn(SocketAddr, &[u8]),
     ) -> Result<(), Error> {
         let gid = source.map(xudp_id);
+        let counted = |from: SocketAddr, data: &[u8]| {
+            rv_stats::add(rv_stats::Slot::VpnDown, data.len() as u64);
+            reply(from, data);
+        };
+        let reply: &dyn Fn(SocketAddr, &[u8]) = &counted;
         match self {
             Self::Basic(p) => p.udp_session(first, rx, reply).await,
             Self::Vless(v) => v.udp_session_id(first, rx, reply, gid).await,

@@ -142,6 +142,7 @@ const out = {
 	auto_margin_ms: asInt(main.auto_margin_ms, 30),
 	auto_transports: splitWords(main.auto_transports || ''),
 	auto_skip_subs: splitWords(main.auto_skip_subs || ''),
+	auto_skip_servers: asList(main.auto_skip_servers),
 	auto_subs: autoSubs,
 	ping_mode: main.ping_mode || 'proxy',
 	ping_url: main.ping_url || '',

@@ -19,7 +19,6 @@ rv-host = { path = "../rv-host" }
 rv-stats = { path = "../rv-stats" }
 rv-tun = { version = "0.1.0", path = "../rv-tun" }
 rv-tls = { version = "0.1.0", path = "../rv-tls" }
-rv-vless = { version = "0.1.0", path = "../rv-vless" }
 serde_json = "1.0.151"
 tokio = { version = "1.53.1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 tracing = { version = "0.1.44", features = ["log", "max_level_debug"] }

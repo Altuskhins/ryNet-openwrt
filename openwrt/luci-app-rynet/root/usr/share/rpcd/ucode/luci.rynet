@@ -104,6 +104,7 @@ const methods = {
 				auto_mode: (main.active_server === '__auto__' || main.active_sub === '__auto_all__'),
 				auto_checking: false,
 				auto_interval_secs: int(main.auto_interval_secs || '300') || 300,
+				auto_skip_servers: asList(main.auto_skip_servers),
 				resolved_sub: '',
 				resolved_sub_name: '',
 				resolved_server: '',
@@ -138,6 +139,7 @@ const methods = {
 				if (d && d.running) {
 					for (let k in d) st[k] = d[k];
 					st.enabled = main.enabled === '1';
+					st.auto_skip_servers = asList(main.auto_skip_servers);
 					st.nft_active = runCmd('nft list table inet rynet >/dev/null 2>&1').code === 0;
 					st.zapret_present = access('/etc/init.d/zapret2') ? true : false;
 					st.storage = storage;
@@ -452,6 +454,7 @@ const methods = {
 				active_sub: main.active_sub || '',
 				active_server: main.active_server || '',
 				auto_mode: (main.active_server === '__auto__' || main.active_sub === '__auto_all__'),
+				auto_skip_servers: asList(main.auto_skip_servers),
 				servers: items
 			};
 		}
@@ -499,6 +502,41 @@ const methods = {
 				return { error: trim(r.out) || 'Не удалось перевыбрать сервер' };
 			}
 			return parsed;
+		}
+	},
+
+	toggleAutoSkipServer: {
+		args: { sub_id: 'string', server: 'string', skip: 'string' },
+		call: function(req) {
+			const subId = trim(req.args?.sub_id || '');
+			const server = trim(req.args?.server || '');
+			if (!validId(subId) || !length(server)) return { error: 'Некорректный сервер' };
+			const key = `${subId}::${server}`;
+			const wantSkip = (req.args?.skip === '1' || req.args?.skip === 'true');
+			const uci = cursor();
+			uci.load('rynet');
+			let list = filter(map(asList(uci.get('rynet', 'main', 'auto_skip_servers')), x => trim('' + x)), x => length(x) > 0);
+			const lowSrv = lc(server);
+			list = filter(list, x => {
+				if (x === key) return false;
+				const sep = index(x, '::');
+				if (sep !== -1) {
+					const ps = trim(substr(x, 0, sep));
+					const pr = trim(substr(x, sep + 2));
+					if (ps === subId && (pr === server || lc(pr) === lowSrv)) return false;
+				}
+				return true;
+			});
+			if (wantSkip) push(list, key);
+			if (length(list) > 0) uci.set('rynet', 'main', 'auto_skip_servers', list);
+			else uci.delete('rynet', 'main', 'auto_skip_servers');
+			const isAuto = (uci.get('rynet', 'main', 'active_server') === '__auto__' || uci.get('rynet', 'main', 'active_sub') === '__auto_all__');
+			uci.commit('rynet');
+			let rr = { code: 0, out: '' };
+			if (isAuto) {
+				rr = reloadIfEnabled(uci, false);
+			}
+			return { ok: rr.code === 0, auto_skip_servers: list, output: rr.out };
 		}
 	},
 
@@ -886,6 +924,11 @@ const methods = {
 					uci.set('rynet', 'main', k, '' + s[k]);
 				}
 			}
+			if (exists(s, 'auto_skip_servers') && s.auto_skip_servers != null) {
+				const arr = filter(map(asList(s.auto_skip_servers), x => trim('' + x)), x => length(x) > 0);
+				if (length(arr) > 0) uci.set('rynet', 'main', 'auto_skip_servers', arr);
+				else uci.delete('rynet', 'main', 'auto_skip_servers');
+			}
 			uci.commit('rynet');
 			const rr = reloadIfEnabled(uci, true);
 			return { ok: rr.code === 0, output: rr.out };
@@ -1154,7 +1197,11 @@ const methods = {
 				const skip = { enabled: true, active_sub: true, active_server: true };
 				for (let k in b.main) {
 					if (skip[k] || substr(k, 0, 1) === '.') continue;
-					if (type(b.main[k]) === 'string' || type(b.main[k]) === 'int') {
+					if (type(b.main[k]) === 'array') {
+						const arr = filter(map(b.main[k], x => trim('' + x)), x => length(x) > 0);
+						if (length(arr) > 0) uci.set('rynet', 'main', k, arr);
+						else uci.delete('rynet', 'main', k);
+					} else if (type(b.main[k]) === 'string' || type(b.main[k]) === 'int') {
 						uci.set('rynet', 'main', k, '' + b.main[k]);
 					}
 				}

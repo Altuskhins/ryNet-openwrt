@@ -12,6 +12,7 @@ blake3 = { version = "1", default-features = false }
 aes = "0.9.3"
 ctr = "0.10.1"
 ml-kem = "0.3.2"
+brotli-decompressor = "6.0.0"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "getrandom"] }
 md-5 = "0.11.0"
 bytes = "1.12.1"

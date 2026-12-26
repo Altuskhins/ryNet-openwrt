@@ -1,13 +1,16 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use base64::Engine;
 use serde_json::Value;
 
+pub mod custom;
 mod http_header;
 pub mod links;
 pub use http_header::HttpHeader;
 mod raw;
 mod singbox;
+mod slim;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -37,14 +40,14 @@ impl Profile {
         self.outbound("proxy").or_else(|| self.outbounds.iter().find(|o| o.kind.is_proxy()))
     }
 
+    pub fn balancers(&self) -> &[Value] {
+        self.routing.as_ref().and_then(|r| r.get("balancers")).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    }
+
     pub fn balancer_members(&self) -> Vec<&Outbound> {
         let selectors: Vec<&str> = self
-            .routing
-            .as_ref()
-            .and_then(|r| r.get("balancers"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .balancers()
+            .iter()
             .filter_map(|b| b.get("selector").and_then(Value::as_array))
             .flatten()
             .filter_map(Value::as_str)
@@ -66,11 +69,23 @@ impl Profile {
             o.tag = renamed.clone();
         }
         if let Some(r) = p.routing.as_mut().and_then(Value::as_object_mut) {
-            r.remove("balancers");
+            let holds = |b: &Value| {
+                b.get("selector").and_then(Value::as_array).is_some_and(|s| s.iter().filter_map(Value::as_str).any(|s| tag.starts_with(s)))
+            };
+            let all: Vec<Value> = r.remove("balancers").and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            let mine: Vec<String> = all.iter().filter(|b| holds(b)).filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_owned)).collect();
+            let rest: Vec<Value> = all.into_iter().filter(|b| !holds(b)).collect();
+            if !rest.is_empty() {
+                r.insert("balancers".into(), Value::Array(rest));
+            }
             for rule in r.get_mut("rules").and_then(Value::as_array_mut).into_iter().flatten() {
                 let Some(rule) = rule.as_object_mut() else { continue };
-                if rule.remove("balancerTag").is_some() {
-                    rule.insert("outboundTag".into(), Value::String(tag.to_string()));
+                let balancer = rule.get("balancerTag").and_then(Value::as_str).map(str::to_owned);
+                if let Some(b) = balancer {
+                    if mine.is_empty() || mine.contains(&b) {
+                        rule.remove("balancerTag");
+                        rule.insert("outboundTag".into(), Value::String(tag.to_string()));
+                    }
                 } else if tag != "proxy" && rule.get("outboundTag").and_then(Value::as_str) == Some("proxy") {
                     rule.insert("outboundTag".into(), Value::String(renamed.clone()));
                 }
@@ -406,11 +421,19 @@ pub struct FinalMask {
     pub udp: Vec<UdpMask>,
     pub tcp: Vec<TcpMask>,
     pub quic: Option<QuicParams>,
+    pub source: Option<String>,
+}
+
+impl FinalMask {
+    pub fn custom_udp(&self) -> bool {
+        self.udp.iter().any(|m| matches!(m, UdpMask::Custom(_)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpMask {
     Fragment(FragmentMask),
+    Custom(Arc<custom::Tcp>),
     Other(String),
 }
 
@@ -474,6 +497,7 @@ impl FragmentMask {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UdpMask {
     Salamander { password: String, packet_size: Option<(u32, u32)> },
+    Custom(Arc<custom::Udp>),
     Other(String),
 }
 
@@ -493,6 +517,7 @@ pub struct QuicParams {
     pub keep_alive_period: u64,
     pub max_incoming_streams: i64,
     pub disable_path_mtu_discovery: bool,
+    pub disable_chrome_parrot: bool,
 }
 
 impl Default for QuicParams {
@@ -512,6 +537,7 @@ impl Default for QuicParams {
             keep_alive_period: 0,
             max_incoming_streams: -1,
             disable_path_mtu_discovery: false,
+            disable_chrome_parrot: false,
         }
     }
 }
@@ -544,6 +570,7 @@ pub struct Tls {
     pub allow_insecure: bool,
     pub pinned_sha256: Vec<[u8; 32]>,
     pub verify_names: Vec<String>,
+    pub ech: String,
 }
 
 #[derive(Debug, Clone)]
@@ -616,32 +643,34 @@ pub fn parse_subscription(text: &str) -> Result<Vec<Profile>, Error> {
 }
 
 pub fn parse_subscription_dial(text: &str) -> Result<Vec<Profile>, Error> {
-    let mut values = subscription_values(text)?;
-    for v in &mut values {
-        for (k, r) in v.as_object_mut().into_iter().flatten() {
-            if k.eq_ignore_ascii_case("routing")
-                && let Some(r) = r.as_object_mut()
-            {
-                r.retain(|k, _| !k.eq_ignore_ascii_case("rules"));
-            }
-        }
-    }
-    Ok(unique_remarks(values.into_iter().map(parse_profile_value).collect()))
+    Ok(unique_remarks(values_with(text, slim::parse)?.into_iter().map(parse_profile_value).collect()))
+}
+
+pub fn read_file(path: &str) -> std::io::Result<String> {
+    std::fs::read(path).map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+pub fn raw_profile(text: &str, remarks: Option<&str>) -> Option<Value> {
+    slim::pick(text.trim_start_matches('\u{feff}').trim(), |v| remarks.is_none_or(|r| v["remarks"] == r)).ok().flatten()
 }
 
 pub fn subscription_values(text: &str) -> Result<Vec<Value>, Error> {
+    values_with(text, |t| serde_json::from_str(t))
+}
+
+fn values_with(text: &str, json: impl Fn(&str) -> serde_json::Result<Value>) -> Result<Vec<Value>, Error> {
     let mut t = text.trim_start_matches('\u{feff}').trim();
     let decoded;
     if !t.starts_with(['[', '{'])
         && !t.contains("://")
-        && let Some(d) = links::b64(&t.split_whitespace().collect::<String>()).and_then(|b| String::from_utf8(b).ok())
+        && let Some(d) = links::b64(&t.split_whitespace().collect::<String>()).map(|b| String::from_utf8_lossy(&b).into_owned())
         && d.trim_start().starts_with(['[', '{'])
     {
         decoded = d;
         t = decoded.trim();
     }
     if t.starts_with('[') || t.starts_with('{') {
-        let v = serde_json::from_str::<Value>(t)?;
+        let v = json(t)?;
         if is_sing_box(&v) {
             let profiles = singbox::parse(&v);
             if profiles.is_empty() {
@@ -797,6 +826,37 @@ fn convert_outbound(v: Value) -> Outbound {
     }
 }
 
+fn has_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn value_has_control(v: &Value) -> bool {
+    match v {
+        Value::String(s) => has_control(s),
+        Value::Array(a) => a.iter().any(value_has_control),
+        Value::Object(o) => o.iter().any(|(k, v)| has_control(k) || value_has_control(v)),
+        _ => false,
+    }
+}
+
+fn stream_has_control(s: &StreamSettings) -> bool {
+    let pairs = |h: &[(String, String)]| h.iter().any(|(k, v)| has_control(k) || has_control(v));
+    let net = match &s.network {
+        Network::Ws(w) => has_control(&w.path) || has_control(&w.host) || pairs(&w.headers),
+        Network::HttpUpgrade(u) => has_control(&u.path) || has_control(&u.host) || pairs(&u.headers),
+        Network::Grpc(g) => has_control(&g.service_name) || has_control(&g.authority) || has_control(&g.user_agent),
+        Network::Xhttp(v) => value_has_control(v),
+        _ => false,
+    };
+    let header = s.http_header.as_ref().is_some_and(|h| {
+        has_control(&h.request_version)
+            || has_control(&h.method)
+            || h.paths.iter().any(|p| has_control(p))
+            || h.request_headers.iter().any(|(k, v)| has_control(k) || v.iter().any(|x| has_control(x)))
+    });
+    net || header
+}
+
 fn try_outbound(v: Value) -> Result<Outbound, String> {
     let mut o: raw::Outbound = serde_json::from_value(v).map_err(|e| e.to_string())?;
     o.protocol.make_ascii_lowercase();
@@ -804,6 +864,9 @@ fn try_outbound(v: Value) -> Result<Outbound, String> {
     let mut raw_stream = o.stream_settings.unwrap_or_default();
     let hysteria_stream = raw_stream.hysteria_settings.take();
     let mut stream = convert_stream(raw_stream, hysteria_stream.as_ref())?;
+    if stream_has_control(&stream) {
+        return Err("transport fields contain control characters".into());
+    }
     if let Some(ps) = o.proxy_settings.filter(|p| !p.tag.is_empty()) {
         if !ps.transport_layer {
             stream = StreamSettings::default();
@@ -826,13 +889,11 @@ fn try_outbound(v: Value) -> Result<Outbound, String> {
             }
         }
         "trojan" => {
-            let s: raw::ServerList<raw::TrojanServer> = serde_json::from_value(settings).map_err(|e| e.to_string())?;
-            let t = s.servers.into_iter().next().ok_or("trojan: no servers")?;
+            let t: raw::TrojanServer = first_server(settings, "trojan")?;
             OutboundKind::Trojan(Trojan { address: t.address, port: t.port, password: t.password })
         }
         "shadowsocks" => {
-            let s: raw::ServerList<raw::ShadowsocksServer> = serde_json::from_value(settings).map_err(|e| e.to_string())?;
-            let t = s.servers.into_iter().next().ok_or("shadowsocks: no servers")?;
+            let t: raw::ShadowsocksServer = first_server(settings, "shadowsocks")?;
             OutboundKind::Shadowsocks(Shadowsocks {
                 address: t.address,
                 port: t.port,
@@ -994,11 +1055,21 @@ fn flat_settings(protocol: &str, settings: Value) -> Value {
     }
 }
 
+fn first_server<T: serde::de::DeserializeOwned>(settings: Value, protocol: &str) -> Result<T, String> {
+    let s: raw::ServerList<T> = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+    s.servers.into_iter().next().ok_or_else(|| format!("{protocol}: no servers"))
+}
+
+fn first_user<U: serde::de::DeserializeOwned>(settings: Value, protocol: &str) -> Result<(String, u16, U), String> {
+    let s: raw::Vnext<U> = serde_json::from_value(settings).map_err(|e| e.to_string())?;
+    let server = s.vnext.into_iter().next().ok_or_else(|| format!("{protocol}: empty vnext"))?;
+    let user = server.users.into_iter().next().ok_or_else(|| format!("{protocol}: no users"))?;
+    Ok((server.address, server.port, user))
+}
+
 fn convert_vmess(settings: Value) -> Result<Vmess, String> {
-    let s: raw::VmessSettings = serde_json::from_value(settings).map_err(|e| e.to_string())?;
-    let server = s.vnext.into_iter().next().ok_or("vmess: empty vnext")?;
-    let user = server.users.into_iter().next().ok_or("vmess: no users")?;
-    if server.address.trim().is_empty() || server.port == 0 || user.id.trim().is_empty() {
+    let (address, port, user): (_, _, raw::VmessUser) = first_user(settings, "vmess")?;
+    if address.trim().is_empty() || port == 0 || user.id.trim().is_empty() {
         return Err("vmess: empty server, port or id".into());
     }
     let security = user.security.unwrap_or_default().trim().to_ascii_lowercase();
@@ -1006,13 +1077,11 @@ fn convert_vmess(settings: Value) -> Result<Vmess, String> {
         "aes-128-gcm" | "chacha20-poly1305" => security,
         _ => "auto".to_string(),
     };
-    Ok(Vmess { address: server.address, port: server.port, id: parse_uuid(&user.id)?, security })
+    Ok(Vmess { address, port, id: parse_uuid(&user.id)?, security })
 }
 
 fn convert_vless(settings: Value) -> Result<Vless, String> {
-    let s: raw::VlessSettings = serde_json::from_value(settings).map_err(|e| e.to_string())?;
-    let server = s.vnext.into_iter().next().ok_or("vless: empty vnext")?;
-    let user = server.users.into_iter().next().ok_or("vless: no users")?;
+    let (address, port, user): (_, _, raw::VlessUser) = first_user(settings, "vless")?;
     let encryption = match user.encryption.as_deref().unwrap_or("none") {
         "none" | "" => None,
         e => Some(VlessEncryption::parse(e)?),
@@ -1024,7 +1093,7 @@ fn convert_vless(settings: Value) -> Result<Vless, String> {
         "xtls-rprx-vision-udp443" => Flow::VisionUdp443,
         other => return Err(format!("vless: unknown flow `{other}`")),
     };
-    Ok(Vless { address: server.address, port: server.port, id, flow, encryption })
+    Ok(Vless { address, port, id, flow, encryption })
 }
 
 fn parse_uuid(s: &str) -> Result<[u8; 16], String> {
@@ -1174,24 +1243,25 @@ fn convert_finalmask(f: raw::FinalMask, xhttp: bool) -> Result<FinalMask, String
     let udp = f
         .udp
         .into_iter()
-        .map(|m| match m.kind.as_str() {
+        .map(|m| match m.kind.to_ascii_lowercase().as_str() {
+            "header-custom" => Ok(UdpMask::Custom(Arc::new(custom::Udp::parse(m.settings.as_ref().unwrap_or(&Value::Null))?))),
             "salamander" => {
                 let s = m.settings.unwrap_or(Value::Null);
                 let packet_size = match s.get("packetSize").and_then(Range::parse) {
                     Some(r) if r.to > 0 => {
                         if r.from == 0 || r.from > r.to || r.to > 2048 {
-                            return UdpMask::Other("salamander: invalid packetSize".into());
+                            return Ok(UdpMask::Other("salamander: invalid packetSize".into()));
                         }
                         Some((r.from as u32, r.to as u32))
                     }
                     _ => None,
                 };
                 let password = s.get("password").and_then(Value::as_str).unwrap_or_default().to_string();
-                UdpMask::Salamander { password, packet_size }
+                Ok(UdpMask::Salamander { password, packet_size })
             }
-            other => UdpMask::Other(other.to_string()),
+            _ => Ok(UdpMask::Other(m.kind)),
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let quic = match f.quic_params {
         None => None,
         Some(q) => {
@@ -1216,6 +1286,7 @@ fn convert_finalmask(f: raw::FinalMask, xhttp: bool) -> Result<FinalMask, String
                 keep_alive_period: q.keep_alive_period.unwrap_or(0),
                 max_incoming_streams: q.max_incoming_streams.filter(|&n| n != 0).unwrap_or(d.max_incoming_streams),
                 disable_path_mtu_discovery: q.disable_path_mtu_discovery.unwrap_or(false),
+                disable_chrome_parrot: q.disable_chrome_parrot.unwrap_or(false),
             })
         }
     };
@@ -1224,12 +1295,14 @@ fn convert_finalmask(f: raw::FinalMask, xhttp: bool) -> Result<FinalMask, String
         tcp: f
             .tcp
             .into_iter()
-            .map(|m| match m.kind.as_str() {
+            .map(|m| match m.kind.to_ascii_lowercase().as_str() {
+                "header-custom" => custom::Tcp::parse(m.settings.as_ref().unwrap_or(&Value::Null)).map(|c| TcpMask::Custom(Arc::new(c))),
                 "fragment" => FragmentMask::parse(m.settings.as_ref().unwrap_or(&Value::Null)).map(TcpMask::Fragment),
-                other => Ok(TcpMask::Other(other.to_string())),
+                _ => Ok(TcpMask::Other(m.kind)),
             })
             .collect::<Result<_, _>>()?,
         quic,
+        source: None,
     })
 }
 
@@ -1320,6 +1393,7 @@ fn convert_stream(mut s: raw::StreamSettings, hysteria: Option<&raw::HysteriaStr
                     .filter(|n| !n.is_empty())
                     .map(String::from)
                     .collect(),
+                ech: t.ech_config_list.unwrap_or_default(),
             })
         }
         "reality" => {
@@ -1383,7 +1457,13 @@ fn convert_stream(mut s: raw::StreamSettings, hysteria: Option<&raw::HysteriaStr
         }),
     };
     let finalmask = match s.finalmask {
-        Some(f) => convert_finalmask(f, matches!(network, Network::Xhttp(_)))?,
+        Some(f) => {
+            let mut kinds =
+                ["tcp", "udp"].into_iter().filter_map(|k| f.get(k)?.as_array()).flatten().filter_map(|m| m.get("type")?.as_str());
+            let source = kinds.any(|k| k.eq_ignore_ascii_case("header-custom")).then(|| f.to_string());
+            let f = serde_json::from_value(f).map_err(|e| format!("finalmask: {e}"))?;
+            FinalMask { source, ..convert_finalmask(f, matches!(network, Network::Xhttp(_)))? }
+        }
         None => FinalMask::default(),
     };
     Ok(StreamSettings { network, http_header, security, sockopt, finalmask, plugin_settings })
@@ -1424,19 +1504,21 @@ impl SubscriptionInfo {
     }
 }
 
+pub fn unhex32(hex: &str) -> Option<[u8; 32]> {
+    let mut out = [0; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    (hex.len() == 64).then_some(out)
+}
+
 fn pinned_hashes(v: &str) -> Result<Vec<[u8; 32]>, String> {
     v.split(',')
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .map(|h| {
             let hex: String = h.chars().filter(|c| *c != ':').collect();
-            let bytes = (0..hex.len())
-                .step_by(2)
-                .map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
-                .collect::<Option<Vec<u8>>>()
-                .filter(|b| hex.len().is_multiple_of(2) && b.len() == 32)
-                .ok_or_else(|| format!("pinnedPeerCertSha256: bad hash `{h}`"))?;
-            Ok(bytes.try_into().unwrap())
+            unhex32(&hex).ok_or_else(|| format!("pinnedPeerCertSha256: bad hash `{h}`"))
         })
         .collect()
 }

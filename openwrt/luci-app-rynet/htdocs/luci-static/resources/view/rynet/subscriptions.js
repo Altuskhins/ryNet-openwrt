@@ -21,6 +21,7 @@ return view.extend({
 		var statusInfo = data[3] || {};
 		var subs = subsInfo.subs || [];
 		var servers = srvInfo.servers || [];
+		var autoSkipServers = statusInfo.auto_skip_servers || srvInfo.auto_skip_servers || [];
 		var pings = {};
 		var aiStatus = {};
 		var aiLoading = {};
@@ -137,6 +138,7 @@ return view.extend({
 				srvInfo = res[1] || {};
 				servers = srvInfo.servers || [];
 				statusInfo = res[2] || {};
+				autoSkipServers = statusInfo.auto_skip_servers || srvInfo.auto_skip_servers || [];
 				renderSubs();
 				renderAutoBar();
 				renderServerTabs();
@@ -180,6 +182,10 @@ return view.extend({
 				}
 			} else {
 				infoText = 'Автоматически выбирает сервер с минимальным пингом и сам переключается при сбое (как в ryNet).';
+			}
+
+			if (autoSkipServers.length > 0) {
+				infoText += ' · исключено из авто: ' + autoSkipServers.length;
 			}
 
 			var actions = [];
@@ -428,6 +434,7 @@ return view.extend({
 			var key = s.sub_id + '::' + s.remarks;
 			var p = pings[key];
 			var isResolvedAuto = isAutoMode() && statusInfo.resolved_sub === s.sub_id && statusInfo.resolved_server === s.remarks;
+			var skipInfo = api.matchAutoSkip(s.sub_id, s.remarks, autoSkipServers);
 			var pEl;
 			if (!p) {
 				pEl = E('span', { 'class': 'rynet-badge rynet-badge-muted' }, '—');
@@ -469,9 +476,53 @@ return view.extend({
 				}
 			}, 'Пинг');
 
+			var btnSkipAuto = s.supported ? E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button-neutral',
+				'title': skipInfo.exact
+					? 'Вернуть сервер в автовыбор'
+					: (skipInfo.pattern
+						? ('Исключён правилом «' + skipInfo.pattern + '» (Настройки → Автовыбор)')
+						: 'Исключить сервер из автовыбора'),
+				'click': function() {
+					if (!skipInfo.exact && skipInfo.pattern) {
+						ui.addNotification(null, E('p', 'Сервер «' + s.remarks + '» исключён общим правилом «' + skipInfo.pattern + '». Отредактируйте список в «Настройки → Автовыбор и пинг».'), 'info');
+						return;
+					}
+					btnSkipAuto.disabled = true;
+					var wantSkip = !skipInfo.exact;
+					api.toggleAutoSkipServer(s.sub_id, s.remarks, wantSkip ? '1' : '0').then(function(r) {
+						btnSkipAuto.disabled = false;
+						if (r && r.error) {
+							ui.addNotification(null, E('p', r.error), 'danger');
+							return;
+						}
+						if (r && Array.isArray(r.auto_skip_servers)) {
+							autoSkipServers = r.auto_skip_servers;
+						}
+						ui.addNotification(null, E('p', (wantSkip ? 'Исключён из автовыбора: ' : 'Возвращён в автовыбор: ') + s.remarks), 'info');
+						renderAutoBar();
+						renderServers();
+						if (isAutoMode()) {
+							window.setTimeout(reloadAll, 2000);
+						}
+					}).catch(function(e) {
+						btnSkipAuto.disabled = false;
+						ui.addNotification(null, E('p', '' + e), 'danger');
+					});
+				}
+			}, skipInfo.exact ? '+ В авто' : (skipInfo.pattern ? '⊘ Фильтр' : '⊘ Авто')) : null;
+
 			var nameCell = [E('strong', {}, s.remarks || '—')];
 			if (isResolvedAuto) {
 				nameCell.push(E('span', { 'class': 'rynet-badge rynet-badge-direct', 'style': 'margin-left:6px' }, '⚡ Авто'));
+			}
+			if (skipInfo.skipped) {
+				nameCell.push(E('span', {
+					'class': 'rynet-badge rynet-badge-warn',
+					'style': 'margin-left:6px',
+					'title': skipInfo.exact ? 'Исключён из автовыбора' : ('Исключён правилом «' + skipInfo.pattern + '»')
+				}, skipInfo.exact ? '⊘ без авто' : ('⊘ авто: ' + skipInfo.pattern)));
 			}
 			var ai = aiStatus[key] || api.getCachedAi(s.sub_id, s.remarks);
 			if (aiLoading[key] || ai) {
@@ -480,12 +531,16 @@ return view.extend({
 				]));
 			}
 
+			var rowActions = [btnOnePing];
+			if (btnSkipAuto) rowActions.push(btnSkipAuto);
+			rowActions.push(btnSel);
+
 			return E('tr', { 'class': (s.active || isResolvedAuto) ? 'is-active' : '' }, [
 				E('td', {}, nameCell),
 				E('td', {}, E('span', { 'class': 'rynet-badge rynet-badge-muted' }, s.kind || '?')),
 				E('td', { 'class': 'rynet-mono' }, s.address ? (s.address + ':' + s.port) : '—'),
 				E('td', {}, pEl),
-				E('td', {}, E('div', { 'class': 'rynet-actions' }, [btnOnePing, btnSel]))
+				E('td', {}, E('div', { 'class': 'rynet-actions' }, rowActions))
 			]);
 		}
 

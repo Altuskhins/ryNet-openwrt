@@ -381,6 +381,41 @@ fn balancer_member_profile() {
 }
 
 #[test]
+fn balancer_member_keeps_other_balancers() {
+    let text = r#"[{"remarks": "auto", "outbounds": [
+        {"tag": "proxy-1", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.1", "port": 443,
+            "users": [{"id": "9205c503-358f-4d8d-a081-20c98eddf64a", "encryption": "none"}]}]}},
+        {"tag": "proxy-2", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.2", "port": 443,
+            "users": [{"id": "9205c503-358f-4d8d-a081-20c98eddf64a", "encryption": "none"}]}]}},
+        {"tag": "ai-1", "protocol": "vless", "settings": {"vnext": [{"address": "203.0.113.3", "port": 443,
+            "users": [{"id": "9205c503-358f-4d8d-a081-20c98eddf64a", "encryption": "none"}]}]}},
+        {"tag": "direct", "protocol": "freedom"}
+    ], "routing": {
+        "balancers": [{"tag": "main", "selector": ["proxy"]}, {"tag": "ai", "selector": ["ai"]}],
+        "rules": [
+            {"type": "field", "domain": ["openai.com"], "balancerTag": "ai"},
+            {"type": "field", "network": "tcp,udp", "balancerTag": "main"}
+        ]}}]"#;
+    let all = parse_subscription(text).unwrap();
+    let m = find_profile(&all, "auto\u{1f}proxy-2").unwrap();
+    let r = m.routing.as_ref().unwrap();
+    let rules = r["rules"].as_array().unwrap();
+    assert_eq!(rules[0]["balancerTag"], "ai");
+    assert_eq!(rules[1]["outboundTag"], "proxy-2");
+    let left: Vec<&str> = r["balancers"].as_array().unwrap().iter().filter_map(|b| b["tag"].as_str()).collect();
+    assert_eq!(left, ["ai"]);
+    assert_eq!(m.balancer_members().iter().map(|o| o.tag.as_str()).collect::<Vec<_>>(), ["ai-1"]);
+}
+
+#[test]
+fn control_characters_in_http_fields_are_refused() {
+    let p = parse_subscription(r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"proxy.example","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555"}]}]},"streamSettings":{"network":"ws","wsSettings":{"path":"/a HTTP/1.1\r\nX-Evil: 1\r\n\r\nGET /b","host":"proxy.example"}}}]}"#).unwrap();
+    assert!(matches!(&p[0].outbounds[0].kind, OutboundKind::Unsupported { .. }));
+    let ok = parse_subscription(r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"proxy.example","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555"}]}]},"streamSettings":{"network":"ws","wsSettings":{"path":"/a","host":"proxy.example"}}}]}"#).unwrap();
+    assert!(!matches!(&ok[0].outbounds[0].kind, OutboundKind::Unsupported { .. }));
+}
+
+#[test]
 fn enabled_tcp_mux_is_ignored_not_unsupported() {
     let p = parse_subscription(r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"proxy.example","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555"}]}]},"mux":{"enabled":true}}]}"#).unwrap();
     assert!(!matches!(&p[0].main_outbound().unwrap().kind, OutboundKind::Unsupported { .. }));
@@ -524,4 +559,27 @@ fn socks_outbound_with_and_without_auth() {
     );
     let ps = parse_subscription(&long).unwrap();
     assert!(matches!(ps[0].outbounds[0].kind, OutboundKind::Unsupported { .. }));
+}
+
+#[test]
+fn slim_reading_differs_only_by_routing_rules() {
+    let text = r#"[{"remarks":"🇳🇱 a","n":[1,-2,3.5,true,null,"\u0041"],"Routing":{"domainStrategy":"AsIs","Rules":[{"domain":["x"]}],"balancers":[{"tag":"b","rules":[1]}]},
+        "outbounds":[{"tag":"p","settings":{"routing":{"rules":["kept"]}}}]},"vless://x@h:1#l"]"#;
+    let mut full: Value = serde_json::from_str(text).unwrap();
+    full[0]["Routing"].as_object_mut().unwrap().remove("Rules");
+    assert_eq!(slim::parse(text).unwrap(), full);
+    assert_eq!(slim::parse(FIXTURE).unwrap(), serde_json::from_str::<Value>(FIXTURE).unwrap());
+    for bad in ["[1,]", "{\"a\":1", "[] x", ""] {
+        assert!(slim::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn one_profile_is_picked_out_of_the_file() {
+    let list = "\u{feff} [{\"remarks\":\"a\",\"n\":1},{\"remarks\":\"b\",\"n\":2},{\"remarks\":\"b\",\"n\":3}]";
+    assert_eq!(raw_profile(list, Some("b")).unwrap()["n"], 2);
+    assert_eq!(raw_profile(list, None).unwrap()["n"], 1);
+    assert!(raw_profile(list, Some("c")).is_none());
+    assert_eq!(raw_profile("{\"remarks\":\"x\"}", Some("x")).unwrap()["remarks"], "x");
+    assert!(raw_profile("vless://u@h:443#a", Some("a")).is_none());
 }

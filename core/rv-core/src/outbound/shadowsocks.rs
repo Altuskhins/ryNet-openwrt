@@ -180,6 +180,7 @@ pub struct ShadowsocksOutbound {
     port: u16,
     protect: Option<Protect>,
     family: rv_config::Family,
+    udp_mask: bool,
 }
 
 impl ShadowsocksOutbound {
@@ -216,6 +217,7 @@ impl ShadowsocksOutbound {
             port: s.port,
             protect,
             family: ob.stream.sockopt.family,
+            udp_mask: ob.stream.finalmask.custom_udp(),
         })
     }
 
@@ -230,21 +232,17 @@ impl ShadowsocksOutbound {
     pub async fn connect(&self, dest: Address, port: u16) -> Result<BoxStream, Error> {
         super::trojan::fits_socks_addr(&dest)?;
         let inner = self.stream.open().await?;
+        let mut addr = Vec::with_capacity(260);
+        put_addr(&mut addr, &dest, port);
         if self.plain {
-            let mut addr = Vec::with_capacity(260);
-            put_addr(&mut addr, &dest, port);
             return Ok(super::trojan::prefixed(inner, addr));
         }
         if let Some(kind) = self.legacy {
-            let mut addr = Vec::with_capacity(260);
-            put_addr(&mut addr, &dest, port);
             return Ok(Box::new(legacy::LegacyStream::new(inner, kind, &self.keys.key, addr)?));
         }
         let k = &self.keys;
         let mut salt = vec![0u8; k.cipher.key_len()];
         SystemRandom::new().fill(&mut salt).map_err(|_| io::Error::other("rng"))?;
-        let mut addr = Vec::with_capacity(260);
-        put_addr(&mut addr, &dest, port);
         Ok(Box::new(SsStream {
             inner,
             v2022: k.v2022,
@@ -271,6 +269,9 @@ impl ShadowsocksOutbound {
         rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
         reply: &dyn Fn(SocketAddr, &[u8]),
     ) -> Result<(), Error> {
+        if self.udp_mask {
+            return Err(Error::Unsupported("finalmask udp header-custom over Shadowsocks".into()));
+        }
         let ip =
             crate::outbound::dial::udp_ip(&Box::pin(rv_net::resolve_protected(&self.address, self.protect.as_ref())).await?, self.family)
                 .ok_or_else(|| io::Error::other("shadowsocks: no address"))?;
@@ -281,6 +282,7 @@ impl ShadowsocksOutbound {
         codec.plain = self.plain;
         codec.legacy = self.legacy;
         sock.send(&codec.seal(first_dst, &first)?).await?;
+        rv_stats::add(rv_stats::Slot::VpnUp, first.len() as u64);
         let idle = tokio::time::sleep(UDP_IDLE);
         tokio::pin!(idle);
         let mut last = tokio::time::Instant::now();
@@ -289,6 +291,7 @@ impl ShadowsocksOutbound {
                 p = rx.recv() => {
                     let Some((dst, data)) = p else { return Ok(()) };
                     sock.send(&codec.seal(dst, &data)?).await?;
+                    rv_stats::add(rv_stats::Slot::VpnUp, data.len() as u64);
                     crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
                 }
                 r = sock.readable() => {
@@ -309,11 +312,9 @@ impl ShadowsocksOutbound {
                     }
                 }
                 _ = &mut idle => {
-                    let deadline = last + UDP_IDLE;
-                    if tokio::time::Instant::now() >= deadline {
+                    if crate::udp_expired(last, idle.as_mut(), UDP_IDLE) {
                         return Ok(());
                     }
-                    idle.as_mut().reset(deadline);
                 }
             }
         }
@@ -785,13 +786,7 @@ impl SsStream {
     }
 
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.written < self.out.len() {
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.out[self.written..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.written += n;
-        }
+        ready!(rv_net::poll_write_all(&mut self.inner, cx, &self.out, &mut self.written))?;
         self.out = Vec::new();
         self.written = 0;
         Poll::Ready(Ok(()))
@@ -1082,6 +1077,8 @@ mod tests {
     #[tokio::test]
     async fn udp_session_gets_big_and_small_datagrams() {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        #[cfg(target_vendor = "apple")]
+        socket2::SockRef::from(&server).set_send_buffer_size(65536).unwrap();
         let port = server.local_addr().unwrap().port();
         let json = format!(
             r#"[{{"remarks": "ss", "outbounds": [{{"tag": "proxy", "protocol": "shadowsocks",

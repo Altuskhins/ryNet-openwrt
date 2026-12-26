@@ -121,13 +121,15 @@ impl Drop for Client {
     }
 }
 impl Client {
-    pub async fn new(conn: quinn::Connection, endpoint: quinn::Endpoint) -> io::Result<Self> {
+    pub async fn new(conn: quinn::Connection, endpoint: quinn::Endpoint, keepalive: bool) -> io::Result<Self> {
         let mut control = conn.open_uni().await.map_err(connection_error)?;
         control.write_all(&h3::control_stream()).await.map_err(write_error)?;
         let goaway = Rc::new(Cell::new(None));
         let c = conn.clone();
         let g = goaway.clone();
+        let awake = keepalive.then(rv_stats::KeepAlive::new);
         tokio::task::spawn_local(async move {
+            let _awake = awake;
             let seen = Rc::new(Cell::new(0u8));
             loop {
                 let mut r = tokio::select! {
@@ -307,13 +309,7 @@ pub(super) struct SendBody {
 }
 impl SendBody {
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.at < self.pending.len() {
-            let n = ready!(Pin::new(&mut self.send).poll_write(cx, &self.pending[self.at..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.at += n;
-        }
+        ready!(rv_net::poll_write_all(&mut self.send, cx, &self.pending, &mut self.at))?;
         self.pending.clear();
         self.at = 0;
         Poll::Ready(Ok(()))

@@ -52,7 +52,10 @@ impl AutoHandle {
         let wake = self.wake.clone();
         let reason = self.reason.clone();
         let last_fail = self.last_fail_ts.clone();
-        Arc::new(move || {
+        Arc::new(move |failing: bool| {
+            if !failing {
+                return;
+            }
             let now = now_secs();
             let prev = last_fail.load(Ordering::Relaxed);
             if now.saturating_sub(prev) < FAILOVER_DEBOUNCE_SECS {
@@ -321,7 +324,7 @@ pub async fn run_auto_loop(
         };
 
         state.borrow_mut().auto_checking = true;
-        let force = matches!(reason, REASON_RESELECT | REASON_RELOAD) || current_idx.is_none();
+        let force = reason == REASON_RESELECT || current_idx.is_none();
         let failover = reason == REASON_FAILOVER;
         let reason_label = match reason {
             REASON_FAILOVER => "failover",
@@ -335,7 +338,11 @@ pub async fn run_auto_loop(
         // If config changed while probing, discard stale probe and re-run cleanly.
         let still_same = {
             let st = state.borrow();
-            st.cfg.is_auto() && st.cfg.active_sub == cfg.active_sub && st.cfg.active_server == cfg.active_server
+            st.cfg.is_auto()
+                && st.cfg.active_sub == cfg.active_sub
+                && st.cfg.active_server == cfg.active_server
+                && st.cfg.auto_skip_subs == cfg.auto_skip_subs
+                && st.cfg.auto_skip_servers == cfg.auto_skip_servers
         };
         if !still_same {
             state.borrow_mut().auto_checking = false;

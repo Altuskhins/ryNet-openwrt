@@ -61,26 +61,10 @@ pub fn encode_request_header(req: &Request, out: &mut Vec<u8>) -> io::Result<()>
     }
     out.push(req.command as u8);
     if req.command != Command::Mux {
-        out.extend_from_slice(&req.port.to_be_bytes());
-        match &req.address {
-            Address::Ipv4(a) => {
-                out.push(1);
-                out.extend_from_slice(a);
-            }
-            Address::Domain(d) => {
-                let d = d.as_bytes();
-                if d.is_empty() || d.len() > 255 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless: bad domain length"));
-                }
-                out.push(2);
-                out.push(d.len() as u8);
-                out.extend_from_slice(d);
-            }
-            Address::Ipv6(a) => {
-                out.push(3);
-                out.extend_from_slice(a);
-            }
+        if matches!(&req.address, Address::Domain(d) if d.is_empty() || d.len() > 255) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless: bad domain length"));
         }
+        xudp::put_addr(out, &req.address, req.port);
     }
     Ok(())
 }
@@ -94,6 +78,25 @@ pub(crate) fn parse_response_header(buf: &[u8]) -> io::Result<Option<usize>> {
     }
     let n = 2 + buf[1] as usize;
     Ok((buf.len() >= n).then_some(n))
+}
+
+fn response_payload<'a>(pending: &mut Option<Vec<u8>>, data: &'a [u8]) -> io::Result<&'a [u8]> {
+    let Some(header) = pending else { return Ok(data) };
+    let previous = header.len();
+    let consumed = if previous == 0 {
+        let Some(n) = parse_response_header(data)? else {
+            header.extend_from_slice(data);
+            return Ok(&[]);
+        };
+        n
+    } else {
+        const MAX_HEADER: usize = 2 + u8::MAX as usize;
+        header.extend_from_slice(&data[..data.len().min(MAX_HEADER - previous)]);
+        let Some(n) = parse_response_header(header)? else { return Ok(&[]) };
+        n - previous
+    };
+    *pending = None;
+    Ok(&data[consumed..])
 }
 
 #[cfg(kani)]
@@ -150,5 +153,26 @@ mod tests {
         assert_eq!(parse_response_header(&[0, 2, 9]).unwrap(), None);
         assert_eq!(parse_response_header(&[0, 2, 9, 9, 7]).unwrap(), Some(4));
         assert!(parse_response_header(&[1, 0]).is_err());
+    }
+
+    #[test]
+    fn response_payload_handles_every_header_split() {
+        for size in [0, 1, 255] {
+            let mut wire = vec![0, size];
+            wire.extend(vec![1; size as usize]);
+            let header_len = wire.len();
+            wire.extend([42; 8192]);
+            for split in 0..=header_len {
+                let mut pending = Some(Vec::new());
+                assert!(response_payload(&mut pending, &wire[..split]).unwrap().is_empty());
+                let payload = response_payload(&mut pending, &wire[split..]).unwrap();
+                assert!(pending.is_none());
+                assert_eq!(payload, &wire[header_len..]);
+                assert_eq!(payload.as_ptr(), wire[header_len..].as_ptr());
+            }
+        }
+        let mut pending = Some(Vec::new());
+        assert!(response_payload(&mut pending, &[1]).unwrap().is_empty());
+        assert_eq!(response_payload(&mut pending, &[0]).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

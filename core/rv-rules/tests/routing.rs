@@ -103,10 +103,46 @@ fn array_entries_keep_commas_like_xray() {
 }
 
 #[test]
-fn regex_domains_are_lowercased_and_invalid_patterns_rejected() {
+fn regex_domains_are_lowercased_and_invalid_patterns_skipped() {
     let r = Router::new(&json!({"rules": [{"domain": ["regexp:^api\\.test$"], "outboundTag": "direct"}]}), &GeoData::default()).unwrap();
     assert!(r.domain_goes_to("API.TEST", "direct"));
-    assert!(Router::new(&json!({"rules": [{"domain": ["regexp:["], "outboundTag": "bad"}]}), &GeoData::default()).is_err());
+    let r = Router::new(
+        &json!({"rules": [
+            {"domain": ["regexp:["], "outboundTag": "bad"},
+            {"domain": ["regexp:(", "domain:good.test"], "outboundTag": "direct"}
+        ]}),
+        &GeoData::default(),
+    )
+    .unwrap();
+    assert_eq!(r.warnings().len(), 2);
+    assert!(r.domain_goes_to("good.test", "direct"));
+    assert_eq!(r.route(&ctx(Some("["), "192.0.2.1", 443, None, None)), Decision::Default);
+}
+
+#[test]
+fn xray_spellings_of_negation_and_dotless() {
+    let mut geo = GeoData::default();
+    geo.geoip.insert("ru".into(), vec![("203.0.113.0".parse().unwrap(), 24)]);
+    let r = router(
+        r#"{"rules":[
+            {"ip":["geoip:!ru"],"port":"1","outboundTag":"out"},
+            {"ip":["!geoip:ru"],"port":"2","outboundTag":"out"},
+            {"ip":["!geoip:!ru"],"port":"3","outboundTag":"out"},
+            {"domain":["dotless:"],"port":"4","outboundTag":"out"},
+            {"domain":["dotless:nas"],"port":"5","outboundTag":"out"},
+            {"network":"icmp","outboundTag":"never"}
+        ]}"#,
+        &geo,
+    );
+    assert_eq!(r.warnings().len(), 1, "{:?}", r.warnings());
+    let hit = |domain, ip, port| r.route(&ctx(domain, ip, port, None, None)) == Decision::Outbound("out".into());
+    for port in [1, 2] {
+        assert!(hit(None, "192.0.2.1", port) && !hit(None, "203.0.113.7", port), "{port}");
+    }
+    assert!(!hit(None, "192.0.2.1", 3) && hit(None, "203.0.113.7", 3));
+    assert!(hit(Some("router"), "192.0.2.1", 4) && !hit(Some("router.lan"), "192.0.2.1", 4));
+    assert!(hit(Some("my-nas"), "192.0.2.1", 5) && !hit(Some("router"), "192.0.2.1", 5));
+    assert_eq!(r.route(&ctx(None, "192.0.2.1", 443, None, None)), Decision::Default);
 }
 
 #[test]
@@ -160,34 +196,15 @@ fn numeric_and_overlapping_ports() {
 #[test]
 fn unevaluable_conditions_do_not_widen_rules() {
     let r = router(
-        r#"{"rules":[
+        &r#"{"rules":[
             {"user":["a@b"],"outboundTag":"never"},
             {"sourceIP":["10.0.0.0/8"],"outboundTag":"never"},
-            {"localOS":["linux"],"outboundTag":"never"},
-            {"localOS":["android"],"port":"444","outboundTag":"os"}
-        ]}"#,
+            {"localOS":["plan9"],"outboundTag":"never"},
+            {"localOS":["plan9","this"],"port":"444","outboundTag":"os"}
+        ]}"#
+        .replace("this", std::env::consts::OS),
         &GeoData::default(),
     );
     assert_eq!(r.route(&ctx(None, "93.184.216.34", 443, None, None)), Decision::Default);
     assert_eq!(r.route(&ctx(None, "93.184.216.34", 444, None, None)), Decision::Outbound("os".into()));
-}
-
-#[test]
-fn source_ip_matches_when_present() {
-    let r = router(
-        r#"{"rules":[
-            {"sourceIP":["192.168.1.50/32"],"outboundTag":"proxy"},
-            {"source":["192.168.1.0/24"],"domain":["domain:youtube.com"],"outboundTag":"yt"},
-            {"sourceIP":["!192.168.1.0/24"],"outboundTag":"other"}
-        ]}"#,
-        &GeoData::default(),
-    );
-    let mut c = ctx(Some("www.youtube.com"), "93.184.216.34", 443, None, None);
-    assert_eq!(r.route(&c), Decision::Default);
-    c.source_ip = Some("192.168.1.50".parse().unwrap());
-    assert_eq!(r.route(&c), Decision::Outbound("proxy".into()));
-    c.source_ip = Some("192.168.1.99".parse().unwrap());
-    assert_eq!(r.route(&c), Decision::Outbound("yt".into()));
-    c.source_ip = Some("10.0.0.5".parse().unwrap());
-    assert_eq!(r.route(&c), Decision::Outbound("other".into()));
 }

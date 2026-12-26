@@ -24,6 +24,7 @@ return baseclass.extend({
 	listServers: rpc.declare({ object: 'luci.rynet', method: 'listServers', params: ['sub_id'], expect: {} }),
 	selectServer: rpc.declare({ object: 'luci.rynet', method: 'selectServer', params: ['sub_id', 'server'], expect: {} }),
 	reselectAuto: rpc.declare({ object: 'luci.rynet', method: 'reselectAuto', expect: {} }),
+	toggleAutoSkipServer: rpc.declare({ object: 'luci.rynet', method: 'toggleAutoSkipServer', params: ['sub_id', 'server', 'skip'], expect: {} }),
 	pingServers: rpc.declare({ object: 'luci.rynet', method: 'pingServers', params: ['sub_id', 'server', 'mode', 'servers'], expect: {} }),
 	checkServices: rpc.declare({ object: 'luci.rynet', method: 'checkServices', params: ['sub_id', 'server'], expect: {} }),
 	listDevices: rpc.declare({ object: 'luci.rynet', method: 'listDevices', expect: {} }),
@@ -123,6 +124,27 @@ return baseclass.extend({
 		if (!arr) return '';
 		if (Array.isArray(arr)) return arr.join('\n');
 		return '' + arr;
+	},
+
+	matchAutoSkip: function(subId, remarks, list) {
+		var lowRem = (remarks || '').trim().toLowerCase();
+		var exact = false;
+		var pattern = null;
+		(list || []).forEach(function(raw) {
+			var p = ('' + raw).trim();
+			if (!p || p.charAt(0) === '#') return;
+			var sep = p.indexOf('::');
+			if (sep !== -1) {
+				var ps = p.slice(0, sep).trim();
+				var pr = p.slice(sep + 2).trim();
+				if (ps === subId && (pr === remarks || pr.toLowerCase() === lowRem)) {
+					exact = true;
+				}
+			} else if (lowRem.indexOf(p.toLowerCase()) !== -1) {
+				if (!pattern) pattern = p;
+			}
+		});
+		return { skipped: exact || !!pattern, exact: exact, pattern: pattern };
 	},
 
 	buildServerOptions: function(servers, selectedVal, emptyLabel) {

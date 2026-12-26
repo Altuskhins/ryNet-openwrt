@@ -375,25 +375,36 @@ async fn handle_command(
                     *engine.borrow_mut() = new_engine.clone();
                     let inv = conns.invalidate_on_reload(&old_cfg, &new_cfg, &new_engine);
                     let is_auto = new_cfg.is_auto();
+                    let mut extra_cancelled = 0usize;
                     {
                         let mut st = state.borrow_mut();
                         let sub_changed = st.cfg.active_sub != new_cfg.active_sub || st.cfg.active_server != new_cfg.active_server;
+                        let resolved_excluded = !st.resolved_server.is_empty()
+                            && (crate::config::is_auto_skipped_server(
+                                &st.resolved_sub,
+                                &st.resolved_server,
+                                &new_cfg.auto_skip_servers,
+                            ) || (new_cfg.active_sub == crate::config::AUTO_ALL_SUB
+                                && new_cfg.auto_skip_subs.iter().any(|x| x == &st.resolved_sub)));
                         st.cfg_path = path;
                         st.cfg = new_cfg;
                         st.protocol = protocol;
                         st.routing_summary = summary.clone();
                         st.warnings = warnings.clone();
-                        if !is_auto || sub_changed {
+                        if !is_auto || sub_changed || resolved_excluded {
                             st.resolved_sub.clear();
                             st.resolved_sub_name.clear();
                             st.resolved_server.clear();
                             st.resolved_ms = None;
                         }
+                        if resolved_excluded {
+                            extra_cancelled = conns.invalidate_main_proxy();
+                        }
                     }
                     auto.notify_reload();
                     tracing::info!(
                         "engine hot-reloaded: {summary} (conns: cancelled={} kept_direct={} kept_other={})",
-                        inv.cancelled,
+                        inv.cancelled + extra_cancelled,
                         inv.kept_direct,
                         inv.kept_other
                     );

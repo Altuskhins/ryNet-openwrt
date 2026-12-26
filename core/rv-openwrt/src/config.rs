@@ -131,6 +131,7 @@ pub struct RuntimeConfig {
     pub auto_margin_ms: u32,
     pub auto_transports: Vec<String>,
     pub auto_skip_subs: Vec<String>,
+    pub auto_skip_servers: Vec<String>,
     pub auto_subs: Vec<AutoSubSource>,
     pub ping_mode: String,
     pub ping_url: String,
@@ -195,6 +196,7 @@ impl Default for RuntimeConfig {
             auto_margin_ms: 30,
             auto_transports: Vec::new(),
             auto_skip_subs: Vec::new(),
+            auto_skip_servers: Vec::new(),
             auto_subs: Vec::new(),
             ping_mode: "proxy".into(),
             ping_url: String::new(),
@@ -677,6 +679,9 @@ impl RuntimeConfig {
                 if !supported {
                     continue;
                 }
+                if is_auto_skipped_server(&src.id, &p.remarks, &self.auto_skip_servers) {
+                    continue;
+                }
                 let key = (src.id.clone(), p.remarks.clone());
                 if !seen.insert(key) {
                     continue;
@@ -707,7 +712,7 @@ impl RuntimeConfig {
                     candidates.iter().find(|c| c.sub_id == sid && c.profile.remarks == srv)
                 })
                 .or_else(|| candidates.first())
-                .ok_or_else(|| "в выбранных подписках нет рабочих серверов для автовыбора".to_string())?;
+                .ok_or_else(|| "в выбранных подписках нет рабочих серверов для автовыбора (проверьте исключения)".to_string())?;
             let mut p = chosen.profile.clone();
             self.apply_tune(&mut p)?;
             return Ok(p);
@@ -726,6 +731,35 @@ impl RuntimeConfig {
     pub fn geo_path(&self) -> PathBuf {
         Path::new(&self.geo_dir).to_path_buf()
     }
+}
+
+/// Check whether a candidate server should be excluded from auto-selection.
+/// Each entry in `patterns` may be:
+/// - `<sub_id>::<remarks>` for an exact subscription-scoped exclusion (trimmed, case-insensitive)
+/// - `<substring>` for a case-insensitive substring match against `remarks` (supports UTF-8/emoji)
+/// Lines starting with `#` or blank entries are ignored.
+pub fn is_auto_skipped_server(sub_id: &str, remarks: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let rem_trimmed = remarks.trim();
+    let rem_lower = rem_trimmed.to_lowercase();
+    for raw in patterns {
+        let pat = raw.trim();
+        if pat.is_empty() || pat.starts_with('#') {
+            continue;
+        }
+        if let Some((p_sub, p_srv)) = pat.split_once("::") {
+            let p_sub = p_sub.trim();
+            let p_srv = p_srv.trim();
+            if p_sub == sub_id && (p_srv == rem_trimmed || p_srv.to_lowercase() == rem_lower) {
+                return true;
+            }
+        } else if rem_lower.contains(&pat.to_lowercase()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_src_conds(src_macs: &[String], src_ips: &[String]) -> Vec<String> {
@@ -1152,5 +1186,29 @@ mod tests {
         cfg.sni_override_dest = false;
         assert_eq!(cfg.sniff_skip_inbounds(), vec![INBOUND_TPROXY_PROXY.to_string()]);
         assert!(cfg.sniff_inbound_ports().is_empty());
+    }
+
+    #[test]
+    fn auto_skip_servers_matches_exact_sub_scoped_and_substrings() {
+        let pats = vec![
+            "# comment line".to_string(),
+            "".to_string(),
+            "sub_a::🇩🇪 ⚡ DE-1 ✨".to_string(),
+            "RU-1".to_string(),
+            "[lte]".to_string(),
+            "🇷🇺".to_string(),
+        ];
+        // Exact sub-scoped match
+        assert!(is_auto_skipped_server("sub_a", "🇩🇪 ⚡ DE-1 ✨", &pats));
+        assert!(!is_auto_skipped_server("sub_b", "🇩🇪 ⚡ DE-1 ✨", &pats));
+        // Case-insensitive substring & emoji match
+        assert!(is_auto_skipped_server("sub_a", "🇷🇺 ⚡ 📺 RU-1 🏴‍☠️", &pats));
+        assert!(is_auto_skipped_server("sub_a", "[LTE] DE-2 ✨", &pats));
+        assert!(is_auto_skipped_server("sub_sota", "🇷🇺 Russia — proxy-1", &pats));
+        // Normal European server is kept
+        assert!(!is_auto_skipped_server("sub_a", "🇫🇮 ⚡ FI-1 ✨", &pats));
+        assert!(!is_auto_skipped_server("sub_sota", "🇩🇪 Germany — proxy-1", &pats));
+        // Comments do not match
+        assert!(!is_auto_skipped_server("sub_a", "# comment line", &pats));
     }
 }

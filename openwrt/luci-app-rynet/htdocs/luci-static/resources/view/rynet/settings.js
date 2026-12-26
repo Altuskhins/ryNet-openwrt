@@ -283,6 +283,33 @@ return view.extend({
 		}
 		renderAutoSubChips();
 
+		var rawSkipSrv = uci.get('rynet', 'main', 'auto_skip_servers');
+		var autoSkipSrvTa = E('textarea', {
+			'class': 'rynet-textarea',
+			'style': 'min-height:90px',
+			'placeholder': 'RU-1\nRussia\n[LTE]\n🇷🇺\nsub_id::Точное имя сервера'
+		}, api.arrayToLines(Array.isArray(rawSkipSrv) ? rawSkipSrv : (rawSkipSrv ? [rawSkipSrv] : [])));
+		function appendAutoSkipPattern(val) {
+			var lines = api.linesToArray(autoSkipSrvTa.value);
+			if (lines.indexOf(val) === -1) {
+				lines.push(val);
+				autoSkipSrvTa.value = lines.join('\n');
+			}
+		}
+		var autoSkipPresets = E('div', { 'class': 'rynet-presets' }, [
+			['+ RU-1', 'RU-1'],
+			['+ Russia', 'Russia'],
+			['+ 🇷🇺', '🇷🇺'],
+			['+ [LTE]', '[LTE]'],
+			['+ Best server', 'Best server']
+		].map(function(p) {
+			return E('button', {
+				'type': 'button',
+				'class': 'rynet-chip',
+				'click': function() { appendAutoSkipPattern(p[1]); }
+			}, p[0]);
+		}));
+
 		var pingModeSeg = makeSegmented([
 			{ value: 'proxy', label: 'Прокси (HTTP 204)' },
 			{ value: 'tcp', label: 'TCP-рукопожатие' },
@@ -476,6 +503,7 @@ return view.extend({
 					auto_margin_ms: autoMarginSeg.get(),
 					auto_transports: selectedTransports.join(' '),
 					auto_skip_subs: skippedSubs.join(' '),
+					auto_skip_servers: api.linesToArray(autoSkipSrvTa.value),
 					ping_mode: pingModeSeg.get(),
 					ping_url: pingUrlIn.value.trim(),
 					ping_timeout_ms: pingToSeg.get(),
@@ -570,6 +598,12 @@ return view.extend({
 				E('div', { 'class': 'rynet-field', 'style': 'margin-top:12px' }, [
 					E('label', {}, 'Какие подписки участвуют в режиме «Авто (все подписки)»'),
 					autoSubsChips
+				]),
+				E('div', { 'class': 'rynet-field', 'style': 'margin-top:12px' }, [
+					E('label', {}, 'Исключить серверы из автовыбора (по одному в строке: подстрока имени или sub_id::имя)'),
+					autoSkipPresets,
+					autoSkipSrvTa,
+					E('div', { 'class': 'rynet-note', 'style': 'margin-top:4px' }, 'Серверы также можно исключать в 1 клик кнопкой «⊘ Авто» на вкладке «Подписки и серверы». Строки с # игнорируются.')
 				])
 			]),
 			E('div', { 'class': 'rynet-section-title' }, 'Замер задержки (Пинг)'),
