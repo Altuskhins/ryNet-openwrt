@@ -8,7 +8,7 @@ return baseclass.extend({
 		var link = document.createElement('link');
 		link.id = 'rynet-css';
 		link.rel = 'stylesheet';
-		link.href = L.resource('view/rynet/rynet.css') + '?v=6';
+		link.href = L.resource('view/rynet/rynet.css') + '?v=7';
 		document.head.appendChild(link);
 	},
 
@@ -91,7 +91,7 @@ return baseclass.extend({
 
 	fmtDate: function(ts) {
 		ts = Number(ts) || 0;
-		if (!ts) return '—';
+		if (!ts) return '-';
 		var d = new Date(ts * 1000);
 		var pad = function(n) { return n < 10 ? '0' + n : '' + n; };
 		return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '.' + d.getFullYear();
@@ -99,7 +99,7 @@ return baseclass.extend({
 
 	fmtTime: function(ts) {
 		ts = Number(ts) || 0;
-		if (!ts) return '—';
+		if (!ts) return '-';
 		var d = new Date(ts * 1000);
 		var pad = function(n) { return n < 10 ? '0' + n : '' + n; };
 		return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
@@ -108,7 +108,7 @@ return baseclass.extend({
 	scopeLabel: function(scope, routingMode) {
 		if (scope === 'devices_only') return 'Только выбранные устройства';
 		if (scope === 'all_lan') {
-			if (routingMode === 'smart') return 'Зарубежка → VPN, Россия → напрямую';
+			if (routingMode === 'smart') return 'Зарубежка в VPN, Россия напрямую';
 			if (routingMode === 'global') return 'Весь LAN-трафик (Global)';
 			if (routingMode === 'subscription') return 'Весь LAN-трафик (Подписка)';
 			return 'Весь LAN-трафик';
@@ -242,7 +242,7 @@ return baseclass.extend({
 			'click': onRefresh || null
 		});
 		if (loading) {
-			wrap.appendChild(E('span', { 'class': 'rynet-badge rynet-badge-muted' }, 'проверка ИИ…'));
+			wrap.appendChild(E('span', { 'class': 'rn-pill rn-pill-muted' }, 'проверка ИИ…'));
 			return wrap;
 		}
 		if (!services) return wrap;
@@ -254,9 +254,73 @@ return baseclass.extend({
 			var c = v === 'ok' ? 'rynet-badge-direct' : (v === 'blocked' ? 'rynet-badge-block' : 'rynet-badge-muted');
 			var sym = v === 'ok' ? ' ✓' : (v === 'blocked' ? ' ✕' : ' ?');
 			var stateRu = v === 'ok' ? 'доступен' : (v === 'blocked' ? 'заблокирован' : 'не удалось определить');
-			var tip = label + ': ' + stateRu + (d ? ' (' + d + ')' : '') + (onRefresh ? ' — нажмите, чтобы перепроверить' : '');
-			wrap.appendChild(E('span', { 'class': 'rynet-badge ' + c, 'title': tip }, label + sym));
+			var tip = label + ': ' + stateRu + (d ? ' (' + d + ')' : '') + (onRefresh ? ' (нажмите для перепроверки)' : '');
+			wrap.appendChild(E('span', { 'class': 'rn-pill ' + (v === 'ok' ? 'rn-pill-ok' : (v === 'blocked' ? 'rn-pill-err' : 'rn-pill-muted')), 'title': tip }, label + sym));
 		});
 		return wrap;
+	},
+
+	_icons: {
+		network: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18 13.5 13.5 0 0 1 0-18Z"/>',
+		auto: '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/>',
+		sub: '<path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.2"/><path d="M14 11a5 5 0 0 0-7.07 0L4.8 13.12a5 5 0 0 0 7.07 7.07l1.4-1.4"/>',
+		backup: '<path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><rect x="1" y="3" width="22" height="5" rx="1"/><path d="M10 12h4"/>',
+		logs: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+		chevron: '<polyline points="9 6 15 12 9 18"/>',
+		plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+		refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
+		plug: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8Z"/>'
+	},
+
+	svgIcon: function(key, cls) {
+		var el = E('span', { 'class': cls || 'rn-icon', 'aria-hidden': 'true' });
+		el.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">' + (this._icons[key] || '') + '</svg>';
+		return el;
+	},
+
+	makeSwitch: function(checked, onChange) {
+		var chk = E('input', { 'type': 'checkbox', 'checked': checked ? '' : null });
+		chk.addEventListener('change', function() {
+			if (onChange) onChange(chk.checked, chk);
+		});
+		return {
+			chk: chk,
+			el: E('label', { 'class': 'rn-switch' }, [chk, E('span', { 'class': 'rn-switch-track' })])
+		};
+	},
+
+	makeSegmented: function(items, initial, onPick) {
+		var current = String(initial);
+		var btns = {};
+		var wrap = E('div', { 'class': 'rn-seg', 'role': 'radiogroup' });
+		function sync() {
+			Object.keys(btns).forEach(function(k) {
+				var on = k === current;
+				btns[k].className = 'rn-seg-opt' + (on ? ' is-active' : '');
+				btns[k].setAttribute('aria-checked', on ? 'true' : 'false');
+			});
+		}
+		items.forEach(function(it) {
+			var val = String(it.value);
+			var b = E('button', {
+				'type': 'button',
+				'role': 'radio',
+				'class': 'rn-seg-opt',
+				'click': function() {
+					if (current === val) return;
+					current = val;
+					sync();
+					if (onPick) onPick(val);
+				}
+			}, it.label);
+			btns[val] = b;
+			wrap.appendChild(b);
+		});
+		sync();
+		return {
+			el: wrap,
+			get: function() { return current; },
+			set: function(v) { current = String(v); sync(); }
+		};
 	}
 });

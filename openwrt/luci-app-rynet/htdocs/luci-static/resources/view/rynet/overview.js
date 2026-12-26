@@ -20,20 +20,20 @@ return view.extend({
 		var decData = data[2] || {};
 		var servers = srvData.servers || [];
 
-		var dotEl = E('span', { 'class': 'rynet-dot' });
-		var titleEl = E('div', { 'class': 'rynet-title' }, 'ryNet');
-		var subEl = E('div', { 'class': 'rynet-subtitle' }, '');
-		var statTraffic = E('div', { 'class': 'rynet-stat-val' }, '—');
-		var statSpeed = E('div', { 'class': 'rynet-stat-sub' }, '—');
-		var statFlows = E('div', { 'class': 'rynet-stat-val' }, '—');
-		var statFlowsSub = E('div', { 'class': 'rynet-stat-sub' }, '—');
-		var statSrv = E('div', { 'class': 'rynet-stat-val' }, '—');
-		var statSrvSub = E('div', { 'class': 'rynet-stat-sub' }, '—');
+		var dotEl = E('span', { 'class': 'rn-dot' });
+		var titleEl = E('h1', { 'class': 'rn-h1' }, 'ryNet');
+		var subEl = E('div', { 'class': 'rn-topbar-sub' }, '');
+		var statTraffic = E('div', { 'class': 'rn-metric-val' }, '-');
+		var statSpeed = E('div', { 'class': 'rn-metric-sub' }, '-');
+		var statFlows = E('div', { 'class': 'rn-metric-val' }, '-');
+		var statFlowsSub = E('div', { 'class': 'rn-metric-sub' }, '-');
+		var statSrv = E('div', { 'class': 'rn-metric-val' }, '-');
+		var statSrvSub = E('div', { 'class': 'rn-metric-sub' }, '-');
 		var statSrvAi = E('div', { 'style': 'margin-top:6px' });
-		var statRes = E('div', { 'class': 'rynet-stat-val' }, '—');
-		var statResSub = E('div', { 'class': 'rynet-stat-sub' }, '—');
+		var statRes = E('div', { 'class': 'rn-metric-val' }, '-');
+		var statResSub = E('div', { 'class': 'rn-metric-sub' }, '-');
 		var decBody = E('tbody', {});
-		var pingBadge = E('span', { 'class': 'rynet-badge rynet-badge-muted' }, '—');
+		var pingBadge = E('span', { 'class': 'rn-pill rn-pill-muted', 'style': 'display:none' }, '');
 		var aiBar = E('span', { 'class': 'rynet-ai-bar' });
 		var lastActiveAiKey = '';
 		var selAiTimer = null;
@@ -66,9 +66,9 @@ return view.extend({
 			updateAiSlot(aiBar, subId, srv, force);
 		}
 
-		var srvSelect = E('select', { 'class': 'cbi-input-select', 'style': 'min-width:240px;flex:1' });
+		var srvSelect = E('select', { 'class': 'rn-select', 'style': 'min-width:240px;max-width:420px;flex:1 1 240px' });
 		if (servers.length === 0) {
-			srvSelect.appendChild(E('option', { 'value': '' }, 'Нет серверов — добавьте подписку'));
+			srvSelect.appendChild(E('option', { 'value': '' }, 'Нет серверов (добавьте подписку)'));
 		} else {
 			var bySub = {};
 			var subOrder = [];
@@ -84,13 +84,13 @@ return view.extend({
 			var curSub = st.active_sub || srvData.active_sub || '';
 			var curSrv = st.active_server || srvData.active_server || '';
 
-			var autoGroup = E('optgroup', { 'label': '⚡ Автовыбор (балансер по пингу)' });
-			var optAll = E('option', { 'value': '__auto_all__::__auto__' }, '⚡ Автовыбор — лучший из всех подписок');
+			var autoGroup = E('optgroup', { 'label': 'Автовыбор (балансер по пингу)' });
+			var optAll = E('option', { 'value': '__auto_all__::__auto__' }, 'Автовыбор: лучший из всех подписок');
 			if (curSub === '__auto_all__' && curSrv === '__auto__') optAll.selected = true;
 			autoGroup.appendChild(optAll);
 			subOrder.forEach(function(g) {
 				if (g.items.length >= 2) {
-					var optSub = E('option', { 'value': g.id + '::__auto__' }, '⚡ Автовыбор — ' + g.name);
+					var optSub = E('option', { 'value': g.id + '::__auto__' }, 'Автовыбор: ' + g.name);
 					if (curSub === g.id && curSrv === '__auto__') optSub.selected = true;
 					autoGroup.appendChild(optSub);
 				}
@@ -115,16 +115,21 @@ return view.extend({
 			return (s && s.scope) || 'selective';
 		}
 
-		var scopeSelect = E('select', { 'class': 'cbi-input-select' }, [
+		var scopeSelect = E('select', { 'class': 'rn-select', 'style': 'min-width:240px;max-width:360px' }, [
 			E('option', { 'value': 'selective', 'selected': modeKey(st) === 'selective' ? '' : null }, 'Выборочный (Подсети + SNI)'),
-			E('option', { 'value': 'smart_ru', 'selected': modeKey(st) === 'smart_ru' ? '' : null }, 'Зарубежка → VPN, Россия → напрямую'),
+			E('option', { 'value': 'smart_ru', 'selected': modeKey(st) === 'smart_ru' ? '' : null }, 'Зарубежка в VPN, Россия напрямую'),
 			E('option', { 'value': 'devices_only', 'selected': modeKey(st) === 'devices_only' ? '' : null }, 'Только выбранные устройства'),
 			E('option', { 'value': 'all_lan', 'selected': modeKey(st) === 'all_lan' ? '' : null }, 'Весь LAN-трафик (Подписка / Global)')
 		]);
-		var routerChk = E('input', { 'type': 'checkbox', 'checked': st.include_router ? '' : null });
+		var routerSw = api.makeSwitch(!!st.include_router);
+
+		var btnStart = E('button', { 'type': 'button', 'class': 'rn-btn rn-btn-primary', 'click': function() { doAction('start'); } }, 'Запустить');
+		var btnRestart = E('button', { 'type': 'button', 'class': 'rn-btn', 'click': function() { doAction('restart'); } }, 'Перезапустить');
+		var btnStop = E('button', { 'type': 'button', 'class': 'rn-btn rn-btn-danger', 'click': function() { doAction('stop'); } }, 'Остановить');
 
 		var btnReselect = E('button', {
-			'class': 'btn cbi-button-action',
+			'type': 'button',
+			'class': 'rn-btn',
 			'style': 'display:none',
 			'click': function() {
 				btnReselect.disabled = true;
@@ -149,61 +154,65 @@ return view.extend({
 		function renderDecisions(list) {
 			decBody.innerHTML = '';
 			if (!list || list.length === 0) {
-				decBody.appendChild(E('tr', {}, E('td', { 'colspan': '5', 'class': 'rynet-note' }, 'Пока нет перехваченных подключений.')));
+				decBody.appendChild(E('tr', {}, E('td', { 'colspan': '5', 'class': 'rn-note' }, 'Пока нет перехваченных подключений.')));
 				return;
 			}
 			list.slice(0, 15).forEach(function(d) {
-				var cls = d.action === 'proxy' ? 'rynet-badge-proxy' : (d.action === 'block' ? 'rynet-badge-block' : 'rynet-badge-direct');
-				var routeLabel = (d.action || '').toUpperCase();
+				var cls = d.action === 'proxy' ? 'rn-pill-accent' : (d.action === 'block' ? 'rn-pill-err' : 'rn-pill-ok');
+				var routeLabel = d.action === 'proxy' ? 'Proxy' : (d.action === 'block' ? 'Block' : 'Direct');
 				if (d.action === 'proxy' && d.via && d.via !== 'proxy' && d.via.indexOf('proxy-') !== 0) {
-					routeLabel = '→ ' + d.via;
+					routeLabel = d.via;
 				}
 				decBody.appendChild(E('tr', {}, [
-					E('td', { 'class': 'rynet-mono' }, api.fmtTime(d.ts)),
-					E('td', { 'class': 'rynet-mono' }, d.src || 'router'),
-					E('td', { 'class': 'rynet-mono' }, d.domain ? (d.domain + ' (' + d.dst + ')') : d.dst),
-					E('td', {}, E('span', { 'class': 'rynet-badge rynet-badge-muted' }, (d.protocol || d.network || '').toUpperCase())),
-					E('td', {}, E('span', { 'class': 'rynet-badge ' + cls }, routeLabel))
+					E('td', { 'class': 'rn-mono' }, api.fmtTime(d.ts)),
+					E('td', { 'class': 'rn-mono' }, d.src || 'router'),
+					E('td', { 'class': 'rn-mono' }, d.domain ? (d.domain + ' (' + d.dst + ')') : d.dst),
+					E('td', { 'class': 'rn-note' }, (d.protocol || d.network || '-').toUpperCase()),
+					E('td', {}, E('span', { 'class': 'rn-pill ' + cls }, routeLabel))
 				]));
 			});
 		}
 
 		function applyStatus(s) {
 			st = s || {};
-			dotEl.className = 'rynet-dot ' + (st.running ? (st.nft_active ? 'is-on' : 'is-warn') : '');
+			dotEl.className = 'rn-dot ' + (st.running ? (st.nft_active ? 'is-on' : 'is-warn') : '');
 			titleEl.textContent = st.running ? 'ryNet активен' : 'ryNet остановлен';
+			btnStart.style.display = st.running ? 'none' : '';
+			btnRestart.style.display = st.running ? '' : 'none';
+			btnStop.style.display = st.running ? '' : 'none';
+
 			var srvLabelShort = st.auto_mode
-				? (st.resolved_server ? ('⚡ Авто: ' + st.resolved_server) : '⚡ Автовыбор')
+				? (st.resolved_server ? ('Авто: ' + st.resolved_server) : 'Автовыбор')
 				: (st.active_server || '');
 			var extra = [];
-			if (st.split_rules_count > 0) extra.push('Правил серверов: ' + st.split_rules_count);
-			if (st.chain_server) extra.push('Цепочка: ' + st.chain_server);
-			if (st.plugins_count > 0) extra.push('Плагинов: ' + st.plugins_count);
+			if (st.split_rules_count > 0) extra.push('Правил:\u00A0' + st.split_rules_count);
+			if (st.chain_server) extra.push('Цепочка:\u00A0' + st.chain_server);
+			if (st.plugins_count > 0) extra.push('Плагинов:\u00A0' + st.plugins_count);
 			subEl.textContent = st.running
-				? (api.scopeLabel(st.scope, st.routing_mode) + ' · ' + (st.include_router ? 'Роутер + LAN' : 'Только LAN (роутер мимо VPN)') + (st.nft_active ? ' · TPROXY OK' : ' · nftables не активен') + (extra.length ? (' · ' + extra.join(' · ')) : ''))
-				: (srvLabelShort ? ('Выбран: ' + srvLabelShort) : 'Выберите сервер во вкладке «Подписки и серверы»');
+				? (api.scopeLabel(st.scope, st.routing_mode) + ' · ' + (st.include_router ? 'Роутер и LAN' : 'Только LAN') + (st.nft_active ? ' · TPROXY активен' : ' · nftables не активен') + (extra.length ? (' · ' + extra.join(' · ')) : ''))
+				: (srvLabelShort ? ('Выбран сервер: ' + srvLabelShort) : 'Выберите сервер во вкладке «Подписки и серверы»');
 
 			statTraffic.textContent = '↓ ' + api.fmtBytes(st.down_bytes) + '  ↑ ' + api.fmtBytes(st.up_bytes);
-			statSpeed.textContent = 'Скорость: ↓ ' + api.fmtSpeed(st.down_bps) + ' · ↑ ' + api.fmtSpeed(st.up_bps);
+			statSpeed.textContent = '↓ ' + api.fmtSpeed(st.down_bps) + ' · ↑ ' + api.fmtSpeed(st.up_bps);
 
 			statFlows.textContent = (st.tcp_active || 0) + ' TCP / ' + (st.udp_active || 0) + ' UDP';
-			statFlowsSub.textContent = 'Всего TCP: ' + (st.tcp_total || 0) + ' · Proxy OK: ' + (st.proxy_ok || 0) + ' / Ошибок: ' + (st.proxy_fail || 0);
+			statFlowsSub.textContent = 'Всего TCP: ' + (st.tcp_total || 0) + ' · OK: ' + (st.proxy_ok || 0) + ' / Ошибок: ' + (st.proxy_fail || 0);
 
 			if (st.auto_mode) {
 				statSrv.textContent = st.resolved_server
-					? ('⚡ ' + st.resolved_server)
-					: (st.auto_checking ? '⚡ Подбор сервера…' : '⚡ Автовыбор');
+					? ('Авто: ' + st.resolved_server)
+					: (st.auto_checking ? 'Подбор сервера…' : 'Автовыбор');
 				var parts = [];
 				if (st.protocol) parts.push(st.protocol);
 				if (st.resolved_ms != null) parts.push(st.resolved_ms + ' мс');
 				if (st.auto_total > 0) parts.push((st.auto_alive || 0) + '/' + st.auto_total + ' живых');
 				if (st.active_sub === '__auto_all__' && st.resolved_sub_name) parts.push(st.resolved_sub_name);
 				if (st.running) parts.push('Аптайм ' + api.fmtUptime(st.uptime_secs));
-				statSrvSub.textContent = parts.join(' · ') || 'Автобалансер по пингу';
+				statSrvSub.textContent = parts.join(' · ') || 'Автобалансер по задержке';
 				btnReselect.style.display = st.running ? '' : 'none';
 			} else {
 				statSrv.textContent = st.active_server || 'Не выбран';
-				statSrvSub.textContent = (st.protocol || '—') + (st.running ? (' · Аптайм ' + api.fmtUptime(st.uptime_secs)) : '');
+				statSrvSub.textContent = (st.protocol || '-') + (st.running ? (' · Аптайм ' + api.fmtUptime(st.uptime_secs)) : '');
 				btnReselect.style.display = 'none';
 			}
 
@@ -218,16 +227,12 @@ return view.extend({
 
 			var ovAvail = st.storage ? Math.round((st.storage.overlay_avail_kb || 0) / 1024 * 10) / 10 : 0;
 			var tmpAvail = st.storage ? Math.round((st.storage.tmp_avail_kb || 0) / 1024) : 0;
-			var ramMb = st.rss_kb ? (st.rss_kb / 1024).toFixed(1) + ' МБ RAM' : 'Остановлен';
-			statRes.textContent = ramMb;
-			statResSub.textContent = 'Flash /overlay свободно: ' + ovAvail + ' МБ · /tmp: ' + tmpAvail + ' МБ';
+			statRes.textContent = st.rss_kb ? (st.rss_kb / 1024).toFixed(1) + ' МБ RAM' : 'Остановлен';
+			statResSub.textContent = 'Flash /overlay: ' + ovAvail + ' МБ · /tmp: ' + tmpAvail + ' МБ';
 
 			scopeSelect.value = modeKey(st);
-			routerChk.checked = !!st.include_router;
+			routerSw.chk.checked = !!st.include_router;
 		}
-
-		applyStatus(st);
-		renderDecisions(decData.decisions || []);
 
 		function doAction(action) {
 			ui.showModal('ryNet', [E('p', { 'class': 'spinning' }, 'Выполняется команда «' + action + '»…')]);
@@ -243,18 +248,20 @@ return view.extend({
 			});
 		}
 
-		var btnStart = E('button', { 'class': 'btn cbi-button-action', 'click': function() { doAction('start'); } }, 'Запустить');
-		var btnRestart = E('button', { 'class': 'btn cbi-button-neutral', 'click': function() { doAction('restart'); } }, 'Перезапустить');
-		var btnStop = E('button', { 'class': 'btn cbi-button-negative', 'click': function() { doAction('stop'); } }, 'Остановить');
+		applyStatus(st);
+		renderDecisions(decData.decisions || []);
 
 		var btnSwitchSrv = E('button', {
-			'class': 'btn cbi-button-apply',
+			'type': 'button',
+			'class': 'rn-btn rn-btn-primary',
 			'click': function() {
 				var v = srvSelect.value;
 				if (!v || v.indexOf('::') === -1) return;
 				var idx = v.indexOf('::');
 				var subId = v.slice(0, idx), srv = v.slice(idx + 2);
+				btnSwitchSrv.disabled = true;
 				api.selectServer(subId, srv).then(function(res) {
+					btnSwitchSrv.disabled = false;
 					if (res && res.error) {
 						ui.addNotification(null, E('p', res.error), 'danger');
 					} else {
@@ -264,12 +271,16 @@ return view.extend({
 						ui.addNotification(null, E('p', msg), 'info');
 					}
 					return api.status().then(applyStatus);
+				}).catch(function(e) {
+					btnSwitchSrv.disabled = false;
+					ui.addNotification(null, E('p', '' + e), 'danger');
 				});
 			}
-		}, 'Применить сервер');
+		}, 'Применить');
 
 		var btnPingSrv = E('button', {
-			'class': 'btn cbi-button-neutral',
+			'type': 'button',
+			'class': 'rn-btn',
 			'click': function() {
 				var v = srvSelect.value;
 				if (!v || v.indexOf('::') === -1) return;
@@ -280,20 +291,21 @@ return view.extend({
 						subId = st.resolved_sub;
 						srv = st.resolved_server;
 					} else {
-						ui.addNotification(null, E('p', 'Для автовыбора нажмите «Применить сервер», затем «Найти лучший».'), 'info');
+						ui.addNotification(null, E('p', 'Для автовыбора нажмите «Применить», затем «Найти лучший».'), 'info');
 						return;
 					}
 				}
-				pingBadge.className = 'rynet-badge rynet-badge-muted';
+				pingBadge.style.display = '';
+				pingBadge.className = 'rn-pill rn-pill-muted';
 				pingBadge.textContent = 'пинг…';
 				api.pingServers(subId, srv, 'proxy').then(function(res) {
 					var item = res && res.results ? res.results[srv] : null;
 					if (item && item.ms !== undefined) {
-						pingBadge.className = 'rynet-badge ' + (item.ms < 180 ? 'rynet-badge-direct' : 'rynet-badge-warn');
+						pingBadge.className = 'rn-pill ' + (item.ms < 180 ? 'rn-pill-ok' : 'rn-pill-warn');
 						pingBadge.textContent = item.ms + ' мс';
 					} else {
-						pingBadge.className = 'rynet-badge rynet-badge-block';
-						pingBadge.textContent = (item && item.error) ? item.error : 'ошибка';
+						pingBadge.className = 'rn-pill rn-pill-err';
+						pingBadge.textContent = (item && item.error) ? item.error : 'таймаут';
 					}
 				});
 			}
@@ -305,7 +317,8 @@ return view.extend({
 		});
 
 		var btnApplyQuick = E('button', {
-			'class': 'btn cbi-button-apply',
+			'type': 'button',
+			'class': 'rn-btn',
 			'click': function() {
 				var sel = scopeSelect.value;
 				var saveScope = (sel === 'smart_ru') ? 'all_lan' : sel;
@@ -313,9 +326,9 @@ return view.extend({
 				btnApplyQuick.disabled = true;
 				btnApplyQuick.textContent = (sel === 'smart_ru') ? 'Загрузка RU-баз…' : 'Применение…';
 				api.saveRouting(
-					saveScope, saveMode, routerChk.checked ? '1' : '0',
-					undefined, undefined, undefined, undefined, undefined,
-					undefined, undefined, undefined, undefined, undefined, undefined, undefined
+					saveScope, saveMode, routerSw.chk.checked ? '1' : '0',
+					undefined, undefined, undefined, undefined, undefined, undefined,
+					undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined
 				).then(function(res) {
 					btnApplyQuick.disabled = false;
 					btnApplyQuick.textContent = 'Применить режим';
@@ -337,65 +350,86 @@ return view.extend({
 			});
 		}, 3);
 
-		return E('div', { 'class': 'rynet-wrap' }, [
-			E('div', { 'class': 'rynet-header' }, [
-				E('div', { 'class': 'rynet-status-left' }, [
+		return E('div', { 'class': 'rn-page' }, [
+			E('header', { 'class': 'rn-topbar' }, [
+				E('div', { 'class': 'rn-topbar-left' }, [
 					dotEl,
-					E('div', {}, [titleEl, subEl])
+					E('div', { 'class': 'rn-topbar-stack' }, [titleEl, subEl])
 				]),
-				E('div', { 'class': 'rynet-actions' }, [btnStart, btnRestart, btnStop])
+				E('div', { 'class': 'rn-actions' }, [btnStart, btnRestart, btnStop])
 			]),
-			E('div', { 'class': 'rynet-grid' }, [
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Трафик'),
+			E('div', { 'class': 'rn-metrics' }, [
+				E('div', { 'class': 'rn-metric' }, [
+					E('div', { 'class': 'rn-metric-label' }, 'Трафик'),
 					statTraffic,
 					statSpeed
 				]),
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Подключения'),
+				E('div', { 'class': 'rn-metric' }, [
+					E('div', { 'class': 'rn-metric-label' }, 'Подключения'),
 					statFlows,
 					statFlowsSub
 				]),
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Активный сервер'),
+				E('div', { 'class': 'rn-metric' }, [
+					E('div', { 'class': 'rn-metric-label' }, 'Активный сервер'),
 					statSrv,
 					statSrvSub,
 					statSrvAi
 				]),
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Память и Flash'),
+				E('div', { 'class': 'rn-metric' }, [
+					E('div', { 'class': 'rn-metric-label' }, 'Память и Flash'),
 					statRes,
 					statResSub
 				])
 			]),
-			E('div', { 'class': 'rynet-card' }, [
-				E('div', { 'class': 'rynet-card-title' }, 'Быстрое управление'),
-				E('div', { 'class': 'rynet-row' }, [
-					srvSelect,
-					pingBadge,
-					btnPingSrv,
-					btnSwitchSrv,
-					btnReselect,
-					aiBar
+			E('section', { 'class': 'rn-sec' }, [
+				E('div', { 'class': 'rn-sec-head' }, [
+					E('h2', { 'class': 'rn-h2' }, 'Быстрое управление')
 				]),
-				E('div', { 'class': 'rynet-row' }, [
-					E('span', { 'class': 'rynet-note' }, 'Охват:'),
-					scopeSelect,
-					E('label', { 'class': 'rynet-switch' }, [routerChk, 'Включить для трафика самого роутера (OUTPUT)']),
-					btnApplyQuick
+				E('div', { 'class': 'rn-list' }, [
+					E('div', { 'class': 'rn-row' }, [
+						E('div', { 'class': 'rn-row-info' }, [
+							E('div', { 'class': 'rn-row-label' }, 'Выбор сервера'),
+							E('div', { 'class': 'rn-row-desc' }, 'Переключение активного узла или режима автобалансировки без обрыва прямых соединений')
+						]),
+						E('div', { 'class': 'rn-row-ctrl', 'style': 'flex:1 1 360px;justify-content:flex-end' }, [
+							srvSelect,
+							pingBadge,
+							btnPingSrv,
+							btnReselect,
+							btnSwitchSrv,
+							aiBar
+						])
+					]),
+					E('div', { 'class': 'rn-row' }, [
+						E('div', { 'class': 'rn-row-info' }, [
+							E('div', { 'class': 'rn-row-label' }, 'Режим охвата трафика'),
+							E('div', { 'class': 'rn-row-desc' }, 'Определяет, какие устройства и направления проходят через ryNet')
+						]),
+						E('div', { 'class': 'rn-row-ctrl', 'style': 'flex:1 1 360px;justify-content:flex-end' }, [
+							scopeSelect,
+							btnApplyQuick
+						])
+					]),
+					E('div', { 'class': 'rn-row' }, [
+						E('div', { 'class': 'rn-row-info' }, [
+							E('div', { 'class': 'rn-row-label' }, 'Трафик самого роутера (OUTPUT)'),
+							E('div', { 'class': 'rn-row-desc' }, 'По умолчанию выключено, чтобы системные сервисы и обновления OpenWrt шли напрямую')
+						]),
+						E('div', { 'class': 'rn-row-ctrl' }, [routerSw.el])
+					])
 				])
 			]),
-			E('div', { 'class': 'rynet-card' }, [
-				E('div', { 'class': 'rynet-card-title' }, [
-					E('span', {}, 'Последние решения маршрутизации (SNI / IP)'),
-					E('span', { 'class': 'rynet-note' }, 'автообновление 3с')
+			E('section', { 'class': 'rn-sec' }, [
+				E('div', { 'class': 'rn-sec-head' }, [
+					E('h2', { 'class': 'rn-h2' }, 'Последние решения маршрутизации'),
+					E('span', { 'class': 'rn-note' }, 'Автообновление каждые 3 с')
 				]),
-				E('div', { 'class': 'rynet-table-wrap' }, [
-					E('table', { 'class': 'rynet-table' }, [
+				E('div', { 'class': 'rn-table-wrap' }, [
+					E('table', { 'class': 'rn-table' }, [
 						E('thead', {}, E('tr', {}, [
 							E('th', {}, 'Время'),
 							E('th', {}, 'Устройство'),
-							E('th', {}, 'SNI / Назначение'),
+							E('th', {}, 'SNI и назначение'),
 							E('th', {}, 'Протокол'),
 							E('th', {}, 'Маршрут')
 						])),

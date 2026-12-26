@@ -16,8 +16,12 @@ return view.extend({
 		var devices = (data[0] && data[0].devices) ? data[0].devices.slice() : [];
 		var servers = (data[1] && data[1].servers) ? data[1].servers : [];
 		var tbody = E('tbody', {});
-		var searchIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'Фильтр по имени, IP, MAC…', 'style': 'max-width:260px' });
-		var statsEl = E('span', { 'class': 'rynet-note' }, '');
+		var searchIn = E('input', { 'type': 'text', 'class': 'rn-input rn-input-sm', 'placeholder': 'Поиск по имени, IP или MAC…', 'style': 'max-width:260px' });
+		var statsEl = E('div', { 'class': 'rn-topbar-sub' }, '');
+		var dirtyEl = E('span', { 'class': 'rn-dirty' }, 'Есть несохранённые изменения');
+
+		function markDirty() { dirtyEl.className = 'rn-dirty is-visible'; }
+		function clearDirty() { dirtyEl.className = 'rn-dirty'; }
 
 		function updateStats() {
 			var cProxy = 0, cSrv = 0, cSel = 0, cDir = 0;
@@ -31,19 +35,20 @@ return view.extend({
 				+ ' · Основной VPN: ' + cProxy
 				+ (cSrv ? (' · Свой сервер: ' + cSrv) : '')
 				+ ' · По правилам: ' + cSel
-				+ ' · Обход (напрямую): ' + cDir;
+				+ ' · Напрямую: ' + cDir;
 		}
 
 		function makeServerPicker(curSub, curSrv, onChange) {
 			var curVal = curSub ? (curSub + '::' + curSrv) : '';
-			var sel = E('select', { 'class': 'cbi-input-select', 'style': 'margin-top:6px;max-width:260px' },
-				api.buildServerOptions(servers, curVal, '— Выберите сервер —')
+			var sel = E('select', { 'class': 'rn-select rn-select-sm', 'style': 'max-width:310px' },
+				api.buildServerOptions(servers, curVal, 'Выберите сервер')
 			);
 			sel.addEventListener('change', function() {
 				var v = sel.value || '';
 				var sep = v.indexOf('::');
 				if (sep !== -1) onChange(v.slice(0, sep), v.slice(sep + 2));
 				else onChange('', '');
+				markDirty();
 			});
 			return sel;
 		}
@@ -66,12 +71,12 @@ return view.extend({
 			});
 
 			if (visible.length === 0) {
-				tbody.appendChild(E('tr', {}, E('td', { 'colspan': '5', 'class': 'rynet-note' }, 'Устройства не найдены.')));
+				tbody.appendChild(E('tr', {}, E('td', { 'colspan': '5', 'class': 'rn-note' }, 'Устройства не найдены.')));
 				return;
 			}
 
 			visible.forEach(function(d) {
-				var sel = E('select', { 'class': 'cbi-input-select' }, [
+				var sel = E('select', { 'class': 'rn-select rn-select-sm', 'style': 'max-width:310px' }, [
 					E('option', { 'value': 'default', 'selected': d.policy === 'default' ? '' : null }, 'По умолчанию (общий режим)'),
 					E('option', { 'value': 'proxy_all', 'selected': d.policy === 'proxy_all' ? '' : null }, 'Весь трафик через основной VPN'),
 					E('option', { 'value': 'server', 'selected': d.policy === 'server' ? '' : null }, 'Весь трафик через свой сервер…'),
@@ -82,22 +87,28 @@ return view.extend({
 					d.target_sub = subId;
 					d.target_server = srvName;
 				});
-				srvSel.style.display = (d.policy === 'server') ? 'block' : 'none';
+				var srvRow = E('div', { 'style': 'margin-top:6px;' + (d.policy === 'server' ? '' : 'display:none') }, [srvSel]);
 
 				sel.addEventListener('change', function() {
 					d.policy = sel.value;
-					srvSel.style.display = (d.policy === 'server') ? 'block' : 'none';
+					srvRow.style.display = (d.policy === 'server') ? '' : 'none';
 					updateStats();
+					markDirty();
 				});
 
-				var statusDot = E('span', { 'class': 'rynet-dot ' + (d.online ? 'is-on' : ''), 'style': 'width:8px;height:8px;display:inline-block;margin-right:6px' });
+				var statusDot = E('span', {
+					'class': 'rn-dot rn-dot-sm ' + (d.online ? 'is-on' : ''),
+					'title': d.online ? 'В сети' : 'Не в сети'
+				});
 				var actions = [];
 				if (d.custom) {
 					actions.push(E('button', {
-						'class': 'btn cbi-button-negative',
+						'type': 'button',
+						'class': 'rn-btn rn-btn-sm rn-btn-danger',
 						'click': function() {
 							var idx = devices.indexOf(d);
 							if (idx !== -1) devices.splice(idx, 1);
+							markDirty();
 							renderTable();
 						}
 					}, 'Удалить'));
@@ -105,35 +116,43 @@ return view.extend({
 
 				tbody.appendChild(E('tr', { 'class': d.policy !== 'default' ? 'is-active' : '' }, [
 					E('td', {}, [statusDot, E('strong', {}, d.name || d.ip || d.mac)]),
-					E('td', { 'class': 'rynet-mono' }, d.ip || '—'),
-					E('td', { 'class': 'rynet-mono' }, d.mac || '—'),
-					E('td', {}, [sel, srvSel]),
+					E('td', { 'class': 'rn-mono' }, d.ip || '-'),
+					E('td', { 'class': 'rn-mono' }, d.mac || '-'),
+					E('td', {}, [sel, srvRow]),
 					E('td', {}, actions)
 				]));
 			});
 		}
 
 		// Manual add device / CIDR form
-		var addName = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'Например: ТВ гостиная / Гостевая сеть' });
-		var addMac = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'AA:BB:CC:DD:EE:FF (опц.)' });
-		var addIp = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '192.168.1.50 или 192.168.2.0/24' });
-		var addPol = E('select', { 'class': 'cbi-input-select' }, [
+		var addName = E('input', { 'type': 'text', 'class': 'rn-input', 'placeholder': 'ТВ гостиная или Гостевая сеть' });
+		var addMac = E('input', { 'type': 'text', 'class': 'rn-input rn-input-mono', 'placeholder': 'AA:BB:CC:DD:EE:FF (опц.)' });
+		var addIp = E('input', { 'type': 'text', 'class': 'rn-input rn-input-mono', 'placeholder': '192.168.1.50 или 192.168.2.0/24' });
+		var addPol = E('select', { 'class': 'rn-select' }, [
 			E('option', { 'value': 'proxy_all' }, 'Весь трафик через основной VPN'),
 			E('option', { 'value': 'server' }, 'Весь трафик через свой сервер…'),
 			E('option', { 'value': 'selective' }, 'Только по правилам (Подсети/SNI)'),
 			E('option', { 'value': 'direct' }, 'Всегда напрямую (Обход)')
 		]);
 		var addTarget = { sub: '', srv: '' };
-		var addSrvWrap = E('div', { 'class': 'rynet-field', 'style': 'display:none' }, [
-			E('label', {}, 'Сервер для устройства'),
-			makeServerPicker('', '', function(s, p) { addTarget.sub = s; addTarget.srv = p; })
+		var addSrvSel = E('select', { 'class': 'rn-select' }, api.buildServerOptions(servers, '', 'Выберите сервер'));
+		addSrvSel.addEventListener('change', function() {
+			var v = addSrvSel.value || '';
+			var sep = v.indexOf('::');
+			addTarget.sub = sep !== -1 ? v.slice(0, sep) : '';
+			addTarget.srv = sep !== -1 ? v.slice(sep + 2) : '';
+		});
+		var addSrvWrap = E('div', { 'class': 'rn-field', 'style': 'display:none' }, [
+			E('label', { 'class': 'rn-field-label' }, 'Сервер для устройства'),
+			addSrvSel
 		]);
 		addPol.addEventListener('change', function() {
 			addSrvWrap.style.display = (addPol.value === 'server') ? '' : 'none';
 		});
 
 		var btnAdd = E('button', {
-			'class': 'btn cbi-button-add',
+			'type': 'button',
+			'class': 'rn-btn',
 			'click': function() {
 				var mac = addMac.value.trim().toLowerCase();
 				var ip = addIp.value.trim();
@@ -158,22 +177,26 @@ return view.extend({
 				addName.value = '';
 				addMac.value = '';
 				addIp.value = '';
+				markDirty();
 				renderTable();
 			}
-		}, 'Добавить');
+		}, '+ Добавить');
 
 		var btnRefresh = E('button', {
-			'class': 'btn cbi-button-neutral',
+			'type': 'button',
+			'class': 'rn-btn',
 			'click': function() {
 				api.listDevices().then(function(r) {
 					devices = (r && r.devices) ? r.devices.slice() : [];
+					clearDirty();
 					renderTable();
 				});
 			}
 		}, 'Обновить список');
 
 		var btnSave = E('button', {
-			'class': 'btn cbi-button-apply',
+			'type': 'button',
+			'class': 'rn-btn rn-btn-primary',
 			'click': function() {
 				for (var i = 0; i < devices.length; i++) {
 					if (devices[i].policy === 'server' && (!devices[i].target_sub || !devices[i].target_server)) {
@@ -182,7 +205,7 @@ return view.extend({
 					}
 				}
 				btnSave.disabled = true;
-				btnSave.textContent = 'Применение…';
+				btnSave.textContent = 'Сохранение…';
 				var payload = devices.filter(function(d) { return d.policy !== 'default'; }).map(function(d) {
 					return {
 						name: d.name || '',
@@ -196,8 +219,12 @@ return view.extend({
 				api.saveDevices(payload).then(function(r) {
 					btnSave.disabled = false;
 					btnSave.textContent = 'Сохранить и применить';
-					if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
-					else ui.addNotification(null, E('p', 'Политики устройств сохранены и применены'), 'info');
+					if (r && r.error) {
+						ui.addNotification(null, E('p', r.error), 'danger');
+					} else {
+						clearDirty();
+						ui.addNotification(null, E('p', 'Политики устройств сохранены и применены'), 'info');
+					}
 				}).catch(function(e) {
 					btnSave.disabled = false;
 					btnSave.textContent = 'Сохранить и применить';
@@ -209,16 +236,29 @@ return view.extend({
 		searchIn.addEventListener('input', renderTable);
 		renderTable();
 
-		return E('div', { 'class': 'rynet-wrap' }, [
-			E('div', { 'class': 'rynet-card' }, [
-				E('div', { 'class': 'rynet-card-title' }, [
-					E('span', {}, 'Устройства в локальной сети (DHCP / ARP)'),
-					E('div', { 'class': 'rynet-actions' }, [searchIn, btnRefresh])
+		return E('div', { 'class': 'rn-page' }, [
+			E('header', { 'class': 'rn-topbar' }, [
+				E('div', { 'class': 'rn-topbar-left' }, [
+					E('div', { 'class': 'rn-topbar-stack' }, [
+						E('div', { 'style': 'display:flex;align-items:baseline;gap:12px;flex-wrap:wrap' }, [
+							E('h1', { 'class': 'rn-h1' }, 'Устройства сети'),
+							dirtyEl
+						]),
+						statsEl
+					])
 				]),
-				E('div', { 'class': 'rynet-row' }, [statsEl]),
-				E('div', { 'class': 'rynet-note', 'style': 'margin-bottom:10px' }, 'Устройства привязываются по MAC-адресу — политика и привязка к конкретному серверу сохраняются даже при смене IP по DHCP. Устройства в режиме «Всегда напрямую» полностью минуют ryNet и сохраняют аппаратный HWNAT.'),
-				E('div', { 'class': 'rynet-table-wrap' }, [
-					E('table', { 'class': 'rynet-table' }, [
+				E('div', { 'class': 'rn-actions' }, [btnRefresh, btnSave])
+			]),
+			E('section', { 'class': 'rn-sec' }, [
+				E('div', { 'class': 'rn-sec-head' }, [
+					E('div', {}, [
+						E('h2', { 'class': 'rn-h2' }, 'Клиенты LAN (DHCP и ARP)'),
+						E('p', { 'class': 'rn-sec-desc' }, 'Политика привязывается к MAC-адресу и сохраняется при смене IP по DHCP. Устройства в режиме «Всегда напрямую» полностью минуют ryNet и сохраняют аппаратный HWNAT.')
+					]),
+					searchIn
+				]),
+				E('div', { 'class': 'rn-table-wrap' }, [
+					E('table', { 'class': 'rn-table' }, [
 						E('thead', {}, E('tr', {}, [
 							E('th', {}, 'Устройство'),
 							E('th', {}, 'IP-адрес'),
@@ -230,18 +270,19 @@ return view.extend({
 					])
 				])
 			]),
-			E('div', { 'class': 'rynet-card' }, [
-				E('div', { 'class': 'rynet-card-title' }, 'Добавить устройство или подсеть вручную'),
-				E('div', { 'class': 'rynet-row' }, [
-					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Имя'), addName]),
-					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'MAC-адрес'), addMac]),
-					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'IP или CIDR'), addIp]),
-					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Политика'), addPol]),
+			E('section', { 'class': 'rn-sec rn-sec-tinted' }, [
+				E('div', { 'class': 'rn-sec-head' }, [
+					E('h2', { 'class': 'rn-h2' }, 'Добавить устройство или подсеть вручную')
+				]),
+				E('div', { 'class': 'rn-form-grid' }, [
+					E('div', { 'class': 'rn-field' }, [E('label', { 'class': 'rn-field-label' }, 'Имя'), addName]),
+					E('div', { 'class': 'rn-field' }, [E('label', { 'class': 'rn-field-label' }, 'MAC-адрес'), addMac]),
+					E('div', { 'class': 'rn-field' }, [E('label', { 'class': 'rn-field-label' }, 'IP или CIDR'), addIp]),
+					E('div', { 'class': 'rn-field' }, [E('label', { 'class': 'rn-field-label' }, 'Политика'), addPol]),
 					addSrvWrap,
-					E('div', { 'style': 'align-self:flex-end' }, btnAdd)
+					E('div', { 'class': 'rn-field' }, [btnAdd])
 				])
-			]),
-			E('div', { 'class': 'rynet-savebar' }, [btnSave])
+			])
 		]);
 	},
 

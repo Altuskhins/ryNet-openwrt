@@ -70,45 +70,68 @@ return view.extend({
 		var remoteSubLists = api.arrayToLines(uci.get('rynet', 'rules', 'remote_subnet_lists'));
 		var sniffExclude = api.arrayToLines(uci.get('rynet', 'rules', 'sniff_exclude'));
 
-		// ── Scope selector cards ──
+		var dirtyEl = E('span', { 'class': 'rn-dirty' }, 'Есть несохранённые изменения');
+		function markDirty() { dirtyEl.className = 'rn-dirty is-visible'; }
+		function clearDirty() { dirtyEl.className = 'rn-dirty'; }
+		function watch(el) {
+			el.addEventListener('input', markDirty);
+			el.addEventListener('change', markDirty);
+			return el;
+		}
+
+		// ── Scope radio cards ──
 		var uiMode = (scope === 'all_lan' && routingMode === 'smart') ? 'smart_ru' : scope;
 		var scopeCards = {};
-		var routingModeWrap = E('div', { 'class': 'rynet-row' });
-		var routingModeSel = E('select', { 'class': 'cbi-input-select' }, [
+		var routingModeSel = watch(E('select', { 'class': 'rn-select', 'style': 'max-width:380px' }, [
 			E('option', { 'value': 'subscription', 'selected': routingMode === 'subscription' ? '' : null }, 'Из подписки (routing / Happ)'),
-			E('option', { 'value': 'global', 'selected': routingMode === 'global' ? '' : null }, 'Глобальный (вообще всё в VPN)'),
+			E('option', { 'value': 'global', 'selected': routingMode === 'global' ? '' : null }, 'Глобальный (весь трафик в VPN)'),
 			E('option', { 'value': 'direct', 'selected': routingMode === 'direct' ? '' : null }, 'По умолчанию напрямую (только свои правила)')
+		]));
+		var routingModePanel = E('div', { 'class': 'rn-subpanel', 'style': 'margin-top:12px' }, [
+			E('div', { 'class': 'rn-field' }, [
+				E('label', { 'class': 'rn-field-label' }, 'Режим движка для «Весь LAN-трафик»'),
+				routingModeSel
+			])
 		]);
-		routingModeWrap.appendChild(E('span', { 'class': 'rynet-note' }, 'Режим движка для «Весь LAN-трафик»:'));
-		routingModeWrap.appendChild(routingModeSel);
 
 		function updateScopeUI() {
 			Object.keys(scopeCards).forEach(function(k) {
 				var active = (k === uiMode);
-				scopeCards[k].el.className = 'rynet-scope-opt' + (active ? ' is-selected' : '');
-				scopeCards[k].badge.textContent = active ? '✓ Выбран' : '';
-				scopeCards[k].badge.style.display = active ? '' : 'none';
+				scopeCards[k].className = 'rn-choice' + (active ? ' is-selected' : '');
+				scopeCards[k].setAttribute('aria-checked', active ? 'true' : 'false');
 			});
-			routingModeWrap.style.display = (uiMode === 'all_lan') ? '' : 'none';
+			routingModePanel.style.display = (uiMode === 'all_lan') ? '' : 'none';
 		}
 
 		function makeScopeCard(id, title, desc) {
-			var badge = E('span', { 'class': 'rynet-badge rynet-badge-proxy', 'style': 'display:none;flex-shrink:0' }, '');
-			var head = E('div', { 'class': 'rynet-scope-head' }, [E('strong', {}, title), badge]);
-			var el = E('div', {
-				'class': 'rynet-scope-opt',
-				'click': function() { uiMode = id; updateScopeUI(); }
-			}, [head, E('span', {}, desc)]);
-			scopeCards[id] = { el: el, badge: badge };
+			var el = E('button', {
+				'type': 'button',
+				'role': 'radio',
+				'class': 'rn-choice',
+				'click': function() {
+					if (uiMode !== id) {
+						uiMode = id;
+						updateScopeUI();
+						markDirty();
+					}
+				}
+			}, [
+				E('div', { 'class': 'rn-choice-head' }, [
+					E('span', { 'class': 'rn-choice-title' }, title),
+					E('span', { 'class': 'rn-choice-radio', 'aria-hidden': 'true' })
+				]),
+				E('span', { 'class': 'rn-choice-desc' }, desc)
+			]);
+			scopeCards[id] = el;
 			return el;
 		}
 
-		// ── Per-Server Split Routing section ──
-		var splitListEl = E('div', { 'class': 'rynet-rule-list' });
+		// ── Per-Server Split Routing ──
+		var splitListEl = E('div', { 'class': 'rn-rule-list' });
 		var splitDirty = false;
 		var btnSaveSplit = E('button', {
 			'type': 'button',
-			'class': 'btn cbi-button-apply',
+			'class': 'rn-btn rn-btn-sm',
 			'style': 'display:none',
 			'click': function() { saveSplitOnly(); }
 		}, 'Применить правила серверов');
@@ -116,6 +139,7 @@ return view.extend({
 		function markSplitDirty() {
 			splitDirty = true;
 			btnSaveSplit.style.display = '';
+			markDirty();
 		}
 
 		function saveSplitOnly() {
@@ -175,12 +199,11 @@ return view.extend({
 				target_server: ''
 			};
 
-			var nameIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.name, 'placeholder': 'Например: ChatGPT → США или Apple TV → Финляндия' });
-			var entriesTa = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:95px' }, draft.entries.join('\n'));
-			var macsIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': draft.macs.join(', '), 'placeholder': 'aa:bb:cc:dd:ee:ff (можно выбрать устройство ниже)' });
-			var devPickWrap = E('div', { 'class': 'rynet-presets' });
-			var srcWrap = E('div', { 'class': 'rynet-field' });
-			var srcSel = E('select', { 'class': 'cbi-input-select' });
+			var nameIn = E('input', { 'type': 'text', 'class': 'rn-input', 'value': draft.name, 'placeholder': 'Например: ChatGPT через США или Apple TV через Финляндию' });
+			var entriesTa = E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:95px' }, draft.entries.join('\n'));
+			var macsIn = E('input', { 'type': 'text', 'class': 'rn-input rn-input-mono', 'value': draft.macs.join(', '), 'placeholder': 'aa:bb:cc:dd:ee:ff (можно выбрать устройство ниже)' });
+			var devPickWrap = E('div', { 'class': 'rn-quickbar' });
+			var srcSel = E('select', { 'class': 'rn-select' });
 
 			srcSel.appendChild(E('option', { 'value': '' }, 'Все устройства в сети'));
 			var curSrc = (draft.src_macs.length > 0) ? ('mac:' + draft.src_macs[0]) : ((draft.src_ips.length > 0) ? ('ip:' + draft.src_ips[0]) : '');
@@ -191,13 +214,15 @@ return view.extend({
 				if (v === curSrc) opt.selected = true;
 				srcSel.appendChild(opt);
 			});
-			srcWrap.appendChild(E('label', {}, 'Ограничить конкретным устройством (опционально)'));
-			srcWrap.appendChild(srcSel);
+			var srcWrap = E('div', { 'class': 'rn-field' }, [
+				E('label', { 'class': 'rn-field-label' }, 'Ограничить конкретным устройством (опционально)'),
+				srcSel
+			]);
 
-			var srvSel = E('select', { 'class': 'cbi-input-select' },
-				api.buildServerOptions(servers, draft.target_sub ? (draft.target_sub + '::' + draft.target_server) : '', '— Выберите сервер —')
+			var srvSel = E('select', { 'class': 'rn-select' },
+				api.buildServerOptions(servers, draft.target_sub ? (draft.target_sub + '::' + draft.target_server) : '', 'Выберите сервер')
 			);
-			var srvAiSlot = E('div', { 'style': 'margin-top:4px;min-height:20px' });
+			var srvAiSlot = E('div', { 'style': 'min-height:20px' });
 			var srvAiTimer = null;
 			function updateModalServerAi(force) {
 				srvAiSlot.innerHTML = '';
@@ -223,58 +248,48 @@ return view.extend({
 				srvAiTimer = window.setTimeout(function() { updateModalServerAi(false); }, 250);
 			});
 			if (draft.target_sub && draft.target_server) updateModalServerAi(false);
-			var srvWrap = E('div', { 'class': 'rynet-field' }, [
-				E('label', {}, 'Целевой VPN-сервер (из любой подписки)'),
+			var srvWrap = E('div', { 'class': 'rn-field' }, [
+				E('label', { 'class': 'rn-field-label' }, 'Целевой VPN-сервер (из любой подписки)'),
 				srvSel,
 				srvAiSlot
 			]);
 
-			var kindBtns = {};
-			var kindBar = E('div', { 'class': 'rynet-seg' }, [
-				['domain', 'Домены / Сайты'],
-				['ip', 'Подсети / IP'],
-				['device', 'Устройство LAN']
-			].map(function(pair) {
-				var b = E('button', {
-					'type': 'button',
-					'class': 'rynet-seg-btn',
-					'click': function() { draft.match_kind = pair[0]; syncModal(); }
-				}, pair[1]);
-				kindBtns[pair[0]] = b;
-				return b;
-			}));
+			var kindSeg = api.makeSegmented([
+				{ value: 'domain', label: 'Домены и сайты' },
+				{ value: 'ip', label: 'Подсети и IP' },
+				{ value: 'device', label: 'Устройство LAN' }
+			], draft.match_kind, function(v) {
+				draft.match_kind = v;
+				syncModal();
+			});
 
-			var actBtns = {};
-			var actBar = E('div', { 'class': 'rynet-seg' }, [
-				['server', 'Конкретный сервер'],
-				['proxy', 'Основной VPN'],
-				['direct', 'Напрямую'],
-				['block', 'Блокировать']
-			].map(function(pair) {
-				var b = E('button', {
-					'type': 'button',
-					'class': 'rynet-seg-btn',
-					'click': function() { draft.action = pair[0]; syncModal(); }
-				}, pair[1]);
-				actBtns[pair[0]] = b;
-				return b;
-			}));
+			var actSeg = api.makeSegmented([
+				{ value: 'server', label: 'Конкретный сервер' },
+				{ value: 'proxy', label: 'Основной VPN' },
+				{ value: 'direct', label: 'Напрямую' },
+				{ value: 'block', label: 'Блокировать' }
+			], draft.action, function(v) {
+				draft.action = v;
+				syncModal();
+			});
 
-			var entriesLbl = E('label', {}, '');
-			var presetChipsWrap = E('div', { 'class': 'rynet-presets' });
-			var macFieldWrap = E('div', { 'class': 'rynet-field' }, [
-				E('label', {}, 'MAC-адреса устройств (через запятую — работают даже при смене IP по DHCP)'),
+			var entriesLbl = E('label', { 'class': 'rn-field-label' }, '');
+			var presetQuickWrap = E('div', { 'class': 'rn-quickbar' });
+			var macFieldWrap = E('div', { 'class': 'rn-field' }, [
+				E('label', { 'class': 'rn-field-label' }, 'MAC-адреса устройств (через запятую, сохраняются при смене IP)'),
 				macsIn,
 				devPickWrap
 			]);
 
 			function renderDeviceChips() {
 				devPickWrap.innerHTML = '';
-				lanDevices.slice(0, 16).forEach(function(d) {
-					var label = (d.name || d.ip || d.mac) + (d.ip ? (' · ' + d.ip) : '');
+				if (lanDevices.length === 0) return;
+				devPickWrap.appendChild(E('span', {}, 'Добавить из сети:'));
+				lanDevices.slice(0, 14).forEach(function(d) {
+					var label = (d.name || d.ip || d.mac) + (d.ip ? (' (' + d.ip + ')') : '');
 					devPickWrap.appendChild(E('button', {
 						'type': 'button',
-						'class': 'rynet-chip',
+						'class': 'rn-quick-link',
 						'click': function() {
 							if (d.mac) {
 								var list = macsIn.value.split(/[,\s]+/).map(function(x) { return x.trim().toLowerCase(); }).filter(Boolean);
@@ -292,24 +307,19 @@ return view.extend({
 			}
 
 			function syncModal() {
-				Object.keys(kindBtns).forEach(function(k) {
-					kindBtns[k].className = 'rynet-seg-btn' + (draft.match_kind === k ? ' is-active' : '');
-				});
-				Object.keys(actBtns).forEach(function(k) {
-					actBtns[k].className = 'rynet-seg-btn' + (draft.action === k ? ' is-active' : '');
-				});
 				srvWrap.style.display = (draft.action === 'server') ? '' : 'none';
 				macFieldWrap.style.display = (draft.match_kind === 'device') ? '' : 'none';
 				srcWrap.style.display = (draft.match_kind === 'device') ? 'none' : '';
-				presetChipsWrap.innerHTML = '';
+				presetQuickWrap.innerHTML = '';
 
 				if (draft.match_kind === 'domain') {
-					entriesLbl.textContent = 'Домены / geosite (по одному в строке: youtube.com, full:, keyword:, geosite:)';
+					entriesLbl.textContent = 'Домены или geosite (по одному в строке: youtube.com, full:, keyword:, geosite:)';
 					entriesTa.placeholder = 'openai.com\nchatgpt.com\nclaude.ai\ngeosite:openai';
+					presetQuickWrap.appendChild(E('span', {}, 'Наборы:'));
 					Object.keys(DOMAIN_PRESETS).forEach(function(pname) {
-						presetChipsWrap.appendChild(E('button', {
+						presetQuickWrap.appendChild(E('button', {
 							'type': 'button',
-							'class': 'rynet-chip',
+							'class': 'rn-quick-link',
 							'click': function() {
 								var cur = api.linesToArray(entriesTa.value);
 								DOMAIN_PRESETS[pname].forEach(function(x) { if (cur.indexOf(x) === -1) cur.push(x); });
@@ -319,12 +329,13 @@ return view.extend({
 						}, '+ ' + pname));
 					});
 				} else if (draft.match_kind === 'ip') {
-					entriesLbl.textContent = 'Подсети CIDR или geoip: (по одной в строке)';
+					entriesLbl.textContent = 'Подсети CIDR или geoip (по одной в строке)';
 					entriesTa.placeholder = '91.108.56.0/22\n149.154.160.0/20\ngeoip:telegram';
+					presetQuickWrap.appendChild(E('span', {}, 'Наборы:'));
 					Object.keys(SUBNET_PRESETS).forEach(function(pname) {
-						presetChipsWrap.appendChild(E('button', {
+						presetQuickWrap.appendChild(E('button', {
 							'type': 'button',
-							'class': 'rynet-chip',
+							'class': 'rn-quick-link',
 							'click': function() {
 								var cur = api.linesToArray(entriesTa.value);
 								SUBNET_PRESETS[pname].forEach(function(x) { if (cur.indexOf(x) === -1) cur.push(x); });
@@ -344,7 +355,7 @@ return view.extend({
 
 			var btnOk = E('button', {
 				'type': 'button',
-				'class': 'btn cbi-button-apply',
+				'class': 'rn-btn rn-btn-primary',
 				'click': function() {
 					var entries = api.linesToArray(entriesTa.value);
 					var macs = (draft.match_kind === 'device')
@@ -391,16 +402,16 @@ return view.extend({
 			}, editIdx >= 0 ? 'Сохранить правило' : 'Добавить правило');
 
 			ui.showModal(editIdx >= 0 ? 'Редактировать правило' : 'Новое правило маршрутизации', [
-				E('div', { 'class': 'rynet-modal-form' }, [
-					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Название правила'), nameIn]),
-					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Что сопоставлять'), kindBar]),
+				E('div', { 'class': 'rn-modal-form' }, [
+					E('div', { 'class': 'rn-field' }, [E('label', { 'class': 'rn-field-label' }, 'Название правила'), nameIn]),
+					E('div', { 'class': 'rn-field' }, [E('label', { 'class': 'rn-field-label' }, 'Что сопоставлять'), kindSeg.el]),
 					macFieldWrap,
-					E('div', { 'class': 'rynet-field' }, [entriesLbl, presetChipsWrap, entriesTa]),
+					E('div', { 'class': 'rn-field' }, [entriesLbl, presetQuickWrap, entriesTa]),
 					srcWrap,
-					E('div', { 'class': 'rynet-field' }, [E('label', {}, 'Куда направить трафик'), actBar]),
+					E('div', { 'class': 'rn-field' }, [E('label', { 'class': 'rn-field-label' }, 'Куда направить трафик'), actSeg.el]),
 					srvWrap,
-					E('div', { 'class': 'rynet-savebar' }, [
-						E('button', { 'type': 'button', 'class': 'btn cbi-button-neutral', 'click': ui.hideModal }, 'Отмена'),
+					E('div', { 'class': 'rn-modal-actions' }, [
+						E('button', { 'type': 'button', 'class': 'rn-btn', 'click': ui.hideModal }, 'Отмена'),
 						btnOk
 					])
 				])
@@ -410,8 +421,8 @@ return view.extend({
 		function renderSplitRules() {
 			splitListEl.innerHTML = '';
 			if (splitRules.length === 0) {
-				splitListEl.appendChild(E('div', { 'class': 'rynet-note' },
-					'Правил пока нет. Вы можете направить, например, ChatGPT/Claude через сервер в США, YouTube — через быструю Финляндию, а конкретное устройство (Apple TV / ПК) — через отдельный сервер.'
+				splitListEl.appendChild(E('div', { 'class': 'rn-note', 'style': 'padding:6px 0' },
+					'Правил пока нет. Можно направить ChatGPT или Claude через сервер в США, YouTube через Финляндию, а конкретное устройство через выделенный узел.'
 				));
 				return;
 			}
@@ -420,49 +431,44 @@ return view.extend({
 				var allItems = (r.macs || []).map(function(m) { return deviceLabelByMacOrIp(m, ''); }).concat(r.entries || []);
 				var preview = allItems.slice(0, 4).join(', ') + (allItems.length > 4 ? (' +' + (allItems.length - 4)) : '');
 
-				var targetBadge;
+				var targetPill;
 				if (r.action === 'server') {
 					var ok = serverExists(r.target_sub, r.target_server);
-					targetBadge = E('span', { 'class': 'rynet-badge ' + (ok ? 'rynet-badge-proxy' : 'rynet-badge-warn') },
-						'→ ' + (r.target_server || '?') + (ok ? '' : ' (не найден!)')
+					targetPill = E('span', { 'class': 'rn-pill ' + (ok ? 'rn-pill-accent' : 'rn-pill-warn') },
+						(r.target_server || '?') + (ok ? '' : ' (не найден)')
 					);
 				} else if (r.action === 'direct') {
-					targetBadge = E('span', { 'class': 'rynet-badge rynet-badge-direct' }, '→ Напрямую');
+					targetPill = E('span', { 'class': 'rn-pill rn-pill-ok' }, 'Напрямую');
 				} else if (r.action === 'block') {
-					targetBadge = E('span', { 'class': 'rynet-badge rynet-badge-block' }, '→ Блокировать');
+					targetPill = E('span', { 'class': 'rn-pill rn-pill-err' }, 'Блокировать');
 				} else {
-					targetBadge = E('span', { 'class': 'rynet-badge rynet-badge-proxy' }, '→ Основной VPN');
+					targetPill = E('span', { 'class': 'rn-pill rn-pill-accent' }, 'Основной VPN');
 				}
 
-				var srcBadges = [];
-				(r.src_macs || []).forEach(function(m) {
-					srcBadges.push(E('span', { 'class': 'rynet-badge rynet-badge-muted' }, 'Устр.: ' + deviceLabelByMacOrIp(m, '')));
-				});
-				(r.src_ips || []).forEach(function(ip) {
-					srcBadges.push(E('span', { 'class': 'rynet-badge rynet-badge-muted' }, 'Устр.: ' + deviceLabelByMacOrIp('', ip)));
-				});
+				var srcParts = [];
+				(r.src_macs || []).forEach(function(m) { srcParts.push('Устройство: ' + deviceLabelByMacOrIp(m, '')); });
+				(r.src_ips || []).forEach(function(ip) { srcParts.push('Устройство: ' + deviceLabelByMacOrIp('', ip)); });
 
-				var chk = E('input', { 'type': 'checkbox', 'checked': r.enabled !== false ? '' : null });
-				chk.addEventListener('change', function() {
-					r.enabled = chk.checked;
+				var sw = api.makeSwitch(r.enabled !== false, function(on) {
+					r.enabled = on;
 					markSplitDirty();
 					renderSplitRules();
 				});
 
-				var row = E('div', { 'class': 'rynet-rule-row' + (r.enabled === false ? ' is-disabled' : '') }, [
-					E('label', { 'class': 'rynet-toggle', 'title': 'Вкл/Выкл правило' }, [chk, E('span', { 'class': 'rynet-toggle-track' })]),
-					E('div', { 'class': 'rynet-rule-main' }, [
-						E('div', { 'class': 'rynet-rule-head' }, [
-							E('strong', {}, r.name || ('Правило #' + (idx + 1))),
-							E('span', { 'class': 'rynet-badge rynet-badge-muted' }, kindName),
-							targetBadge
-						].concat(srcBadges)),
-						E('div', { 'class': 'rynet-rule-entries' }, preview || '—')
+				var row = E('div', { 'class': 'rn-rule-row' + (r.enabled === false ? ' is-disabled' : '') }, [
+					sw.el,
+					E('div', { 'class': 'rn-rule-main' }, [
+						E('div', { 'class': 'rn-rule-head' }, [
+							E('span', { 'class': 'rn-row-label' }, r.name || ('Правило #' + (idx + 1))),
+							targetPill,
+							E('span', { 'class': 'rn-note' }, [kindName].concat(srcParts).join(' · '))
+						]),
+						E('div', { 'class': 'rn-mono rn-note' }, preview || '-')
 					]),
-					E('div', { 'class': 'rynet-actions' }, [
+					E('div', { 'class': 'rn-actions' }, [
 						E('button', {
 							'type': 'button',
-							'class': 'btn cbi-button-neutral',
+							'class': 'rn-btn rn-btn-icon',
 							'title': 'Выше по приоритету',
 							'disabled': idx === 0 ? '' : null,
 							'click': function() {
@@ -475,7 +481,7 @@ return view.extend({
 						}, '↑'),
 						E('button', {
 							'type': 'button',
-							'class': 'btn cbi-button-neutral',
+							'class': 'rn-btn rn-btn-icon',
 							'title': 'Ниже по приоритету',
 							'disabled': idx === splitRules.length - 1 ? '' : null,
 							'click': function() {
@@ -488,12 +494,12 @@ return view.extend({
 						}, '↓'),
 						E('button', {
 							'type': 'button',
-							'class': 'btn cbi-button-neutral',
+							'class': 'rn-btn rn-btn-sm',
 							'click': function() { openRuleModal(idx, null); }
 						}, 'Изменить'),
 						E('button', {
 							'type': 'button',
-							'class': 'btn cbi-button-negative',
+							'class': 'rn-btn rn-btn-sm rn-btn-danger',
 							'click': function() {
 								splitRules.splice(idx, 1);
 								markSplitDirty();
@@ -506,37 +512,37 @@ return view.extend({
 			});
 		}
 
-		var splitQuickBar = E('div', { 'class': 'rynet-presets' }, SPLIT_PRESETS.map(function(p) {
+		var splitQuickBar = E('div', { 'class': 'rn-quickbar' }, [E('span', {}, 'Быстрые шаблоны:')].concat(SPLIT_PRESETS.map(function(p) {
 			return E('button', {
 				'type': 'button',
-				'class': 'rynet-chip',
+				'class': 'rn-quick-link',
 				'click': function() { openRuleModal(-1, p); }
 			}, '+ ' + p.name);
-		}));
+		})));
 
 		renderSplitRules();
 
-		// ── Classic routing lists & SNI controls ──
-		var routerChk = E('input', { 'type': 'checkbox', 'checked': includeRouter ? '' : null });
-		var sniChk = E('input', { 'type': 'checkbox', 'checked': sniEnabled ? '' : null });
-		var sniPortsIn = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'value': sniPorts, 'style': 'width:150px', 'placeholder': '80 443' });
-		var quicSel = E('select', { 'class': 'cbi-input-select', 'style': 'flex:1 1 220px;max-width:100%' }, [
+		// ── Routing lists & SNI controls ──
+		var routerSw = api.makeSwitch(includeRouter, markDirty);
+		var sniSw = api.makeSwitch(sniEnabled, markDirty);
+		var sniPortsIn = watch(E('input', { 'type': 'text', 'class': 'rn-input rn-input-mono', 'value': sniPorts, 'style': 'max-width:150px', 'placeholder': '80 443' }));
+		var quicSel = watch(E('select', { 'class': 'rn-select' }, [
 			E('option', { 'value': 'sniff', 'selected': quicMode === 'sniff' ? '' : null }, 'Сниффинг QUIC SNI (проксировать совпавшие)'),
 			E('option', { 'value': 'block_matched', 'selected': quicMode === 'block_matched' ? '' : null }, 'Блокировать QUIC для VPN-доменов (откат на TCP)'),
 			E('option', { 'value': 'off', 'selected': quicMode === 'off' ? '' : null }, 'Выкл (не перехватывать UDP 443)')
-		]);
-		var sniOverrideChk = E('input', { 'type': 'checkbox', 'checked': sniOverride ? '' : null });
-		var sniffDelayIn = E('input', { 'type': 'number', 'min': '0', 'max': '5000', 'step': '50', 'class': 'cbi-input-text', 'value': sniffBypassDelay, 'style': 'width:90px', 'placeholder': '0' });
-		var dnsmasqChk = E('input', { 'type': 'checkbox', 'checked': dnsmasqNft ? '' : null });
+		]));
+		var sniOverrideSw = api.makeSwitch(sniOverride, markDirty);
+		var sniffDelayIn = watch(E('input', { 'type': 'number', 'min': '0', 'max': '5000', 'step': '50', 'class': 'rn-input rn-input-mono', 'value': sniffBypassDelay, 'style': 'max-width:120px', 'placeholder': '0' }));
+		var dnsmasqSw = api.makeSwitch(dnsmasqNft, markDirty);
 
-		var taProxyDom = E('textarea', { 'class': 'rynet-textarea', 'placeholder': 'youtube.com\ninstagram.com\nfull:api.openai.com\nkeyword:discord\ngeosite:youtube' }, proxyDomains);
-		var taProxySub = E('textarea', { 'class': 'rynet-textarea', 'placeholder': '91.108.56.0/22\n149.154.160.0/20\n2001:67c:4e8::/48\ngeoip:telegram' }, proxySubnets);
-		var taDirectDom = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:90px', 'placeholder': 'ru\nsu\nxn--p1ai\ngosuslugi.ru' }, directDomains);
-		var taDirectSub = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:90px', 'placeholder': '192.168.0.0/16\n10.0.0.0/8' }, directSubnets);
-		var taRemoteDom = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:70px', 'placeholder': 'https://example.com/domains.txt (кэшируется в /tmp, 0 байт flash)' }, remoteDomLists);
-		var taRemoteSub = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:70px', 'placeholder': 'https://example.com/subnets.txt (кэшируется в /tmp, 0 байт flash)' }, remoteSubLists);
-		var taSniffExcl = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:70px', 'placeholder': '198.41.192.0/24:7844@250ms\n198.41.200.0/24:7844@250ms\n:22\n:3306' }, sniffExclude);
-		var taCustom = E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:110px', 'placeholder': '# Синтаксис Mihomo:\n# SRC-IP-CIDR,192.168.1.50/32,PROXY\n# AND,((SRC-IP-CIDR,192.168.1.60/32),(DOMAIN-SUFFIX,youtube.com)),DIRECT' }, customInfo.text || '');
+		var taProxyDom = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:130px', 'placeholder': 'youtube.com\ninstagram.com\nfull:api.openai.com\nkeyword:discord\ngeosite:youtube' }, proxyDomains));
+		var taProxySub = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:130px', 'placeholder': '91.108.56.0/22\n149.154.160.0/20\n2001:67c:4e8::/48\ngeoip:telegram' }, proxySubnets));
+		var taDirectDom = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:96px', 'placeholder': 'ru\nsu\nxn--p1ai\ngosuslugi.ru' }, directDomains));
+		var taDirectSub = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:96px', 'placeholder': '192.168.0.0/16\n10.0.0.0/8' }, directSubnets));
+		var taRemoteDom = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:76px', 'placeholder': 'https://example.com/domains.txt (кэшируется в /tmp, 0 байт flash)' }, remoteDomLists));
+		var taRemoteSub = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:76px', 'placeholder': 'https://example.com/subnets.txt (кэшируется в /tmp, 0 байт flash)' }, remoteSubLists));
+		var taSniffExcl = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:76px', 'placeholder': '198.41.192.0/24:7844@250ms\n198.41.200.0/24:7844@250ms\n:22\n:3306' }, sniffExclude));
+		var taCustom = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:115px', 'placeholder': '# Синтаксис Mihomo:\n# SRC-IP-CIDR,192.168.1.50/32,PROXY\n# AND,((SRC-IP-CIDR,192.168.1.60/32),(DOMAIN-SUFFIX,youtube.com)),DIRECT' }, customInfo.text || ''));
 
 		function appendUnique(textarea, items) {
 			var cur = api.linesToArray(textarea.value);
@@ -544,24 +550,26 @@ return view.extend({
 				if (cur.indexOf(item) === -1) cur.push(item);
 			});
 			textarea.value = cur.join('\n');
+			markDirty();
 		}
 
-		var domPresetBar = E('div', { 'class': 'rynet-presets' }, Object.keys(DOMAIN_PRESETS).map(function(name) {
-			return E('button', { 'type': 'button', 'class': 'rynet-chip', 'click': function() { appendUnique(taProxyDom, DOMAIN_PRESETS[name]); } }, '+ ' + name);
-		}));
+		var domPresetBar = E('div', { 'class': 'rn-quickbar' }, [E('span', {}, 'Добавить:')].concat(Object.keys(DOMAIN_PRESETS).map(function(name) {
+			return E('button', { 'type': 'button', 'class': 'rn-quick-link', 'click': function() { appendUnique(taProxyDom, DOMAIN_PRESETS[name]); } }, '+ ' + name);
+		})));
 
-		var subPresetBar = E('div', { 'class': 'rynet-presets' }, Object.keys(SUBNET_PRESETS).map(function(name) {
-			return E('button', { 'type': 'button', 'class': 'rynet-chip', 'click': function() { appendUnique(taProxySub, SUBNET_PRESETS[name]); } }, '+ ' + name);
-		}));
+		var subPresetBar = E('div', { 'class': 'rn-quickbar' }, [E('span', {}, 'Добавить:')].concat(Object.keys(SUBNET_PRESETS).map(function(name) {
+			return E('button', { 'type': 'button', 'class': 'rn-quick-link', 'click': function() { appendUnique(taProxySub, SUBNET_PRESETS[name]); } }, '+ ' + name);
+		})));
 
 		var btnUpdateGeo = E('button', {
-			'class': 'btn cbi-button-neutral',
+			'type': 'button',
+			'class': 'rn-btn',
 			'click': function() {
 				btnUpdateGeo.disabled = true;
 				btnUpdateGeo.textContent = 'Загрузка в /tmp…';
 				api.updateGeo('0').then(function(r) {
 					btnUpdateGeo.disabled = false;
-					btnUpdateGeo.textContent = 'Обновить удалённые/geo списки (/tmp)';
+					btnUpdateGeo.textContent = 'Обновить списки (/tmp)';
 					if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
 					else {
 						var u = (r && r.updated) ? r.updated.length : 0;
@@ -570,27 +578,29 @@ return view.extend({
 					}
 				});
 			}
-		}, 'Обновить удалённые/geo списки (/tmp)');
+		}, 'Обновить списки (/tmp)');
 
 		var btnInspect = E('button', {
-			'class': 'btn cbi-button-neutral',
+			'type': 'button',
+			'class': 'rn-btn',
 			'click': function() {
 				api.inspectRouting().then(function(r) {
 					ui.showModal('Эффективная таблица маршрутизации', [
-						E('pre', { 'class': 'rynet-log-box' }, JSON.stringify(r, null, 2)),
-						E('div', { 'class': 'right', 'style': 'margin-top:10px' }, [
-							E('button', { 'class': 'btn cbi-button-neutral', 'click': ui.hideModal }, 'Закрыть')
+						E('pre', { 'class': 'rn-console' }, JSON.stringify(r, null, 2)),
+						E('div', { 'class': 'rn-modal-actions' }, [
+							E('button', { 'type': 'button', 'class': 'rn-btn', 'click': ui.hideModal }, 'Закрыть')
 						])
 					]);
 				});
 			}
-		}, 'Проверить правила (Inspect)');
+		}, 'Inspect');
 
 		var btnSave = E('button', {
-			'class': 'btn cbi-button-apply',
+			'type': 'button',
+			'class': 'rn-btn rn-btn-primary',
 			'click': function() {
 				btnSave.disabled = true;
-				btnSave.textContent = (uiMode === 'smart_ru') ? 'Загрузка RU-баз и применение…' : 'Применение…';
+				btnSave.textContent = (uiMode === 'smart_ru') ? 'Загрузка RU-баз…' : 'Сохранение…';
 				var saveScope = (uiMode === 'smart_ru') ? 'all_lan' : uiMode;
 				var saveMode = (uiMode === 'smart_ru') ? 'smart' : ((uiMode === 'all_lan') ? routingModeSel.value : 'direct');
 				var p = splitDirty ? api.saveSplitRules(splitRules) : Promise.resolve({ ok: true });
@@ -600,13 +610,13 @@ return view.extend({
 					return api.saveRouting(
 						saveScope,
 						saveMode,
-						routerChk.checked ? '1' : '0',
-						sniChk.checked ? '1' : '0',
+						routerSw.chk.checked ? '1' : '0',
+						sniSw.chk.checked ? '1' : '0',
 						sniPortsIn.value.trim() || '80 443',
 						quicSel.value,
-						sniOverrideChk.checked ? '1' : '0',
+						sniOverrideSw.chk.checked ? '1' : '0',
 						String(Math.max(0, Math.min(5000, parseInt(sniffDelayIn.value, 10) || 0))),
-						dnsmasqChk.checked ? '1' : '0',
+						dnsmasqSw.chk.checked ? '1' : '0',
 						api.linesToArray(taProxyDom.value),
 						api.linesToArray(taProxySub.value),
 						api.linesToArray(taDirectDom.value),
@@ -619,8 +629,12 @@ return view.extend({
 				}).then(function(r) {
 					btnSave.disabled = false;
 					btnSave.textContent = 'Сохранить и применить';
-					if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
-					else ui.addNotification(null, E('p', 'Правила маршрутизации сохранены и применены'), 'info');
+					if (r && r.error) {
+						ui.addNotification(null, E('p', r.error), 'danger');
+					} else {
+						clearDirty();
+						ui.addNotification(null, E('p', 'Правила маршрутизации сохранены и применены'), 'info');
+					}
 				}).catch(function(e) {
 					btnSave.disabled = false;
 					btnSave.textContent = 'Сохранить и применить';
@@ -630,103 +644,154 @@ return view.extend({
 		}, 'Сохранить и применить');
 
 		var scopeCardNodes = [
-			makeScopeCard('selective', 'Выборочный (Подсети + SNI)', 'В VPN идут только указанные ниже подсети и SNI-домены. Остальной трафик остаётся напрямую в ядре.'),
-			makeScopeCard('smart_ru', 'Зарубежка → VPN, Россия → напрямую', 'В одну кнопку: вся зарубежка идёт через VPN, а РФ-подсети (geoip:ru), .ru/.рф, банки, Яндекс, ВК и торренты — напрямую. Базы RU автозагружаются в /tmp.'),
-			makeScopeCard('devices_only', 'Только выбранные устройства', 'Роутер и обычные клиенты не перехватываются. VPN работает только для устройств из вкладки «Устройства».'),
-			makeScopeCard('all_lan', 'Весь LAN-трафик (Подписка / Global)', 'Весь трафик сети идёт через движок ryNet по правилам подписки или в глобальном режиме, кроме исключённых устройств.')
+			makeScopeCard('selective', 'Выборочный (Подсети и SNI)', 'В VPN идут только указанные подсети и SNI-домены. Остальной трафик остаётся напрямую в ядре.'),
+			makeScopeCard('smart_ru', 'Зарубежка в VPN, РФ напрямую', 'Вся зарубежка идёт через VPN, а РФ-подсети (geoip:ru), .ru/.рф, банки, Яндекс, ВК и торренты идут напрямую.'),
+			makeScopeCard('devices_only', 'Только выбранные устройства', 'Роутер и обычные клиенты не перехватываются. VPN работает только для клиентов из вкладки «Устройства».'),
+			makeScopeCard('all_lan', 'Весь LAN-трафик', 'Весь трафик сети идёт через движок ryNet по правилам подписки или в глобальном режиме, кроме исключённых устройств.')
 		];
 		updateScopeUI();
 
-		return E('div', { 'class': 'rynet-wrap' }, [
-			E('div', { 'class': 'rynet-card' }, [
-				E('div', { 'class': 'rynet-card-title' }, 'Режим охвата трафика'),
-				E('div', { 'class': 'rynet-scope-grid' }, scopeCardNodes),
-				routingModeWrap,
-				E('div', { 'class': 'rynet-row', 'style': 'margin-top:6px' }, [
-					E('label', { 'class': 'rynet-switch' }, [routerChk, 'Включить для трафика самого роутера (OUTPUT) — по умолчанию выкл., чтобы не затрагивать сам роутер'])
+		return E('div', { 'class': 'rn-page' }, [
+			E('header', { 'class': 'rn-topbar' }, [
+				E('div', { 'class': 'rn-topbar-left' }, [
+					E('h1', { 'class': 'rn-h1' }, 'Маршрутизация'),
+					dirtyEl
+				]),
+				E('div', { 'class': 'rn-actions' }, [btnUpdateGeo, btnInspect, btnSave])
+			]),
+			E('section', { 'class': 'rn-sec' }, [
+				E('div', { 'class': 'rn-sec-head' }, [
+					E('h2', { 'class': 'rn-h2' }, 'Режим охвата трафика')
+				]),
+				E('div', { 'class': 'rn-choice-grid', 'role': 'radiogroup' }, scopeCardNodes),
+				routingModePanel,
+				E('div', { 'class': 'rn-list', 'style': 'margin-top:14px' }, [
+					E('div', { 'class': 'rn-row' }, [
+						E('div', { 'class': 'rn-row-info' }, [
+							E('div', { 'class': 'rn-row-label' }, 'Включить для трафика самого роутера (OUTPUT)'),
+							E('div', { 'class': 'rn-row-desc' }, 'По умолчанию выключено, чтобы не затрагивать системные сервисы самого роутера')
+						]),
+						E('div', { 'class': 'rn-row-ctrl' }, [routerSw.el])
+					])
 				])
 			]),
-			E('div', { 'class': 'rynet-card' }, [
-				E('div', { 'class': 'rynet-card-title' }, [
-					E('span', {}, 'Раздельная маршрутизация по серверам (приоритетные правила)'),
-					E('div', { 'class': 'rynet-actions' }, [
+			E('section', { 'class': 'rn-sec' }, [
+				E('div', { 'class': 'rn-sec-head' }, [
+					E('div', {}, [
+						E('h2', { 'class': 'rn-h2' }, 'Раздельная маршрутизация по серверам'),
+						E('p', { 'class': 'rn-sec-desc' }, 'Направляйте отдельные сайты, подсети или устройства через разные VPN-серверы из любых подписок. Правила проверяются сверху вниз и имеют высший приоритет.')
+					]),
+					E('div', { 'class': 'rn-actions' }, [
 						btnSaveSplit,
 						E('button', {
 							'type': 'button',
-							'class': 'btn cbi-button-add',
+							'class': 'rn-btn',
 							'click': function() { openRuleModal(-1, null); }
 						}, '+ Добавить правило')
 					])
 				]),
-				E('div', { 'class': 'rynet-note', 'style': 'margin-bottom:6px' }, 'Направляйте отдельные сайты, сервисы, подсети или LAN-устройства через разные VPN-серверы из любых подписок. Правила проверяются сверху вниз и имеют высший приоритет. Работает и при включённом автовыборе основного сервера!'),
 				splitQuickBar,
 				splitListEl
 			]),
-			E('div', { 'class': 'rynet-grid-2' }, [
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'SNI и домены → Основной VPN'),
-					E('div', { 'class': 'rynet-note' }, 'По одному в строке: домен (youtube.com — включает поддомены), full:, keyword:, regexp:, geosite:.'),
+			E('div', { 'class': 'rn-split-2' }, [
+				E('div', { 'class': 'rn-split-col' }, [
+					E('div', {}, [
+						E('h2', { 'class': 'rn-h2' }, 'Домены и SNI в основной VPN'),
+						E('p', { 'class': 'rn-sec-desc' }, 'По одному в строке: домен (youtube.com включает поддомены), full:, keyword:, regexp:, geosite:.')
+					]),
 					domPresetBar,
 					taProxyDom,
-					E('div', { 'class': 'rynet-row', 'style': 'margin-top:10px' }, [
-						E('label', { 'class': 'rynet-switch' }, [sniChk, 'SNI-инспекция TLS/HTTP (в nftables и ядре)']),
-						E('span', { 'class': 'rynet-note' }, 'Порты TCP:'),
-						sniPortsIn
-					]),
-					E('div', { 'class': 'rynet-row' }, [
-						E('span', { 'class': 'rynet-note' }, 'QUIC (UDP 443):'),
-						quicSel
-					]),
-					E('div', { 'class': 'rynet-row' }, [
-						E('label', { 'class': 'rynet-switch' }, [sniOverrideChk, 'Подменять адрес по SNI (защита от подмены DNS провайдером)'])
-					]),
-					E('div', { 'class': 'rynet-row' }, [
-						E('label', { 'class': 'rynet-switch' }, [dnsmasqChk, 'Также заполнять nftset через dnsmasq-full (для не-TLS портов)'])
-					]),
-					E('details', { 'style': 'margin-top:10px', 'open': (sniffExclude || Number(sniffBypassDelay) > 0) ? '' : null }, [
-						E('summary', { 'class': 'rynet-note', 'style': 'cursor:pointer;font-weight:600' }, 'Исключения из сниффинга (CIDR / порты, обход серверного SNI)'),
-						E('div', { 'class': 'rynet-note', 'style': 'margin:6px 0' }, 'Совпавшие цели подключаются без буферизации 500 мс и локального SNI-сниффинга. Формат: CIDR:порт, :порт или CIDR:порт@250ms (задержка 1-го пакета после dial для обхода серверного destOverride, напр. cloudflared).'),
-						E('div', { 'class': 'rynet-presets' }, [
-							E('button', { 'type': 'button', 'class': 'rynet-chip', 'click': function() { appendUnique(taSniffExcl, ['198.41.192.0/24:7844@250ms', '198.41.200.0/24:7844@250ms']); } }, '+ Cloudflared (7844)'),
-							E('button', { 'type': 'button', 'class': 'rynet-chip', 'click': function() { appendUnique(taSniffExcl, [':22', ':25', ':587', ':3306']); } }, '+ SSH / SMTP / MySQL')
+					E('div', { 'class': 'rn-list' }, [
+						E('div', { 'class': 'rn-row' }, [
+							E('div', { 'class': 'rn-row-info' }, [
+								E('div', { 'class': 'rn-row-label' }, 'SNI-инспекция TLS / HTTP'),
+								E('div', { 'class': 'rn-row-desc' }, 'Определяет домен по ClientHello в nftables и ядре')
+							]),
+							E('div', { 'class': 'rn-row-ctrl' }, [sniSw.el])
 						]),
-						taSniffExcl,
-						E('div', { 'class': 'rynet-row', 'style': 'margin-top:6px' }, [
-							E('span', { 'class': 'rynet-note' }, 'Задержка 1-го пакета по умолчанию для исключений (мс):'),
-							sniffDelayIn
+						E('div', { 'class': 'rn-row' }, [
+							E('div', { 'class': 'rn-row-info' }, [
+								E('div', { 'class': 'rn-row-label' }, 'Порты TCP для SNI')
+							]),
+							E('div', { 'class': 'rn-row-ctrl' }, [sniPortsIn])
+						]),
+						E('div', { 'class': 'rn-row rn-row-stack' }, [
+							E('div', { 'class': 'rn-row-label' }, 'Обработка QUIC (UDP 443)'),
+							quicSel
+						]),
+						E('div', { 'class': 'rn-row' }, [
+							E('div', { 'class': 'rn-row-info' }, [
+								E('div', { 'class': 'rn-row-label' }, 'Подменять адрес по SNI'),
+								E('div', { 'class': 'rn-row-desc' }, 'Защита от подмены DNS на стороне провайдера')
+							]),
+							E('div', { 'class': 'rn-row-ctrl' }, [sniOverrideSw.el])
+						]),
+						E('div', { 'class': 'rn-row' }, [
+							E('div', { 'class': 'rn-row-info' }, [
+								E('div', { 'class': 'rn-row-label' }, 'Заполнять nftset через dnsmasq-full'),
+								E('div', { 'class': 'rn-row-desc' }, 'Дополнительно для не-TLS портов по DNS-ответам')
+							]),
+							E('div', { 'class': 'rn-row-ctrl' }, [dnsmasqSw.el])
+						])
+					]),
+					E('details', { 'class': 'rn-disclosure', 'open': (sniffExclude || Number(sniffBypassDelay) > 0) ? '' : null }, [
+						E('summary', {}, [
+							api.svgIcon('chevron', 'rn-chevron'),
+							E('span', {}, 'Исключения из сниффинга (CIDR и порты)')
+						]),
+						E('div', { 'class': 'rn-disclosure-body rn-field' }, [
+							E('div', { 'class': 'rn-note' }, 'Совпавшие цели подключаются без буферизации 500 мс и локального SNI-сниффинга. Формат: CIDR:порт, :порт или CIDR:порт@250ms (задержка первого пакета после dial для обхода серверного destOverride, например cloudflared).'),
+							E('div', { 'class': 'rn-quickbar' }, [
+								E('span', {}, 'Добавить:'),
+								E('button', { 'type': 'button', 'class': 'rn-quick-link', 'click': function() { appendUnique(taSniffExcl, ['198.41.192.0/24:7844@250ms', '198.41.200.0/24:7844@250ms']); } }, '+ Cloudflared (7844)'),
+								E('button', { 'type': 'button', 'class': 'rn-quick-link', 'click': function() { appendUnique(taSniffExcl, [':22', ':25', ':587', ':3306']); } }, '+ SSH / SMTP / MySQL')
+							]),
+							taSniffExcl,
+							E('div', { 'class': 'rn-row' }, [
+								E('div', { 'class': 'rn-row-info' }, [
+									E('div', { 'class': 'rn-row-label' }, 'Задержка первого пакета по умолчанию (мс)')
+								]),
+								E('div', { 'class': 'rn-row-ctrl' }, [sniffDelayIn])
+							])
 						])
 					])
 				]),
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Подсети и IP (CIDR) → Основной VPN'),
-					E('div', { 'class': 'rynet-note' }, 'IPv4/IPv6 подсети (например 91.108.56.0/22) или geoip:. Весь TCP и UDP трафик к ним пойдёт в VPN напрямую через nftables.'),
+				E('div', { 'class': 'rn-split-col' }, [
+					E('div', {}, [
+						E('h2', { 'class': 'rn-h2' }, 'Подсети и IP (CIDR) в основной VPN'),
+						E('p', { 'class': 'rn-sec-desc' }, 'IPv4/IPv6 подсети (например 91.108.56.0/22) или geoip:. Весь TCP и UDP трафик к ним пойдёт в VPN напрямую через nftables.')
+					]),
 					subPresetBar,
 					taProxySub,
-					E('div', { 'class': 'rynet-field', 'style': 'margin-top:10px' }, [
-						E('label', {}, 'Удалённые URL-списки доменов (хранятся в /tmp)'),
+					E('div', { 'class': 'rn-field', 'style': 'margin-top:6px' }, [
+						E('label', { 'class': 'rn-field-label' }, 'Удалённые URL-списки доменов (хранятся в /tmp)'),
 						taRemoteDom
 					]),
-					E('div', { 'class': 'rynet-field', 'style': 'margin-top:8px' }, [
-						E('label', {}, 'Удалённые URL-списки подсетей CIDR (хранятся в /tmp)'),
+					E('div', { 'class': 'rn-field' }, [
+						E('label', { 'class': 'rn-field-label' }, 'Удалённые URL-списки подсетей CIDR (хранятся в /tmp)'),
 						taRemoteSub
 					])
 				])
 			]),
-			E('div', { 'class': 'rynet-grid-2' }, [
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Исключения: домены → Напрямую'),
+			E('div', { 'class': 'rn-split-2' }, [
+				E('div', { 'class': 'rn-split-col' }, [
+					E('h2', { 'class': 'rn-h2' }, 'Исключения: домены напрямую'),
 					taDirectDom
 				]),
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Исключения: подсети → Напрямую'),
+				E('div', { 'class': 'rn-split-col' }, [
+					E('h2', { 'class': 'rn-h2' }, 'Исключения: подсети напрямую'),
 					taDirectSub
 				])
 			]),
-			E('details', { 'class': 'rynet-card' }, [
-				E('summary', { 'class': 'rynet-card-title', 'style': 'cursor:pointer;margin-bottom:0' }, 'Продвинутые правила (синтаксис Mihomo: SRC-IP-CIDR, DST-PORT, GEOSITE, AND/OR)'),
-				E('div', { 'style': 'margin-top:10px' }, [taCustom])
-			]),
-			E('div', { 'class': 'rynet-savebar' }, [btnUpdateGeo, btnInspect, btnSave])
+			E('section', { 'class': 'rn-sec' }, [
+				E('details', { 'class': 'rn-disclosure', 'style': 'border-top:none;padding-top:0' }, [
+					E('summary', {}, [
+						api.svgIcon('chevron', 'rn-chevron'),
+						E('span', {}, 'Продвинутые правила (синтаксис Mihomo: SRC-IP-CIDR, DST-PORT, GEOSITE, AND/OR)')
+					]),
+					E('div', { 'class': 'rn-disclosure-body' }, [taCustom])
+				])
+			])
 		]);
 	},
 

@@ -32,12 +32,6 @@ function dangerText(k) {
 	return '';
 }
 
-function makeToggle(checked, onChange) {
-	var chk = E('input', { 'type': 'checkbox', 'checked': checked ? '' : null });
-	chk.addEventListener('change', function() { onChange(chk.checked, chk); });
-	return E('label', { 'class': 'rynet-toggle' }, [chk, E('span', { 'class': 'rynet-toggle-track' })]);
-}
-
 function arrayBufferToBase64(buf) {
 	var bytes = new Uint8Array(buf);
 	var bin = '';
@@ -56,14 +50,24 @@ return view.extend({
 
 	render: function(data) {
 		var plugins = (data && data.plugins) || [];
-		var listWrap = E('div', { 'style': 'display:flex;flex-direction:column;gap:12px' });
+		var listWrap = E('div', {});
+		var countEl = E('div', { 'class': 'rn-topbar-sub' }, '');
 		var openedIds = {};
 		var pluginLogsMap = {};
+		var installOpen = plugins.length === 0;
+
+		function updateCount() {
+			var onCount = plugins.filter(function(p) { return p.enabled; }).length;
+			countEl.textContent = plugins.length === 0
+				? 'WASM-песочница wasmi с шифрованием секретов (ChaCha20-Poly1305)'
+				: ('Установлено: ' + plugins.length + ' · Активно: ' + onCount + ' · WASM-песочница wasmi');
+		}
 
 		function reload() {
 			return api.listPlugins().then(function(r) {
 				if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
 				plugins = (r && r.plugins) || [];
+				updateCount();
 				renderList();
 			});
 		}
@@ -77,40 +81,39 @@ return view.extend({
 				(m.name || m.id) + ' ' + (m.version || '') + (info.installed ? (' (сейчас: ' + info.installed + ')') : ''),
 				m.author ? ('Автор: ' + m.author) : '',
 				plText(m.description),
-				kindLabel(m) + ': ' + ((m.protocols || []).join(', ') || '—'),
+				kindLabel(m) + ': ' + ((m.protocols || []).join(', ') || '-'),
 				(m.schemes && m.schemes.length) ? ('Ссылки: ' + m.schemes.map(function(s) { return s + '://'; }).join(', ')) : '',
-				(m.permissions && m.permissions.hosts && m.permissions.hosts.length) ? ('Также обращается к: ' + m.permissions.hosts.join(', ')) : '',
+				(m.permissions && m.permissions.hosts && m.permissions.hosts.length) ? ('Обращается к хостам: ' + m.permissions.hosts.join(', ')) : '',
 				Math.max(1, Math.round((info.size || 0) / 1024)) + ' КБ · SHA-256 ' + (info.sha256 || '').slice(0, 16) + '…'
 			].filter(Boolean);
 
 			var body = [
-				E('div', { 'style': 'display:flex;flex-direction:column;gap:8px' }, [
-					E('div', { 'class': 'rynet-note', 'style': 'white-space:pre-line;color:inherit' }, metaLines.join('\n'))
-				])
+				E('div', { 'class': 'rn-note', 'style': 'white-space:pre-line;color:var(--rn-ink)' }, metaLines.join('\n'))
 			];
 
 			if (info.conflicts && info.conflicts.length > 0) {
-				body.push(E('div', { 'class': 'rynet-danger-box', 'style': 'margin-top:10px;border-color:rgba(239,68,68,0.5);background:rgba(239,68,68,0.08)' },
+				body.push(E('div', { 'class': 'rn-alert' },
 					'Конфликт протоколов: ' + info.conflicts.join(', ') + '. Новый плагин установится выключенным.'
 				));
 			}
 
 			if (asked.length > 0) {
-				var dGroup = E('div', { 'class': 'rynet-group', 'style': 'margin-top:10px' }, asked.map(function(k) {
-					return E('div', { 'class': 'rynet-setting-row' }, [
-						E('div', { 'class': 'rynet-setting-info' }, [
-							E('div', { 'class': 'rynet-setting-title' }, dangerTitle(k, m)),
-							E('div', { 'class': 'rynet-setting-desc' }, dangerText(k))
+				body.push(E('div', { 'class': 'rn-field-label', 'style': 'margin-top:4px' }, 'Дополнительные разрешения (можно оставить выключенными)'));
+				body.push(E('div', { 'class': 'rn-list' }, asked.map(function(k) {
+					var sw = api.makeSwitch(false, function(on) { granted[k] = on; });
+					return E('div', { 'class': 'rn-row' }, [
+						E('div', { 'class': 'rn-row-info' }, [
+							E('div', { 'class': 'rn-row-label' }, dangerTitle(k, m)),
+							E('div', { 'class': 'rn-row-desc' }, dangerText(k))
 						]),
-						makeToggle(false, function(on) { granted[k] = on; })
+						E('div', { 'class': 'rn-row-ctrl' }, [sw.el])
 					]);
-				}));
-				body.push(E('div', { 'class': 'rynet-section-title', 'style': 'margin-top:12px' }, 'Опасные разрешения (можно оставить выключенными)'));
-				body.push(dGroup);
+				})));
 			}
 
 			var btnConfirm = E('button', {
-				'class': 'btn cbi-button-apply',
+				'type': 'button',
+				'class': 'rn-btn rn-btn-primary',
 				'click': function() {
 					var existing = plugins.find(function(x) { return x.manifest && x.manifest.id === m.id; });
 					var oldDenied = existing ? (existing.denied || []) : [];
@@ -135,12 +138,14 @@ return view.extend({
 				}
 			}, info.installed ? 'Обновить плагин' : 'Установить плагин');
 
-			body.push(E('div', { 'class': 'rynet-savebar', 'style': 'margin-top:14px' }, [
-				E('button', { 'class': 'btn cbi-button-neutral', 'click': ui.hideModal }, 'Отмена'),
+			body.push(E('div', { 'class': 'rn-modal-actions' }, [
+				E('button', { 'type': 'button', 'class': 'rn-btn', 'click': ui.hideModal }, 'Отмена'),
 				btnConfirm
 			]));
 
-			ui.showModal(info.installed ? 'Обновление плагина' : 'Установка плагина ryNet', body);
+			ui.showModal(info.installed ? 'Обновление плагина' : 'Установка плагина ryNet', [
+				E('div', { 'class': 'rn-modal-form' }, body)
+			]);
 		}
 
 		function buildGlobalForm(pl) {
@@ -148,66 +153,65 @@ return view.extend({
 			if (fields.length === 0) return null;
 			var vals = Object.assign({}, pl.global || {});
 			var secretsSet = pl.secrets || [];
-			var rows = [];
 
 			function isVisible(f) {
 				if (!f.show_if || !f.show_if.key) return true;
 				return vals[f.show_if.key] === f.show_if.equals;
 			}
 
-			var formBody = E('div', { 'style': 'display:flex;flex-direction:column;gap:8px' });
+			var formBody = E('div', { 'class': 'rn-list' });
 
 			function renderFields() {
 				formBody.innerHTML = '';
 				fields.forEach(function(f) {
 					if (!isVisible(f)) return;
 					if (f.type === 'section') {
-						formBody.appendChild(E('div', { 'class': 'rynet-section-title' }, plText(f.label) || f.key));
+						formBody.appendChild(E('div', { 'class': 'rn-h2', 'style': 'padding-top:12px' }, plText(f.label) || f.key));
 						return;
 					}
 					var lbl = (plText(f.label) || f.key) + (f.required ? ' *' : '');
 					var help = plText(f.help);
 					if (f.type === 'bool') {
-						var row = E('div', { 'class': 'rynet-group' }, [
-							E('div', { 'class': 'rynet-setting-row' }, [
-								E('div', { 'class': 'rynet-setting-info' }, [
-									E('div', { 'class': 'rynet-setting-title' }, lbl),
-									help ? E('div', { 'class': 'rynet-setting-desc' }, help) : null
-								].filter(Boolean)),
-								makeToggle(!!vals[f.key], function(on) {
-									vals[f.key] = on;
-									renderFields();
-								})
-							])
-						]);
-						formBody.appendChild(row);
+						var sw = api.makeSwitch(!!vals[f.key], function(on) {
+							vals[f.key] = on;
+							renderFields();
+						});
+						formBody.appendChild(E('div', { 'class': 'rn-row' }, [
+							E('div', { 'class': 'rn-row-info' }, [
+								E('div', { 'class': 'rn-row-label' }, lbl),
+								help ? E('div', { 'class': 'rn-row-desc' }, help) : null
+							].filter(Boolean)),
+							E('div', { 'class': 'rn-row-ctrl' }, [sw.el])
+						]));
 						return;
 					}
 					if ((f.type === 'choice' || f.type === 'chips') && f.choices && f.choices.length) {
-						var sel = E('select', { 'class': 'cbi-input-select' }, f.choices.map(function(ch) {
+						var sel = E('select', { 'class': 'rn-select' }, f.choices.map(function(ch) {
 							return E('option', { 'value': ch.value, 'selected': vals[f.key] === ch.value ? '' : null }, plText(ch.label) || ch.value);
 						}));
 						sel.addEventListener('change', function() {
 							vals[f.key] = sel.value;
 							renderFields();
 						});
-						formBody.appendChild(E('div', { 'class': 'rynet-field' }, [
-							E('label', {}, lbl),
-							sel,
-							help ? E('div', { 'class': 'rynet-note' }, help) : null
-						].filter(Boolean)));
+						formBody.appendChild(E('div', { 'class': 'rn-row rn-row-stack' }, [
+							E('div', { 'class': 'rn-row-info' }, [
+								E('div', { 'class': 'rn-row-label' }, lbl),
+								help ? E('div', { 'class': 'rn-row-desc' }, help) : null
+							].filter(Boolean)),
+							sel
+						]));
 						return;
 					}
 					var curVal = vals[f.key];
 					var strVal = (curVal === undefined || curVal === null) ? '' : (Array.isArray(curVal) ? curVal.join(', ') : String(curVal));
 					var isSecret = f.type === 'secret';
 					var hasSecret = isSecret && secretsSet.indexOf(f.key) !== -1;
-					var ph = hasSecret ? '•••••••• (уже сохранён; оставьте пустым, чтобы не менять)' : plText(f.placeholder);
+					var ph = hasSecret ? 'Уже сохранён (оставьте пустым, чтобы не менять)' : plText(f.placeholder);
 					var inp = (f.type === 'multiline')
-						? E('textarea', { 'class': 'rynet-textarea', 'style': 'min-height:80px', 'placeholder': ph }, strVal)
+						? E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:80px', 'placeholder': ph }, strVal)
 						: E('input', {
 							'type': isSecret ? 'password' : ((f.type === 'int' || f.type === 'port') ? 'number' : 'text'),
-							'class': 'cbi-input-text',
+							'class': 'rn-input' + ((f.type === 'int' || f.type === 'port' || isSecret) ? ' rn-input-mono' : ''),
 							'value': strVal,
 							'placeholder': ph
 						});
@@ -217,17 +221,20 @@ return view.extend({
 						else if (f.type === 'list') vals[f.key] = t ? t.split(',').map(function(x) { return x.trim(); }).filter(Boolean) : [];
 						else vals[f.key] = t === '' ? undefined : t;
 					});
-					formBody.appendChild(E('div', { 'class': 'rynet-field' }, [
-						E('label', {}, lbl + (hasSecret ? ' · сохранён' : '')),
-						inp,
-						help ? E('div', { 'class': 'rynet-note' }, help + (f.type === 'list' ? ' (через запятую)' : '')) : null
-					].filter(Boolean)));
+					formBody.appendChild(E('div', { 'class': 'rn-row rn-row-stack' }, [
+						E('div', { 'class': 'rn-row-info' }, [
+							E('div', { 'class': 'rn-row-label' }, lbl + (hasSecret ? ' (сохранён)' : '')),
+							help ? E('div', { 'class': 'rn-row-desc' }, help + (f.type === 'list' ? ' (через запятую)' : '')) : null
+						].filter(Boolean)),
+						inp
+					]));
 				});
 			}
 
 			renderFields();
 			var btnSave = E('button', {
-				'class': 'btn cbi-button-apply',
+				'type': 'button',
+				'class': 'rn-btn rn-btn-primary rn-btn-sm',
 				'click': function() {
 					var clean = {};
 					Object.keys(vals).forEach(function(k) {
@@ -245,18 +252,18 @@ return view.extend({
 				}
 			}, 'Сохранить настройки плагина');
 
-			return E('div', { 'style': 'display:flex;flex-direction:column;gap:8px' }, [
-				E('div', { 'class': 'rynet-section-title' }, 'Настройки плагина'),
+			return E('div', { 'class': 'rn-field' }, [
+				E('div', { 'class': 'rn-h2' }, 'Параметры плагина'),
 				formBody,
-				E('div', { 'class': 'rynet-actions' }, [btnSave])
+				E('div', { 'class': 'rn-actions', 'style': 'margin-top:6px' }, [btnSave])
 			]);
 		}
 
 		function renderList() {
 			listWrap.innerHTML = '';
 			if (!plugins || plugins.length === 0) {
-				listWrap.appendChild(E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-note' }, 'Установленных плагинов пока нет. Вы можете загрузить файл плагина ryNet (.rnp или .wasm) или установить его по ссылке выше.')
+				listWrap.appendChild(E('div', { 'class': 'rn-sec' }, [
+					E('div', { 'class': 'rn-note' }, 'Установленных плагинов пока нет. Загрузите файл .rnp или .wasm либо укажите ссылку выше, чтобы добавить новые протоколы (например, TUIC, WireGuard, AmneziaWG) без пересборки прошивки.')
 				]));
 				return;
 			}
@@ -267,24 +274,20 @@ return view.extend({
 				var id = m.id || '';
 				var isOpen = !!openedIds[id];
 
-				var iconBox = E('div', { 'class': 'rynet-plugin-icon' });
+				var iconBox = E('div', { 'class': 'rn-plugin-icon' });
 				if (m.icon && m.icon.trim().indexOf('<svg') === 0) {
 					iconBox.innerHTML = m.icon;
 				} else {
-					iconBox.textContent = (m.name || 'P').slice(0, 2).toUpperCase();
+					iconBox.textContent = (m.name || 'PL').slice(0, 2).toUpperCase();
 				}
 
-				var statusBadge = diag.resting
-					? E('span', { 'class': 'rynet-badge rynet-badge-warn' }, 'Отдыхает после сбоев')
+				var statusPill = diag.resting
+					? E('span', { 'class': 'rn-pill rn-pill-warn' }, 'Пауза после сбоев')
 					: (pl.enabled
-						? E('span', { 'class': 'rynet-badge rynet-badge-direct' }, 'Включён')
-						: E('span', { 'class': 'rynet-badge rynet-badge-muted' }, 'Выключен'));
+						? E('span', { 'class': 'rn-pill rn-pill-ok' }, 'Активен')
+						: E('span', { 'class': 'rn-pill rn-pill-muted' }, 'Выключен'));
 
-				var protoBadges = (m.protocols || []).map(function(p) {
-					return E('span', { 'class': 'rynet-badge rynet-badge-proxy' }, p);
-				});
-
-				var toggleEl = makeToggle(!!pl.enabled, function(on, chk) {
+				var sw = api.makeSwitch(!!pl.enabled, function(on, chk) {
 					chk.disabled = true;
 					api.pluginEnable(id, on ? '1' : '0').then(function(r) {
 						chk.disabled = false;
@@ -301,10 +304,10 @@ return view.extend({
 				if (m.servers && pl.enabled) {
 					var btnImp = E('button', {
 						'type': 'button',
-						'class': 'btn cbi-button-action',
+						'class': 'rn-btn rn-btn-sm',
 						'click': function() {
 							btnImp.disabled = true;
-							btnImp.textContent = 'Загрузка серверов…';
+							btnImp.textContent = 'Импорт…';
 							api.pluginImportServers(id, m.name || id).then(function(r) {
 								btnImp.disabled = false;
 								btnImp.textContent = 'Импорт серверов';
@@ -322,7 +325,7 @@ return view.extend({
 
 				var btnDetails = E('button', {
 					'type': 'button',
-					'class': 'btn cbi-button-neutral',
+					'class': 'rn-btn rn-btn-sm',
 					'click': function() {
 						openedIds[id] = !openedIds[id];
 						if (openedIds[id]) {
@@ -334,26 +337,26 @@ return view.extend({
 							renderList();
 						}
 					}
-				}, isOpen ? 'Скрыть ▲' : 'Настройки ▼');
+				}, isOpen ? 'Свернуть' : 'Настроить');
 				rightBtns.push(btnDetails);
-				rightBtns.push(toggleEl);
+				rightBtns.push(sw.el);
 
-				var card = E('div', { 'class': 'rynet-plugin-card' }, [
-					E('div', { 'class': 'rynet-plugin-head' }, [
-						E('div', { 'class': 'rynet-plugin-left' }, [
+				var protoInfo = [kindLabel(m), (m.protocols || []).join(', ')].filter(Boolean).join(': ');
+				var itemEl = E('div', { 'class': 'rn-plugin-item' }, [
+					E('div', { 'class': 'rn-plugin-head' }, [
+						E('div', { 'class': 'rn-plugin-left' }, [
 							iconBox,
-							E('div', {}, [
-								E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;gap:6px' }, [
-									E('strong', {}, (m.name || id) + ' ' + (m.version || '')),
-									E('span', { 'class': 'rynet-badge rynet-badge-muted' }, kindLabel(m)),
-									statusBadge
-								].concat(protoBadges)),
-								E('div', { 'class': 'rynet-note', 'style': 'margin-top:2px' },
-									plText(m.description) || ('id: ' + id + (m.author ? (' · ' + m.author) : ''))
+							E('div', { 'style': 'min-width:0' }, [
+								E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;gap:8px' }, [
+									E('span', { 'class': 'rn-h2' }, (m.name || id) + (m.version ? (' ' + m.version) : '')),
+									statusPill
+								]),
+								E('div', { 'class': 'rn-note', 'style': 'margin-top:2px' },
+									[plText(m.description), protoInfo].filter(Boolean).join(' · ')
 								)
 							])
 						]),
-						E('div', { 'class': 'rynet-actions' }, rightBtns)
+						E('div', { 'class': 'rn-actions' }, rightBtns)
 					])
 				]);
 
@@ -365,30 +368,30 @@ return view.extend({
 						diag.last_error ? ('Последняя ошибка: ' + diag.last_error) : '',
 						'ID: ' + id + ' · ' + Math.max(1, Math.round((pl.size || 0) / 1024)) + ' КБ · SHA-256 ' + (pl.sha256 || '').slice(0, 16) + '…' + (pl.sealed ? ' · секреты зашифрованы' : '')
 					].filter(Boolean).join(' · ');
-					bodyChildren.push(E('div', { 'class': 'rynet-note' }, metaText));
+					bodyChildren.push(E('div', { 'class': 'rn-note rn-mono' }, metaText));
 
 					if (pl.dangerous && pl.dangerous.length > 0) {
-						var dRows = pl.dangerous.map(function(k) {
+						bodyChildren.push(E('div', { 'class': 'rn-h2' }, 'Разрешения песочницы'));
+						bodyChildren.push(E('div', { 'class': 'rn-list' }, pl.dangerous.map(function(k) {
 							var allowed = (pl.denied || []).indexOf(k) === -1;
-							return E('div', { 'class': 'rynet-setting-row' }, [
-								E('div', { 'class': 'rynet-setting-info' }, [
-									E('div', { 'class': 'rynet-setting-title' }, dangerTitle(k, m)),
-									E('div', { 'class': 'rynet-setting-desc' }, dangerText(k))
+							var dsw = api.makeSwitch(allowed, function(on) {
+								var cur = (pl.denied || []).slice();
+								var next = on
+									? cur.filter(function(x) { return x !== k; })
+									: (cur.indexOf(k) === -1 ? cur.concat([k]) : cur);
+								api.pluginDeny(id, next).then(function(r) {
+									if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
+									reload();
+								});
+							});
+							return E('div', { 'class': 'rn-row' }, [
+								E('div', { 'class': 'rn-row-info' }, [
+									E('div', { 'class': 'rn-row-label' }, dangerTitle(k, m)),
+									E('div', { 'class': 'rn-row-desc' }, dangerText(k))
 								]),
-								makeToggle(allowed, function(on) {
-									var cur = (pl.denied || []).slice();
-									var next = on
-										? cur.filter(function(x) { return x !== k; })
-										: (cur.indexOf(k) === -1 ? cur.concat([k]) : cur);
-									api.pluginDeny(id, next).then(function(r) {
-										if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
-										reload();
-									});
-								})
+								E('div', { 'class': 'rn-row-ctrl' }, [dsw.el])
 							]);
-						});
-						bodyChildren.push(E('div', { 'class': 'rynet-section-title' }, 'Разрешения песочницы'));
-						bodyChildren.push(E('div', { 'class': 'rynet-group' }, dRows));
+						})));
 					}
 
 					var gForm = buildGlobalForm(pl);
@@ -401,12 +404,12 @@ return view.extend({
 							var lvl = ['', 'E', 'W', 'I', 'D'][l.level] || '?';
 							return api.fmtTime(Math.floor((l.time || 0) / 1000)) + ' ' + lvl + ' ' + (l.message || '');
 						}).join('\n');
-					bodyChildren.push(E('div', { 'class': 'rynet-section-title' }, 'Журнал плагина'));
-					bodyChildren.push(E('pre', { 'class': 'rynet-log-box', 'style': 'max-height:180px' }, logTxt));
-					bodyChildren.push(E('div', { 'class': 'rynet-actions' }, [
+					bodyChildren.push(E('div', { 'class': 'rn-h2' }, 'Журнал плагина'));
+					bodyChildren.push(E('pre', { 'class': 'rn-console', 'style': 'min-height:110px;max-height:200px' }, logTxt));
+					bodyChildren.push(E('div', { 'class': 'rn-actions' }, [
 						E('button', {
 							'type': 'button',
-							'class': 'btn cbi-button-neutral',
+							'class': 'rn-btn rn-btn-sm',
 							'click': function() {
 								api.pluginLogs(id).then(function(r) {
 									pluginLogsMap[id] = (r && r.logs) || [];
@@ -416,7 +419,7 @@ return view.extend({
 						}, 'Обновить журнал'),
 						E('button', {
 							'type': 'button',
-							'class': 'btn cbi-button-neutral',
+							'class': 'rn-btn rn-btn-sm',
 							'click': function() {
 								api.pluginClearLogs(id).then(function() {
 									pluginLogsMap[id] = [];
@@ -426,7 +429,7 @@ return view.extend({
 						}, 'Очистить журнал'),
 						E('button', {
 							'type': 'button',
-							'class': 'btn cbi-button-negative',
+							'class': 'rn-btn rn-btn-sm rn-btn-danger',
 							'click': function() {
 								if (!confirm('Удалить плагин «' + (m.name || id) + '»? Серверы с этим протоколом перестанут подключаться.')) return;
 								api.pluginRemove(id).then(function(r) {
@@ -441,19 +444,19 @@ return view.extend({
 						}, 'Удалить плагин')
 					]));
 
-					card.appendChild(E('div', { 'class': 'rynet-plugin-body' }, bodyChildren));
+					itemEl.appendChild(E('div', { 'class': 'rn-plugin-body' }, bodyChildren));
 				}
 
-				listWrap.appendChild(card);
+				listWrap.appendChild(itemEl);
 			});
 		}
 
-		// Install from file (.rnp / .wasm) via chunked base64 upload
-		var fileInput = E('input', { 'type': 'file', 'accept': '.rnp,.wasm' });
-		var uploadNote = E('div', { 'class': 'rynet-note' }, '');
+		// Install panel (segmented: File vs URL)
+		var fileInput = E('input', { 'type': 'file', 'accept': '.rnp,.wasm', 'class': 'rn-input' });
+		var uploadNote = E('div', { 'class': 'rn-note' }, '');
 		var btnUpload = E('button', {
 			'type': 'button',
-			'class': 'btn cbi-button-apply',
+			'class': 'rn-btn rn-btn-primary',
 			'click': function() {
 				var file = fileInput.files && fileInput.files[0];
 				if (!file) {
@@ -510,14 +513,13 @@ return view.extend({
 				};
 				reader.readAsArrayBuffer(file);
 			}
-		}, 'Проверить и установить файл');
+		}, 'Проверить и установить');
 
-		// Install from URL
-		var urlInput = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': 'https://example.com/tuic.rnp' });
-		var urlViaChk = E('input', { 'type': 'checkbox' });
+		var urlInput = E('input', { 'type': 'text', 'class': 'rn-input rn-input-mono', 'placeholder': 'https://example.com/tuic.rnp' });
+		var urlViaSw = api.makeSwitch(false);
 		var btnUrlInstall = E('button', {
 			'type': 'button',
-			'class': 'btn cbi-button-action',
+			'class': 'rn-btn rn-btn-primary',
 			'click': function() {
 				var u = urlInput.value.trim();
 				if (!/^https?:\/\//i.test(u)) {
@@ -526,43 +528,82 @@ return view.extend({
 				}
 				btnUrlInstall.disabled = true;
 				btnUrlInstall.textContent = 'Загрузка…';
-				api.pluginInspect('', u, urlViaChk.checked ? '1' : '0').then(function(r) {
+				api.pluginInspect('', u, urlViaSw.chk.checked ? '1' : '0').then(function(r) {
 					btnUrlInstall.disabled = false;
-					btnUrlInstall.textContent = 'Загрузить по ссылке';
+					btnUrlInstall.textContent = 'Загрузить и проверить';
 					if (r && r.error) ui.addNotification(null, E('p', r.error), 'danger');
-					else if (r && r.info) showInspectModal(r.info, { url: u, viaProxy: urlViaChk.checked });
+					else if (r && r.info) showInspectModal(r.info, { url: u, viaProxy: urlViaSw.chk.checked });
 				}).catch(function(e) {
 					btnUrlInstall.disabled = false;
-					btnUrlInstall.textContent = 'Загрузить по ссылке';
+					btnUrlInstall.textContent = 'Загрузить и проверить';
 					ui.addNotification(null, E('p', '' + e), 'danger');
 				});
 			}
-		}, 'Загрузить по ссылке');
+		}, 'Загрузить и проверить');
 
+		var filePane = E('div', { 'class': 'rn-form-grid', 'style': 'margin-top:14px' }, [
+			E('div', { 'class': 'rn-field' }, [
+				E('label', { 'class': 'rn-field-label' }, 'Файл плагина (.rnp или .wasm, до 16 МБ)'),
+				fileInput
+			]),
+			E('div', { 'class': 'rn-actions' }, [btnUpload, uploadNote])
+		]);
+
+		var urlPane = E('div', { 'style': 'display:none;margin-top:14px' }, [
+			E('div', { 'class': 'rn-field' }, [
+				E('label', { 'class': 'rn-field-label' }, 'Прямая ссылка на плагин (.rnp или .wasm)'),
+				urlInput
+			]),
+			E('div', { 'class': 'rn-row', 'style': 'border-top:none;padding-bottom:0' }, [
+				E('div', { 'class': 'rn-row-info' }, [
+					E('div', { 'class': 'rn-row-label' }, 'Скачивать через активный VPN'),
+					E('div', { 'class': 'rn-row-desc' }, 'Включите, если источник плагина заблокирован напрямую')
+				]),
+				E('div', { 'class': 'rn-row-ctrl' }, [urlViaSw.el, btnUrlInstall])
+			])
+		]);
+
+		var installModeSeg = api.makeSegmented([
+			{ value: 'file', label: 'Из файла (.rnp / .wasm)' },
+			{ value: 'url', label: 'По ссылке (URL)' }
+		], 'file', function(v) {
+			filePane.style.display = (v === 'file') ? '' : 'none';
+			urlPane.style.display = (v === 'url') ? '' : 'none';
+		});
+
+		var installSection = E('section', { 'class': 'rn-sec rn-sec-tinted', 'style': installOpen ? '' : 'display:none' }, [
+			E('div', { 'class': 'rn-sec-head' }, [
+				E('h2', { 'class': 'rn-h2' }, 'Установка плагина'),
+				installModeSeg.el
+			]),
+			filePane,
+			urlPane
+		]);
+
+		var btnToggleInstall = E('button', {
+			'type': 'button',
+			'class': 'rn-btn rn-btn-primary',
+			'click': function() {
+				installOpen = !installOpen;
+				installSection.style.display = installOpen ? '' : 'none';
+				btnToggleInstall.textContent = installOpen ? 'Скрыть установку' : '+ Установить плагин';
+			}
+		}, installOpen ? 'Скрыть установку' : '+ Установить плагин');
+
+		updateCount();
 		renderList();
 
-		return E('div', { 'class': 'rynet-wrap' }, [
-			E('div', { 'class': 'rynet-card' }, [
-				E('div', { 'class': 'rynet-card-title' }, 'Плагины ryNet (WASM .rnp)'),
-				E('div', { 'class': 'rynet-note' }, 'Добавляют новые протоколы, транспорты и провайдеров (например, TUIC, AmneziaWG/WireGuard, Mullvad, Simple-Obfs) без пересборки прошивки. Каждый плагин исполняется в изолированной WASM-песочнице wasmi с ограничением памяти, CPU и сети. Секреты плагинов шифруются ключом роутера (ChaCha20-Poly1305).')
-			]),
-			E('div', { 'class': 'rynet-grid-2' }, [
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Установить из файла (.rnp / .wasm)'),
-					E('div', { 'class': 'rynet-row' }, [fileInput]),
-					E('div', { 'class': 'rynet-row' }, [btnUpload, uploadNote])
-				]),
-				E('div', { 'class': 'rynet-card' }, [
-					E('div', { 'class': 'rynet-card-title' }, 'Установить по ссылке'),
-					E('div', { 'class': 'rynet-row' }, [
-						E('div', { 'class': 'rynet-field' }, [urlInput])
-					]),
-					E('div', { 'class': 'rynet-row' }, [
-						E('label', { 'class': 'rynet-switch' }, [urlViaChk, 'Скачивать через активный VPN']),
-						btnUrlInstall
+		return E('div', { 'class': 'rn-page' }, [
+			E('header', { 'class': 'rn-topbar' }, [
+				E('div', { 'class': 'rn-topbar-left' }, [
+					E('div', { 'class': 'rn-topbar-stack' }, [
+						E('h1', { 'class': 'rn-h1' }, 'Плагины протоколов'),
+						countEl
 					])
-				])
+				]),
+				E('div', { 'class': 'rn-actions' }, [btnToggleInstall])
 			]),
+			installSection,
 			listWrap
 		]);
 	},
