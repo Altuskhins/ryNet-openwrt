@@ -165,6 +165,7 @@ const out = {
 	sniff_exclude: asList(rules.sniff_exclude),
 	sniff_bypass_delay_ms: asInt(main.sniff_bypass_delay_ms, 0),
 	dnsmasq_nftset: asBool(main.dnsmasq_nftset, false),
+	bypass_ru_direct: asBool(main.bypass_ru_direct, false),
 	ipv4_only: asBool(main.ipv4_only, false),
 	keepalive: asBool(main.keepalive, false),
 	socks_enabled: asBool(main.socks_enabled, false),

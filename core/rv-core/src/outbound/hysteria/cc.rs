@@ -13,12 +13,17 @@ const CWND_MULTIPLIER: f64 = 2.0;
 
 pub struct Factory {
     pub brutal_bps: Arc<AtomicU64>,
+    pub fixed: bool,
     pub bbr: Arc<BbrConfig>,
 }
 
 impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
-        Box::new(Switch { bbr: self.bbr.clone().build(now, mtu), bps: self.brutal_bps.clone(), brutal: Brutal::new(now, mtu) })
+        Box::new(Switch {
+            bbr: self.bbr.clone().build(now, mtu),
+            bps: self.brutal_bps.clone(),
+            brutal: Brutal { fixed: self.fixed, ..Brutal::new(now, mtu) },
+        })
     }
 }
 
@@ -107,11 +112,12 @@ struct Brutal {
     ack_rate: f64,
     rtt: Duration,
     mtu: u64,
+    fixed: bool,
 }
 
 impl Brutal {
     fn new(start: Instant, mtu: u16) -> Self {
-        Self { start, slots: [Slot::default(); SLOTS], ack_rate: 1.0, rtt: Duration::ZERO, mtu: mtu as u64 }
+        Self { start, slots: [Slot::default(); SLOTS], ack_rate: 1.0, rtt: Duration::ZERO, mtu: mtu as u64, fixed: false }
     }
 
     fn slot(&mut self, now: Instant) -> &mut Slot {
@@ -130,7 +136,8 @@ impl Brutal {
             acked += s.acked;
             lost += s.lost;
         }
-        self.ack_rate = if acked + lost < MIN_SAMPLES { 1.0 } else { (acked as f64 / (acked + lost) as f64).max(MIN_ACK_RATE) };
+        self.ack_rate =
+            if self.fixed || acked + lost < MIN_SAMPLES { 1.0 } else { (acked as f64 / (acked + lost) as f64).max(MIN_ACK_RATE) };
     }
 
     fn on_ack(&mut self, now: Instant, rtt: Duration) {
@@ -166,11 +173,15 @@ mod tests {
         b.on_loss(now, 10);
         assert!((b.ack_rate - 0.9).abs() < 1e-9);
         assert_eq!(b.window(1_000_000), 222222);
+        b.fixed = true;
+        b.on_loss(now, 10);
+        assert_eq!(b.window(1_000_000), 200000);
     }
     #[test]
     fn pacing_rate_is_independent_of_twice_bdp_window() {
         let now = Instant::now();
-        let factory = Arc::new(Factory { brutal_bps: Arc::new(AtomicU64::new(1_000_000)), bbr: Arc::new(BbrConfig::default()) });
+        let factory =
+            Arc::new(Factory { brutal_bps: Arc::new(AtomicU64::new(1_000_000)), fixed: false, bbr: Arc::new(BbrConfig::default()) });
         let mut cc = factory.build(now, 1280).into_any().downcast::<Switch>().ok().unwrap();
         cc.brutal.on_ack(now, Duration::from_millis(100));
         assert_eq!(cc.window(), 200000);
@@ -184,7 +195,8 @@ mod admission_test {
     #[test]
     fn low_rtt_brutal_can_send_a_full_datagram_instead_of_stalling() {
         let now = Instant::now();
-        let factory = Arc::new(Factory { brutal_bps: Arc::new(AtomicU64::new(1_000_000)), bbr: Arc::new(BbrConfig::default()) });
+        let factory =
+            Arc::new(Factory { brutal_bps: Arc::new(AtomicU64::new(1_000_000)), fixed: false, bbr: Arc::new(BbrConfig::default()) });
         let mut cc = factory.build(now, 1280).into_any().downcast::<Switch>().ok().unwrap();
         cc.brutal.on_ack(now, Duration::from_micros(20));
         assert_eq!(cc.window(), 1280);

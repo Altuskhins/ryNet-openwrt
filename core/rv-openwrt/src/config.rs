@@ -155,6 +155,8 @@ pub struct RuntimeConfig {
     pub sniff_exclude: Vec<String>,
     pub sniff_bypass_delay_ms: u64,
     pub dnsmasq_nftset: bool,
+    /// Optional kernel-level geoip:ru direct bypass in selective/devices_only mode (OFF by default).
+    pub bypass_ru_direct: bool,
     pub ipv4_only: bool,
     pub keepalive: bool,
     pub socks_enabled: bool,
@@ -180,6 +182,9 @@ pub struct RuntimeConfig {
     pub split_rules: Vec<SplitRule>,
     pub devices: Vec<DevicePolicy>,
     pub server_ips: Vec<IpAddr>,
+    /// Short-TTL DNS answers resolved during `prepare` and handed off to `serve` to avoid a duplicate lookup.
+    pub server_hosts: HashMap<String, Vec<IpAddr>>,
+    pub server_hosts_ts: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -219,6 +224,7 @@ impl Default for RuntimeConfig {
             sniff_exclude: Vec::new(),
             sniff_bypass_delay_ms: 0,
             dnsmasq_nftset: false,
+            bypass_ru_direct: false,
             ipv4_only: false,
             keepalive: false,
             socks_enabled: false,
@@ -244,6 +250,8 @@ impl Default for RuntimeConfig {
             split_rules: Vec::new(),
             devices: Vec::new(),
             server_ips: Vec::new(),
+            server_hosts: HashMap::new(),
+            server_hosts_ts: 0,
         }
     }
 }
@@ -589,6 +597,65 @@ impl RuntimeConfig {
         }
 
         lines.join("\n")
+    }
+
+    pub fn custom_non_direct_ip_entries(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.custom_rules_file.is_empty() {
+            return out;
+        }
+        let Ok(text) = std::fs::read_to_string(&self.custom_rules_file) else {
+            return out;
+        };
+        for raw in text.lines() {
+            let t = raw.split('#').next().unwrap_or("").trim();
+            if t.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let action = parts[2].to_ascii_uppercase();
+            if action == "DIRECT" {
+                continue;
+            }
+            let kind = parts[0].to_ascii_uppercase();
+            if matches!(kind.as_str(), "IP-CIDR" | "IP-CIDR6") {
+                out.push(parts[1].to_string());
+            } else if kind == "GEOIP" && !parts[1].eq_ignore_ascii_case("private") {
+                out.push(format!("geoip:{}", parts[1].to_ascii_lowercase()));
+            }
+        }
+        out
+    }
+
+    /// DNS sets can miss cached answers, third-party DNS and entries above the
+    /// configured limits. No suffix can rule out a CDN address in geoip:ru.
+    pub fn ru_bypass_conflict_reason(&self) -> Option<String> {
+        let enabled = if self.scope == "all_lan" { self.routing_mode == "smart" } else { self.bypass_ru_direct };
+        if !enabled {
+            return None;
+        }
+        let split = self.split_rules.iter().any(|r| {
+            r.enabled && r.match_kind == "domain" && r.action != "direct" && !r.entries.is_empty()
+        });
+        let proxy = self.proxy_domains.iter().any(|e| domain_entry_to_mihomo(e, "PROXY").is_some())
+            || self.remote_domain_lists.iter().any(|u| u.trim().starts_with("https://") || u.trim().starts_with("http://"));
+        let custom = !self.custom_rules_file.is_empty()
+            && std::fs::read_to_string(&self.custom_rules_file).is_ok_and(|text| {
+                text.lines().any(|line| {
+                    let rule = line.split('#').next().unwrap_or("").trim().to_ascii_uppercase();
+                    let kind = rule.split(',').next().unwrap_or("").trim();
+                    !rule.rsplit(',').next().is_some_and(|act| act.trim() == "DIRECT")
+                        && (kind.starts_with("DOMAIN") || matches!(kind, "GEOSITE" | "RULE-SET")
+                            || (matches!(kind, "AND" | "OR" | "NOT")
+                                && (rule.contains("DOMAIN") || rule.contains("GEOSITE") || rule.contains("RULE-SET"))))
+                })
+            });
+        (split || proxy || custom).then(|| {
+            "Прямой обход geoip:ru в nftables отключён для проверки доменных правил. DNS-наборы могут содержать не все адреса.".into()
+        })
     }
 
     pub fn is_auto(&self) -> bool {
@@ -974,21 +1041,41 @@ fn extract_plain_domain(raw: &str) -> Option<String> {
     }
 }
 
-/// Extract plain domain suffixes for `dns_rules4/6` (split rules targeting specific servers / block).
+/// Extract plain domain suffixes for `dns_rules4/6` (split rules & custom non-DIRECT domain rules).
 pub fn plain_domains_for_dnsmasq_rules(cfg: &RuntimeConfig) -> Vec<String> {
     let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        if out.len() >= 2048 {
+            return;
+        }
+        if let Some(d) = extract_plain_domain(raw)
+            && !out.iter().any(|x| x == &d)
+        {
+            out.push(d);
+        }
+    };
     for r in &cfg.split_rules {
         if !r.enabled || r.match_kind != "domain" || r.action == "direct" {
             continue;
         }
         for e in &r.entries {
-            if out.len() >= 2048 {
-                return out;
+            push(e);
+        }
+    }
+    if !cfg.custom_rules_file.is_empty()
+        && let Ok(text) = std::fs::read_to_string(&cfg.custom_rules_file)
+    {
+        for raw in text.lines() {
+            let t = raw.split('#').next().unwrap_or("").trim();
+            if t.is_empty() {
+                continue;
             }
-            if let Some(d) = extract_plain_domain(e)
-                && !out.iter().any(|x| x == &d)
+            let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+            if parts.len() >= 3
+                && !parts[2].eq_ignore_ascii_case("DIRECT")
+                && (parts[0].eq_ignore_ascii_case("DOMAIN") || parts[0].eq_ignore_ascii_case("DOMAIN-SUFFIX"))
             {
-                out.push(d);
+                push(parts[1]);
             }
         }
     }
@@ -1128,9 +1215,9 @@ mod tests {
         assert!(tr.warnings.is_empty(), "unexpected warnings: {:?}", tr.warnings);
         let router = rv_rules::Router::new(&serde_json::json!({ "rules": tr.rules }), &Default::default()).unwrap();
         let c1 = rv_rules::RouteCtx {
+            source: Some("192.168.1.99:12345".parse().unwrap()),
             domain: Some("chatgpt.openai.com"),
             ip: None,
-            source_ip: Some("192.168.1.99".parse().unwrap()),
             port: 443,
             network: rv_rules::Network::Tcp,
             protocol: Some("tls"),
@@ -1140,9 +1227,9 @@ mod tests {
         assert_eq!(router.route(&c1), rv_rules::Decision::Outbound("rynet-app1".into()));
 
         let c2 = rv_rules::RouteCtx {
+            source: Some("192.168.1.77:12345".parse().unwrap()),
             domain: Some("www.youtube.com"),
             ip: None,
-            source_ip: Some("192.168.1.77".parse().unwrap()),
             port: 443,
             network: rv_rules::Network::Tcp,
             protocol: Some("tls"),

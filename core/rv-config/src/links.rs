@@ -2,7 +2,7 @@ use base64::Engine;
 use serde_json::{Map, Value, json};
 
 pub fn parse(body: &str) -> Vec<Value> {
-    let text = decode_body(body);
+    let text = plain_text(body);
     text.lines()
         .map(str::trim)
         .filter(|l| !l.starts_with('#') && !l.starts_with("//") && l.contains("://"))
@@ -19,7 +19,7 @@ fn is_directive(line: &str) -> bool {
         || ["routing/", "autorouting/", "onadd/"].iter().any(|p| rest.starts_with(p))
 }
 
-fn decode_body(body: &str) -> String {
+pub fn plain_text(body: &str) -> String {
     let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     if !compact.contains("://")
         && let Some(b) = b64(&compact)

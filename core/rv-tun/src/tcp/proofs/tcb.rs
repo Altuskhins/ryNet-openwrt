@@ -49,6 +49,8 @@ fn check_inv(t: &Tcb) {
     if t.established {
         assert!(t.sent_data() <= t.tx.len());
         assert!(t.in_flight() as usize <= t.tx.len() + 1);
+        assert!(t.in_flight() <= t.snd_max.wrapping_sub(t.snd_una));
+        assert!(t.snd_max.wrapping_sub(t.snd_una) as usize <= t.tx.len() + 1);
     }
     assert!(t.rx.len() <= t.rx_cap);
     assert!(t.tx.len() <= t.tx_cap);

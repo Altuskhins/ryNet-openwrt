@@ -60,6 +60,14 @@ fn build_engine_from_profile(
         *guard = sys_dns.iter().map(SocketAddr::ip).collect();
     }
     rv_net::set_system_servers(effective_system_dns);
+    // Pre-seed short-TTL DNS cache from `rynetd prepare` so first dial skips a duplicate lookup
+    if !cfg.server_hosts.is_empty() && cfg.server_hosts_ts > 0 {
+        let now = sub::now_secs();
+        let age = now.saturating_sub(cfg.server_hosts_ts);
+        if age < 300 {
+            rv_net::seed_dns_cache(cfg.server_hosts.clone(), Duration::from_secs(300 - age));
+        }
+    }
     let protocol = rv_core::describe::kind(profile);
     let geo = rv_core::geo::load_dir(&cfg.geo_path());
     if sys_dns.is_empty() {
@@ -84,7 +92,6 @@ fn build_engine_from_profile(
         fake_dns: false,
         ipv4_only: cfg.ipv4_only,
         owner: cfg.has_mac_split_rules().then(mac::lan_mac_owner),
-        log_apps: false,
         sub_routing: cfg.sub_routing_json_for(routing_file),
         on_failing,
         dns: cfg.custom_dns.clone(),
@@ -98,6 +105,7 @@ fn build_engine_from_profile(
         block_quic_matched: cfg.quic_mode == "block_matched",
         direct_protect: Some(protect_mark(cfg.effective_direct_mark())),
         on_route: Some(on_route),
+        ..Options::default()
     };
     let proxy_protect = protect_mark(cfg.effective_outbound_mark());
     let engine = Rc::new(Engine::new(profile, &geo, Some(proxy_protect), &opts).map_err(|e| e.to_string())?);
@@ -156,12 +164,17 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             tokio::task::spawn_local(e.watch_balancers());
         }
         let summary = eng.routing_summary.clone();
-        let warnings = eng.warnings.clone();
+        let mut warnings = eng.warnings.clone();
+        if let Some(reason) = cfg.ru_bypass_conflict_reason() {
+            tracing::warn!("{reason}");
+            warnings.push(reason);
+        }
         tracing::info!("rynetd v{VERSION} started: server={:?} ({protocol}) scope={} {summary}", cfg.active_server, cfg.scope);
 
         rv_stats::reset(
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
         );
+        tproxy::reset_udp_stats();
         let shared = Rc::new(RefCell::new(eng));
         let now = Instant::now();
         let state = Rc::new(RefCell::new(DaemonState {
@@ -294,6 +307,7 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
         rv_net::set_system_servers(system_dns);
         let protect = protect_mark(cfg.effective_outbound_mark());
         let mut ips: Vec<IpAddr> = Vec::new();
+        let mut resolved_hosts: std::collections::HashMap<String, Vec<IpAddr>> = std::collections::HashMap::new();
         let add_host = |host: &str, ips: &mut Vec<IpAddr>| {
             let h = host.trim_matches(['[', ']']);
             if let Ok(ip) = h.parse::<IpAddr>()
@@ -321,6 +335,9 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
                         } else if let Ok(Ok(list)) =
                             tokio::time::timeout(Duration::from_secs(3), rv_net::resolve_protected(h, Some(&protect))).await
                         {
+                            if !list.is_empty() {
+                                resolved_hosts.insert(h.to_ascii_lowercase(), list.clone());
+                            }
                             for ip in list {
                                 if !ips.contains(&ip) {
                                     ips.push(ip);
@@ -341,6 +358,9 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
                     } else if let Ok(Ok(list)) =
                         tokio::time::timeout(Duration::from_secs(4), rv_net::resolve_protected(h, Some(&protect))).await
                     {
+                        if !list.is_empty() {
+                            resolved_hosts.insert(h.to_ascii_lowercase(), list.clone());
+                        }
                         for ip in list {
                             if !ips.contains(&ip) {
                                 ips.push(ip);
@@ -351,6 +371,8 @@ fn cmd_prepare(args: &[String]) -> Result<(), String> {
             }
         }
         cfg.server_ips = ips;
+        cfg.server_hosts = resolved_hosts;
+        cfg.server_hosts_ts = if cfg.server_hosts.is_empty() { 0 } else { sub::now_secs() };
         let _ = tokio::time::timeout(Duration::from_secs(10), sub::ensure_missing_geo(&cfg, Some(protect))).await;
     });
 

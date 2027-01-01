@@ -193,24 +193,23 @@ pub fn filter(data: &[u8]) {
     }
 }
 
-pub fn complete_record(data: &[u8]) {
-    let mut i = 0;
-    let tiles = loop {
-        if i == data.len() {
-            break true;
-        }
-        match data.get(i..i + 5) {
-            Some(h) if h[..3] == TLS_APPLICATION_DATA_START => {
-                let len = usize::from(u16::from_be_bytes([h[3], h[4]]));
-                if len == 0 || data.len() - i - 5 < len {
-                    break false;
-                }
-                i += 5 + len;
-            }
-            _ => break false,
-        }
-    };
-    assert_eq!(is_complete_record(data), tiles);
+pub fn record_end(data: &[u8]) {
+    let ps = pieces(data);
+    let (mut left, mut kind) = (0, 0);
+    for p in &ps {
+        let end;
+        (end, left, kind) = last_record_end(p, left, kind);
+        assert!(end <= p.len());
+        assert!(left <= 0xffff + 5);
+    }
+    let (end, left, _) = last_record_end(data, 0, 0);
+    if end > 0 {
+        assert_eq!(last_record_end(&data[..end], 0, 0), (end, 0, 0x17));
+    }
+    if left > 0 {
+        let whole = [data, &vec![0; left]].concat();
+        assert_eq!(last_record_end(&whole, 0, 0).1, 0);
+    }
     if data.is_empty() {
         return;
     }

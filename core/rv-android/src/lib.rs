@@ -108,6 +108,7 @@ fn start_app(env: &mut JNIEnv, service: &JObject, fd: jint, mtu: jint, req: &Req
         v6: Some(("fdfe:dcba:9876::1".parse().unwrap(), "fdfe:dcba:9876::2".parse().unwrap())),
         network,
         stack,
+        tso: true,
     };
     let core = app::Core::start(prepared, generation, proxy_port, tun, platform)?;
     Ok((core, tid.load(Ordering::SeqCst)))
@@ -202,11 +203,12 @@ fn countries(
         wanted.iter().filter_map(|r| rv_config::find_profile(&all, r)).filter_map(|mut p| tune.apply(&mut p).ok().map(|()| p)).collect();
     let names: Vec<String> = profiles.iter().map(|p| p.remarks.clone()).collect();
     let protect = protect_for(env, service)?;
-    let since = app::PING_CANCEL.ticket();
+    let cancel = app::ping_cancel(0);
+    let since = cancel.ticket();
     let res = app::block_on(async {
         tokio::select! {
             out = rv_core::ping::countries(profiles, protect, parallel.max(0) as usize, timeout(timeout_ms, 5000)) => out,
-            () = app::PING_CANCEL.cancelled(since) => Vec::new(),
+            () = cancel.cancelled(since) => Vec::new(),
         }
     })?;
     let map: serde_json::Map<String, Value> = names.into_iter().zip(res).filter_map(|(n, c)| Some((n, json!(c?)))).collect();
@@ -367,6 +369,7 @@ pub extern "system" fn Java_dev_yzewe_rynet_core_Native_traffic<'l>(mut env: JNI
 pub extern "system" fn Java_dev_yzewe_rynet_core_Native_ping<'l>(
     mut env: JNIEnv<'l>,
     _cls: JClass<'l>,
+    scope: jint,
     service: JObject<'l>,
     config: JString<'l>,
     remarks: JString<'l>,
@@ -384,7 +387,7 @@ pub extern "system" fn Java_dev_yzewe_rynet_core_Native_ping<'l>(
     let tune = jstr(&mut env, &tune);
     let opts = rv_core::ping::Opts::for_batch(parallel.max(0) as usize, timeout_ms.max(0) as u64, &ping_url);
     let r = protect_for(&mut env, &service).and_then(|protect| {
-        app::ping(&config_file(&config)?, &remarks, &tune, mode, opts, protect, |name, ms, err| {
+        app::ping(scope, &config_file(&config)?, &remarks, &tune, mode, opts, protect, |name, ms, err| {
             if sink.is_null() {
                 return;
             }
@@ -425,8 +428,8 @@ pub extern "system" fn Java_dev_yzewe_rynet_core_Native_speedtest<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_yzewe_rynet_core_Native_pingCancel(_env: JNIEnv, _cls: JClass) {
-    app::PING_CANCEL.cancel();
+pub extern "system" fn Java_dev_yzewe_rynet_core_Native_pingCancel(_env: JNIEnv, _cls: JClass, scope: jint) {
+    app::ping_cancel(scope).cancel();
 }
 
 #[unsafe(no_mangle)]

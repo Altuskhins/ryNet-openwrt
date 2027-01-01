@@ -50,6 +50,7 @@ pub struct Config {
     max_post: Range,
     min_interval: Range,
     xmux_config: Xmux,
+    pub h2: rv_tls::http2::Params,
     download: Option<Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,24 +198,6 @@ fn query_append(path: &mut String, key: &str, val: &str) {
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     *path = format!("{}?{}", base, pairs.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&"));
 }
-pub fn random_text(n: usize, alphabet: &[u8]) -> String {
-    let rng = SystemRandom::new();
-    let mut out = String::with_capacity(n);
-    if alphabet.is_empty() || alphabet.len() > 256 {
-        return out;
-    }
-    let limit = 256 - 256 % alphabet.len();
-    let mut b = vec![0u8; n + n / 4 + 16];
-    while out.len() < n {
-        if rng.fill(&mut b).is_err() {
-            break;
-        }
-        for &x in b.iter().filter(|&&x| (x as usize) < limit).take(n - out.len()) {
-            out.push(alphabet[x as usize % alphabet.len()] as char);
-        }
-    }
-    out
-}
 pub(crate) const HPACK_BITS: [u8; 257] = [
     13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28, 6, 10,
     10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7,
@@ -236,7 +219,7 @@ fn padding(n: usize, method: &str) -> String {
         return "X".repeat(n);
     }
     let chars = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let mut s = random_text(((n as f64) / 0.8).ceil() as usize, chars);
+    let mut s = crate::browser::random_text(((n as f64) / 0.8).ceil() as usize, chars);
     for i in 0..150 {
         let h = huffman_len(&s);
         if (h as i64 - n as i64).abs() <= 2 {
@@ -265,6 +248,23 @@ fn padding_valid(s: &str, r: Range, method: &str) -> bool {
         (s.len() as i64) >= r.from && (s.len() as i64) <= r.to
     }
 }
+fn h2_params(v: Option<&Value>) -> Result<rv_tls::http2::Params, String> {
+    let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Default::default()) };
+    if !v.is_object() {
+        return Err("xhttp: h2Params must be an object".into());
+    }
+    let size = |k: &str| match get(v, k) {
+        None | Some(Value::Null) => Ok(0),
+        Some(n) => n.as_i64().map(|n| u32::try_from(n).unwrap_or(0)).ok_or_else(|| format!("xhttp: h2Params.{k} must be a number")),
+    };
+    Ok(rv_tls::http2::Params {
+        header_table: size("MaxDecoderHeaderTableSize")?,
+        read_frame: size("MaxReadFrameSize")?,
+        connection_window: size("MaxReceiveBufferPerConnection")?,
+        stream_window: size("MaxReceiveBufferPerStream")?,
+    })
+}
+
 impl Config {
     pub fn from_json(v: &Value) -> Result<Config, String> {
         let mut c = v.clone();
@@ -381,6 +381,7 @@ impl Config {
             max_post: capped(or_default(range(&c, "scMaxEachPostBytes", POST_DEFAULT), POST_DEFAULT), POST_MAX),
             min_interval: or_default(range(&c, "scMinPostsIntervalMs", INTERVAL_DEFAULT), INTERVAL_DEFAULT),
             xmux_config: xm,
+            h2: h2_params(get(&c, "h2Params"))?,
             download: get(&c, "downloadSettings").filter(|d| !d.is_null()).cloned(),
         })
     }
@@ -453,7 +454,7 @@ impl Config {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             return format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
         }
-        random_text(n, table.as_bytes())
+        crate::browser::random_text(n, table.as_bytes())
     }
     fn make(&self, session: Option<&str>, seq: Option<&str>, upload: bool, payload: Option<Vec<u8>>) -> Request {
         let packet = payload.is_some();
@@ -761,14 +762,6 @@ mod tests {
         let mut p = "/x?a=%2Fb&c=d+e".to_string();
         query_append(&mut p, "x_padding", "XX");
         assert_eq!(p, "/x?a=%2Fb&c=d+e&x_padding=XX");
-    }
-    #[test]
-    fn random_text_terminates_for_power_of_two_alphabets() {
-        for len in [1usize, 2, 16, 64, 62, 256] {
-            let alphabet: Vec<u8> = (0..len).map(|i| b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"[i % 64]).collect();
-            assert_eq!(random_text(40, &alphabet).len(), 40, "alphabet of {len}");
-        }
-        assert_eq!(random_text(8, b""), "");
     }
     #[test]
     fn parses_ranges_and_numeric_values() {

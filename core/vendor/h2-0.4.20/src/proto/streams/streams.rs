@@ -350,9 +350,11 @@ where
             stream.content_length = ContentLength::Head;
         }
 
+        let alone = !me.counts.has_streams() && !me.actions.send.has_pending_open();
+
         // Convert the message
         let headers =
-            client::Peer::convert_send_message(stream_id, request, protocol, pseudo_order, end_of_stream)?;
+            client::Peer::convert_send_message(stream_id, request, protocol, pseudo_order, alone, end_of_stream)?;
 
         let mut stream = me.store.insert(stream.id, stream);
 

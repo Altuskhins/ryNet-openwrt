@@ -419,6 +419,7 @@ fn emit_client_hello_for_retry(
             S::RSA_PSS_SHA512, S::RSA_PKCS1_SHA512, S::RSA_PKCS1_SHA1,
         ]);
         exts.application_settings = exts.protocols.clone();
+        exts.trust_anchors = Some(PayloadU16::new(config.trust_anchors.clone()));
         if exts.certificate_compression_algorithms.is_some() {
             exts.certificate_compression_algorithms = Some(vec![CertificateCompressionAlgorithm::Brotli]);
         }

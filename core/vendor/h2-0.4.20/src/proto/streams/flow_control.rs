@@ -23,7 +23,11 @@ pub enum WindowRefresh {
     #[default]
     Half,
     Quarter,
-    GoMin,
+    Above {
+        stream: WindowSize,
+        connection: WindowSize,
+        on_receipt: bool,
+    },
 }
 
 #[test]
@@ -98,7 +102,7 @@ impl FlowControl {
     /// available bytes does not reach the threshold, this returns `None`.
     ///
     /// This represents pending outbound WINDOW_UPDATE frames.
-    pub fn unclaimed_capacity(&self, refresh: WindowRefresh) -> Option<WindowSize> {
+    pub fn unclaimed_capacity(&self, refresh: WindowRefresh, of_connection: bool) -> Option<WindowSize> {
         let available = self.available;
 
         if self.window_size >= available {
@@ -109,7 +113,8 @@ impl FlowControl {
         let threshold = match refresh {
             WindowRefresh::Half => self.window_size.0 / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR,
             WindowRefresh::Quarter => available.0 / 4,
-            WindowRefresh::GoMin => (4 << 10).min(self.window_size.0.max(0)),
+            WindowRefresh::Above { connection, .. } if of_connection => connection as i32 + 1,
+            WindowRefresh::Above { stream, .. } => stream as i32 + 1,
         };
 
         if unclaimed < threshold {

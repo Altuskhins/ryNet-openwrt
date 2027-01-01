@@ -1,20 +1,143 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rv_core::engine::Owner;
 
-const REFRESH_MIN: Duration = Duration::from_secs(3);
+const RETRY_WORKER: Duration = Duration::from_secs(3);
 const REFRESH_MAX_AGE: Duration = Duration::from_secs(12);
+const FAST_MISS_MIN: Duration = Duration::from_millis(250);
+
+type Neighbors = HashMap<IpAddr, String>;
+type Collector = Arc<dyn Fn() -> Neighbors + Send + Sync>;
 
 #[derive(Default)]
-struct MacTable {
-    by_ip: HashMap<IpAddr, String>,
+struct MacTableState {
+    snapshot: Neighbors,
     refreshed: Option<Instant>,
+    last_start: Option<Instant>,
+    wake_requested: bool,
+    bg_running: bool,
+    shutdown: bool,
 }
 
-pub fn collect_lan_neighbors() -> HashMap<IpAddr, String> {
+type Shared = Arc<(Mutex<MacTableState>, Condvar)>;
+
+struct AsyncMacCache {
+    shared: Shared,
+    full: Collector,
+    fast: Collector,
+}
+
+struct Running(Shared);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.0.0.lock() {
+            st.bg_running = false;
+        }
+    }
+}
+
+impl AsyncMacCache {
+    fn spawn(full: impl Fn() -> Neighbors + Send + Sync + 'static, fast: impl Fn() -> Neighbors + Send + Sync + 'static) -> Self {
+        let cache = Self { shared: Shared::default(), full: Arc::new(full), fast: Arc::new(fast) };
+        cache.start_worker();
+        cache
+    }
+
+    fn start_worker(&self) {
+        {
+            let Ok(mut st) = self.shared.0.lock() else { return };
+            if st.bg_running || st.shutdown || st.last_start.is_some_and(|t| t.elapsed() < RETRY_WORKER) {
+                return;
+            }
+            st.last_start = Some(Instant::now());
+            st.bg_running = true;
+        }
+        // The guard is dropped even if spawn fails. A later lookup can retry
+        // without ever calling a collector on the single-threaded executor.
+        let running = Running(self.shared.clone());
+        let (fast, full) = (self.fast.clone(), self.full.clone());
+        let worker = std::thread::Builder::new().name("rynet-mac".into()).spawn(move || {
+            let (lock, wake) = &*running.0;
+            let mut last_full = Instant::now();
+            let mut last_fast = None::<Instant>;
+            loop {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let do_full = loop {
+                    if st.shutdown {
+                        return;
+                    }
+                    let full_wait = REFRESH_MAX_AGE.saturating_sub(last_full.elapsed());
+                    let fast_wait = if st.wake_requested || st.refreshed.is_none() {
+                        last_fast.map_or(Duration::ZERO, |t| FAST_MISS_MIN.saturating_sub(t.elapsed()))
+                    } else {
+                        full_wait
+                    };
+                    let wait = full_wait.min(fast_wait);
+                    if wait.is_zero() {
+                        break full_wait.is_zero();
+                    }
+                    st = wake.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0;
+                };
+                let initial = st.refreshed.is_none();
+                st.wake_requested = false;
+                drop(st);
+
+                // Do all I/O outside the mutex. Publish the fast snapshot first
+                // so a slow ip(8) subprocess never holds up a new client.
+                let map = if do_full { full() } else { fast() };
+                let now = Instant::now();
+                if do_full {
+                    last_full = now;
+                } else if !initial {
+                    last_fast = Some(now);
+                }
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if do_full || st.refreshed.is_none() {
+                    st.snapshot = map;
+                } else {
+                    st.snapshot.extend(map);
+                }
+                st.refreshed = Some(now);
+                wake.notify_all();
+            }
+        });
+        if let Err(e) = worker {
+            tracing::warn!("mac refresher thread failed to start ({e}), will retry on lookup");
+        }
+    }
+
+    fn lookup(&self, ip: IpAddr) -> Option<String> {
+        let (lock, wake) = &*self.shared;
+        let mut st = lock.lock().ok()?;
+        let mac = st.snapshot.get(&ip).cloned();
+        if !st.bg_running {
+            drop(st);
+            self.start_worker();
+        } else if mac.is_none() && !st.wake_requested {
+            st.wake_requested = true;
+            wake.notify_one();
+        }
+        mac
+    }
+}
+
+impl Drop for AsyncMacCache {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+        }
+        wake.notify_all();
+    }
+}
+
+/// Non-forking neighbor collector: reads `/tmp/dhcp.leases`, `/proc/net/arp`, and (on Linux)
+/// queries the kernel neighbor table directly via `NETLINK_ROUTE` `RTM_GETNEIGH` (~0.1ms, zero subprocess).
+pub fn collect_fast_lan_neighbors() -> HashMap<IpAddr, String> {
     let mut map = HashMap::new();
     if let Ok(leases) = std::fs::read_to_string("/tmp/dhcp.leases") {
         parse_dhcp_leases(&leases, &mut map);
@@ -22,7 +145,14 @@ pub fn collect_lan_neighbors() -> HashMap<IpAddr, String> {
     if let Ok(arp) = std::fs::read_to_string("/proc/net/arp") {
         parse_proc_arp(&arp, &mut map);
     }
-    // IPv6 NDP neighbors (critical for dual-stack LAN clients like Android/iOS/Windows!)
+    #[cfg(target_os = "linux")]
+    collect_netlink_neighbors(&mut map);
+    map
+}
+
+pub fn collect_lan_neighbors() -> HashMap<IpAddr, String> {
+    let mut map = collect_fast_lan_neighbors();
+    // Subprocess fallback (runs only in background thread or if netlink returned nothing for IPv6)
     if let Ok(out) = std::process::Command::new("ip").args(["-6", "neigh", "show"]).output()
         && out.status.success()
     {
@@ -38,29 +168,135 @@ pub fn collect_lan_neighbors() -> HashMap<IpAddr, String> {
     map
 }
 
-impl MacTable {
-    fn refresh(&mut self) {
-        self.refreshed = Some(Instant::now());
-        let map = collect_lan_neighbors();
-        if !map.is_empty() {
-            self.by_ip = map;
-        }
-    }
+/// Direct kernel `NETLINK_ROUTE` `RTM_GETNEIGH` dump for both IPv4 ARP and IPv6 NDP (zero `fork`/`exec`).
+#[cfg(target_os = "linux")]
+fn collect_netlink_neighbors(out: &mut HashMap<IpAddr, String>) {
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
-    fn lookup(&mut self, ip: IpAddr) -> Option<String> {
-        let age = self.refreshed.map(|t| t.elapsed());
-        if age.is_none_or(|d| d >= REFRESH_MAX_AGE) {
-            self.refresh();
-            return self.by_ip.get(&ip).cloned();
+    const RTM_NEWNEIGH: u16 = 28;
+    const RTM_GETNEIGH: u16 = 30;
+    const NLM_F_REQUEST: u16 = 0x01;
+    const NLM_F_ROOT: u16 = 0x100;
+    const NLM_F_MATCH: u16 = 0x200;
+    const NLMSG_DONE: u16 = 3;
+    const NLMSG_ERROR: u16 = 2;
+    const NDA_DST: u16 = 1;
+    const NDA_LLADDR: u16 = 2;
+    const NUD_INCOMPLETE: u16 = 0x01;
+    const NUD_FAILED: u16 = 0x20;
+    const NUD_NOARP: u16 = 0x40;
+
+    unsafe {
+        let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE);
+        if fd < 0 {
+            return;
         }
-        if let Some(mac) = self.by_ip.get(&ip) {
-            return Some(mac.clone());
+        let tv = libc::timeval { tv_sec: 0, tv_usec: 100_000 };
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        let mut sa: libc::sockaddr_nl = std::mem::zeroed();
+        sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        if libc::bind(fd, (&sa as *const libc::sockaddr_nl).cast(), std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t) < 0 {
+            libc::close(fd);
+            return;
         }
-        if age.is_none_or(|d| d >= REFRESH_MIN) {
-            self.refresh();
-            return self.by_ip.get(&ip).cloned();
+
+        // nlmsghdr (16B) + ndmsg (12B) = 28B
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&(28u32).to_ne_bytes());
+        req[4..6].copy_from_slice(&RTM_GETNEIGH.to_ne_bytes());
+        req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ROOT | NLM_F_MATCH).to_ne_bytes());
+        req[8..12].copy_from_slice(&(1u32).to_ne_bytes());
+        req[16] = libc::AF_UNSPEC as u8; // ndm_family = AF_UNSPEC (both v4 and v6)
+
+        if libc::send(fd, req.as_ptr().cast(), req.len(), 0) < 0 {
+            libc::close(fd);
+            return;
         }
-        None
+
+        let mut buf = [0u8; 16384];
+        for _ in 0..32 {
+            let n = libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0);
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            let total = n as usize;
+            let mut off = 0usize;
+            let mut done = false;
+            while off + 16 <= total {
+                let nl_len = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+                let nl_type = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+                if nl_len < 16 || off + nl_len > total {
+                    done = true;
+                    break;
+                }
+                if nl_type == NLMSG_DONE || nl_type == NLMSG_ERROR {
+                    done = true;
+                    break;
+                }
+                if nl_type == RTM_NEWNEIGH && nl_len >= 28 {
+                    let family = buf[off + 16];
+                    let state = u16::from_ne_bytes([buf[off + 24], buf[off + 25]]);
+                    if state != 0 && (state & (NUD_INCOMPLETE | NUD_FAILED | NUD_NOARP)) == 0 {
+                        let mut dst_ip: Option<IpAddr> = None;
+                        let mut mac: Option<String> = None;
+                        let mut aoff = off + 28;
+                        let msg_end = off + nl_len;
+                        while aoff + 4 <= msg_end {
+                            let rta_len = u16::from_ne_bytes([buf[aoff], buf[aoff + 1]]) as usize;
+                            let rta_type = u16::from_ne_bytes([buf[aoff + 2], buf[aoff + 3]]);
+                            if rta_len < 4 || aoff + rta_len > msg_end {
+                                break;
+                            }
+                            let val = &buf[aoff + 4..aoff + rta_len];
+                            if rta_type == NDA_DST {
+                                if i32::from(family) == libc::AF_INET && val.len() == 4 {
+                                    dst_ip = Some(IpAddr::V4(Ipv4Addr::new(val[0], val[1], val[2], val[3])));
+                                } else if i32::from(family) == libc::AF_INET6 && val.len() == 16 {
+                                    let arr: [u8; 16] = val.try_into().unwrap();
+                                    dst_ip = Some(IpAddr::V6(Ipv6Addr::from(arr)));
+                                }
+                            } else if rta_type == NDA_LLADDR && val.len() == 6 {
+                                if val.iter().any(|&b| b != 0) {
+                                    mac = Some(format!(
+                                        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                                        val[0], val[1], val[2], val[3], val[4], val[5]
+                                    ));
+                                }
+                            }
+                            let aligned = (rta_len + 3) & !3;
+                            if aligned == 0 {
+                                break;
+                            }
+                            aoff += aligned;
+                        }
+                        if let (Some(ip), Some(m)) = (dst_ip, mac) {
+                            out.insert(ip, m);
+                        }
+                    }
+                }
+                let aligned = (nl_len + 3) & !3;
+                if aligned == 0 {
+                    break;
+                }
+                off += aligned;
+            }
+            if done {
+                break;
+            }
+        }
+        libc::close(fd);
     }
 }
 
@@ -122,26 +358,17 @@ pub fn parse_ip_neigh(text: &str, out: &mut HashMap<IpAddr, String>) {
     }
 }
 
-/// Returns an `rv_core::engine::Owner` hook that maps LAN client source IPs (both IPv4 and IPv6)
-/// to lowercase MAC addresses (`"aa:bb:cc:dd:ee:ff"`) using `/tmp/dhcp.leases`, `/proc/net/arp`,
-/// and `ip neigh show`, enabling resilient MAC-based per-server split routing even on dual-stack
-/// devices or when DHCP leases rotate.
+/// Only the worker reads leases, ARP, and Netlink. Lookups signal a miss and
+/// return immediately, leaving the executor free while the snapshot refreshes.
 pub fn lan_mac_owner() -> Owner {
-    let table = Arc::new(Mutex::new(MacTable::default()));
-    {
-        if let Ok(mut guard) = table.lock() {
-            guard.refresh();
-        }
-    }
-    Arc::new(move |_tcp: bool, src: SocketAddr, _dst: SocketAddr| {
-        let mut guard = table.lock().ok()?;
-        guard.lookup(src.ip())
-    })
+    let cache = Arc::new(AsyncMacCache::spawn(collect_lan_neighbors, collect_fast_lan_neighbors));
+    Arc::new(move |_tcp: bool, src: SocketAddr, _dst: SocketAddr| cache.lookup(src.ip()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn parses_arp_dhcp_and_ipv6_neigh() {
@@ -175,5 +402,51 @@ fd46:4ec4:ad64::98 dev br-lan INCOMPLETE
         assert_eq!(map.get(&"192.168.1.111".parse().unwrap()).map(String::as_str), Some("04:00:6e:7e:da:37"));
         assert!(!map.contains_key(&"fd46:4ec4:ad64::99".parse().unwrap()));
         assert!(!map.contains_key(&"fd46:4ec4:ad64::98".parse().unwrap()));
+    }
+
+    fn wait_for_mac(cache: &AsyncMacCache, ip: IpAddr) {
+        let (lock, wake) = &*cache.shared;
+        let (st, _) = wake.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(3), |st| !st.snapshot.contains_key(&ip)).unwrap();
+        assert!(st.snapshot.contains_key(&ip));
+    }
+
+    #[test]
+    fn new_device_is_collected_off_the_lookup_thread() {
+        let initial = "192.168.1.10".parse().unwrap();
+        let new_ip = "192.168.1.20".parse().unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let flag = ready.clone();
+        let caller = std::thread::current().id();
+        let cache = AsyncMacCache::spawn(HashMap::new, move || {
+            assert_ne!(std::thread::current().id(), caller);
+            let mut map = HashMap::from([(initial, "aa:bb:cc:dd:ee:01".into())]);
+            if flag.load(Ordering::SeqCst) {
+                map.insert(new_ip, "aa:bb:cc:dd:ee:02".into());
+            }
+            map
+        });
+        wait_for_mac(&cache, initial);
+        assert_eq!(cache.lookup(initial).as_deref(), Some("aa:bb:cc:dd:ee:01"));
+        ready.store(true, Ordering::SeqCst);
+        assert_eq!(cache.lookup(new_ip), None);
+        wait_for_mac(&cache, new_ip);
+        assert_eq!(cache.lookup(new_ip).as_deref(), Some("aa:bb:cc:dd:ee:02"));
+    }
+
+    #[test]
+    fn missing_worker_restarts_without_inline_io() {
+        let ip = "192.168.1.30".parse().unwrap();
+        let caller = std::thread::current().id();
+        let cache = AsyncMacCache {
+            shared: Shared::default(),
+            full: Arc::new(HashMap::new),
+            fast: Arc::new(move || {
+                assert_ne!(std::thread::current().id(), caller);
+                HashMap::from([(ip, "aa:bb:cc:dd:ee:03".into())])
+            }),
+        };
+        assert_eq!(cache.lookup(ip), None);
+        wait_for_mac(&cache, ip);
+        assert_eq!(cache.lookup(ip).as_deref(), Some("aa:bb:cc:dd:ee:03"));
     }
 }

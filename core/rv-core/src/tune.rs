@@ -10,6 +10,10 @@ pub(crate) fn members(profile: &Profile) -> Vec<&rv_config::Outbound> {
     all.retain(|o| !o.tag.starts_with(APP));
     all
 }
+pub(crate) fn pinned(tag: &str) -> bool {
+    tag.starts_with(APP)
+}
+
 pub(crate) const FRAGMENT: &str = "rynet-fragment";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

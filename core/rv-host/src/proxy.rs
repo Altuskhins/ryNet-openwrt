@@ -9,9 +9,11 @@ use rv_core::engine::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::EngineHandler;
+
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
-pub async fn serve(listener: TcpListener, engine: impl Fn() -> Rc<Engine>) {
+pub async fn serve(listener: TcpListener, h: Rc<EngineHandler>) {
     let mut conns = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -20,10 +22,15 @@ pub async fn serve(listener: TcpListener, engine: impl Fn() -> Rc<Engine>) {
                     tokio::time::sleep(ACCEPT_RETRY).await;
                     continue;
                 };
-                let engine = engine();
+                let (engine, mut flows) = h.flow();
                 conns.spawn_local(async move {
-                    if let Err(e) = handle(&engine, s, src).await {
-                        tracing::debug!(target: "rv::core", "proxy conn: {e}");
+                    tokio::select! {
+                        r = handle(&engine, s, src) => {
+                            if let Err(e) = r {
+                                tracing::debug!(target: "rv::core", "proxy conn: {e}");
+                            }
+                        }
+                        () = flows.cut() => {}
                     }
                 });
             }
@@ -92,7 +99,8 @@ pub async fn handle(engine: &Engine, mut s: TcpStream, src: SocketAddr) -> io::R
         s.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n").await?;
         return Ok(());
     };
-    let (authority, path) = url.split_once('/').map_or((url, "/".to_string()), |(a, p)| (a, format!("/{p}")));
+    let (authority, path) = url.split_at(url.find(['/', '?', '#']).unwrap_or(url.len()));
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
     let (host, port) = split_host_port(authority, 80);
     let mut out = format!("{method} {path} {version}\r\n");
     for l in lines.filter(|l| !l.is_empty()) {

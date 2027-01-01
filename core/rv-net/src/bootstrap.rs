@@ -140,6 +140,8 @@ impl Bootstrap {
     }
 }
 
+const V6_WAIT: Duration = Duration::from_millis(500);
+const V4_WAIT: Duration = Duration::from_secs(2);
 pub const AUTO_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub async fn resolve(host: &str, protect: Option<&Protect>, mode: Bootstrap) -> io::Result<Vec<IpAddr>> {
@@ -165,21 +167,48 @@ pub async fn resolve(host: &str, protect: Option<&Protect>, mode: Bootstrap) -> 
     resolve_one(host, protect, mode).await
 }
 
+type Family = Option<io::Result<Vec<IpAddr>>>;
+
+async fn families(
+    a: impl Future<Output = io::Result<Vec<IpAddr>>>,
+    aaaa: impl Future<Output = io::Result<Vec<IpAddr>>>,
+) -> (Family, Family) {
+    tokio::pin!(a, aaaa);
+    let (mut v4, mut v6): (Family, Family) = (None, None);
+    let mut until = None;
+    while v4.is_none() || v6.is_none() {
+        let found =
+            |r: &io::Result<Vec<IpAddr>>, wait| r.as_ref().is_ok_and(|ips| !ips.is_empty()).then(|| tokio::time::Instant::now() + wait);
+        tokio::select! {
+            r = &mut a, if v4.is_none() => {
+                until = found(&r, V6_WAIT);
+                v4 = Some(r);
+            }
+            r = &mut aaaa, if v6.is_none() => {
+                until = found(&r, V4_WAIT);
+                v6 = Some(r);
+            }
+            _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)), if until.is_some() => break,
+        }
+    }
+    (v4, v6)
+}
+
 async fn resolve_one(host: &str, protect: Option<&Protect>, mode: Bootstrap) -> io::Result<Vec<IpAddr>> {
-    let (a, aaaa) = tokio::join!(query(host, 1, protect, mode), query(host, 28, protect, mode));
+    let (a, aaaa) = families(query(host, 1, protect, mode), query(host, 28, protect, mode)).await;
     let mut ips = Vec::new();
-    if let Ok(a) = a.as_ref() {
+    if let Some(Ok(a)) = &a {
         ips.extend(a.iter().copied());
     }
-    if let Ok(a) = aaaa.as_ref() {
+    if let Some(Ok(a)) = &aaaa {
         ips.extend(a.iter().copied());
     }
     ips.retain(|ip| !crate::is_fake(ip));
     ips.dedup();
     if ips.is_empty() {
         return Err(a
-            .err()
-            .or_else(|| aaaa.err())
+            .and_then(Result::err)
+            .or_else(|| aaaa.and_then(Result::err))
             .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "encrypted server DNS: no address")));
     }
     Ok(ips)
@@ -229,11 +258,13 @@ async fn doh(tcp: tokio::net::TcpStream, name: &str, port: u16, path: &str, body
         let packet = h2_query(tls, &authority, path, body).await?;
         return crate::dns_answer(&packet, id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad DoH DNS response"));
     }
-    let header = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: Go-http-client/1.1\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    tls.write_all(header.as_bytes()).await?;
+    let mut headers = rv_tls::browser::doh_headers();
+    rv_tls::browser::set(&mut headers, "Accept-Encoding", "identity");
+    rv_tls::browser::set(&mut headers, "Connection", "close");
+    let mut head = rv_tls::browser::http1_request("POST", path, &authority, &headers);
+    head.truncate(head.len() - 2);
+    head.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    tls.write_all(&head).await?;
     tls.write_all(body).await?;
     tls.flush().await?;
     let mut response = Vec::new();
@@ -261,7 +292,7 @@ async fn custom_hop(hop: &Hop, body: &[u8], id: u16, protect: Option<&Protect>, 
     async fn dial(host: &str, port: u16, opts: &DialOptions) -> io::Result<tokio::net::TcpStream> {
         let ips = match host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
-            Err(_) => tokio::net::lookup_host((host, 0)).await?.map(|a| a.ip()).collect(),
+            Err(_) => crate::system_lookup(host, opts.protect.as_ref()).await?,
         };
         crate::dial_tcp_resolved(ips, port, opts).await
     }
@@ -296,19 +327,12 @@ async fn h2_query<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     path: &str,
     body: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let (send, conn) = rv_tls::go_http2().handshake::<_, bytes::Bytes>(tls).await.map_err(io::Error::other)?;
+    let (send, conn) = rv_tls::http2::client(&Default::default()).handshake::<_, bytes::Bytes>(tls).await.map_err(io::Error::other)?;
     let exchange = async {
         let mut send = send.ready().await.map_err(io::Error::other)?;
-        let req = http::Request::builder()
-            .method("POST")
-            .uri(format!("https://{host}{path}"))
-            .header("content-type", "application/dns-message")
-            .header("accept", "application/dns-message")
-            .header("user-agent", "Go-http-client/2.0")
-            .header("accept-encoding", "identity")
-            .header("content-length", body.len())
-            .body(())
-            .map_err(io::Error::other)?;
+        let headers = rv_tls::browser::doh_headers();
+        let req =
+            rv_tls::http2::request("POST", &format!("https://{host}{path}"), &headers, Some(body.len()), true).map_err(io::Error::other)?;
         let (response, mut request) = send.send_request(req, false).map_err(io::Error::other)?;
         request.send_data(bytes::Bytes::copy_from_slice(body), true).map_err(io::Error::other)?;
         let response = response.await.map_err(io::Error::other)?;
@@ -324,6 +348,7 @@ async fn h2_query<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad DoH content type"));
         }
         let expected = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+        let encoding = response.headers().get("content-encoding").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
         let mut recv = response.into_body();
         let mut packet = Vec::new();
         while let Some(data) = recv.data().await {
@@ -337,7 +362,7 @@ async fn h2_query<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if expected.is_some_and(|n| n != packet.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated DoH response"));
         }
-        Ok(packet)
+        rv_tls::http2::decode_body(&encoding, packet, 65536)
     };
     tokio::pin!(conn, exchange);
     tokio::select! { result=&mut exchange=>result, result=&mut conn=>{
@@ -398,6 +423,28 @@ mod proofs;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_ipv6_lookup_does_not_hold_the_ipv4_answer() {
+        let ip = |s: &str| Ok(vec![s.parse::<IpAddr>().unwrap()]);
+        let took = async |a: u64, aaaa: u64| {
+            let t0 = tokio::time::Instant::now();
+            let late = async |ms: u64, r: io::Result<Vec<IpAddr>>| {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                r
+            };
+            let (v4, v6) = families(late(a, ip("192.0.2.1")), late(aaaa, ip("2001:db8::1"))).await;
+            (t0.elapsed().as_millis() / 10 * 10, v4.is_some(), v6.is_some())
+        };
+        assert_eq!(took(20, 60_000).await, (520, true, false));
+        assert_eq!(took(20, 100).await, (100, true, true));
+        assert_eq!(took(60_000, 20).await, (2_020, false, true));
+        let none = families(async { Ok(Vec::new()) }, async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            ip("2001:db8::1")
+        });
+        assert!(none.await.1.is_some());
+    }
     #[test]
     fn doh_requires_complete_authenticated_message_framing() {
         let prefix = b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 3\r\n\r\n";

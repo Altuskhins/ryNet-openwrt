@@ -2,7 +2,7 @@ pub fn parse_list(s: &str) -> Result<Vec<String>, String> {
     let port = |t: &str, whole: &str| -> Result<u16, String> {
         match t.trim().parse::<u16>() {
             Ok(n) if n >= 1 => Ok(n),
-            _ => Err(format!("{whole}: порт — число от 1 до 65535")),
+            _ => Err(crate::tr!("{whole}: порт — число от 1 до 65535", "{whole}: a port is a number from 1 to 65535")),
         }
     };
     let mut out: Vec<String> = Vec::new();
@@ -11,7 +11,10 @@ pub fn parse_list(s: &str) -> Result<Vec<String>, String> {
             Some((a, b)) => {
                 let (a, b) = (port(a, n)?, port(b, n)?);
                 if a >= b {
-                    return Err(format!("{n}: в диапазоне первый порт должен быть меньше второго"));
+                    return Err(crate::tr!(
+                        "{n}: первый порт диапазона должен быть меньше второго",
+                        "{n}: the first port of a range must be lower than the second"
+                    ));
                 }
                 format!("{a}-{b}")
             }

@@ -18,7 +18,7 @@ tracing = "0.1.44"
 rv-tun = { path = "../rv-tun" }
 
 [dev-dependencies]
-tokio = { version = "1.53.1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+tokio = { version = "1.53.1", features = ["rt", "net", "time", "sync", "macros", "io-util", "test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2.189"

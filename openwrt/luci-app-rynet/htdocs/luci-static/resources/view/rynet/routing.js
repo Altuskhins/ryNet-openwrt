@@ -61,6 +61,7 @@ return view.extend({
 		var sniOverride = uci.get('rynet', 'main', 'sni_override_dest') !== '0';
 		var sniffBypassDelay = uci.get('rynet', 'main', 'sniff_bypass_delay_ms') || '0';
 		var dnsmasqNft = uci.get('rynet', 'main', 'dnsmasq_nftset') === '1';
+		var bypassRuDirect = uci.get('rynet', 'main', 'bypass_ru_direct') === '1';
 
 		var proxyDomains = api.arrayToLines(uci.get('rynet', 'rules', 'proxy_domains'));
 		var proxySubnets = api.arrayToLines(uci.get('rynet', 'rules', 'proxy_subnets'));
@@ -534,6 +535,18 @@ return view.extend({
 		var sniOverrideSw = api.makeSwitch(sniOverride, markDirty);
 		var sniffDelayIn = watch(E('input', { 'type': 'number', 'min': '0', 'max': '5000', 'step': '50', 'class': 'rn-input rn-input-mono', 'value': sniffBypassDelay, 'style': 'max-width:120px', 'placeholder': '0' }));
 		var dnsmasqSw = api.makeSwitch(dnsmasqNft, markDirty);
+		var bypassRuSw = api.makeSwitch(bypassRuDirect, markDirty);
+		var bypassRuWarn = E('div', { 'class': 'rn-note', 'style': 'margin-top:6px;color:var(--rn-warn,#b45309);display:none' }, '');
+		function syncBypassRuWarn() {
+			if (!bypassRuSw.chk.checked) {
+				bypassRuWarn.style.display = 'none';
+				return;
+			}
+			bypassRuWarn.style.display = '';
+			bypassRuWarn.textContent = 'При доменных правилах проксирования, блокировки или выбора сервера ryNet отключит обход и сохранит проверку имени. Это действует и с dnsmasq-full, потому что часть запросов может идти через другой DNS.';
+		}
+		bypassRuSw.chk.addEventListener('change', syncBypassRuWarn);
+		syncBypassRuWarn();
 
 		var taProxyDom = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:130px', 'placeholder': 'youtube.com\ninstagram.com\nfull:api.openai.com\nkeyword:discord\ngeosite:youtube' }, proxyDomains));
 		var taProxySub = watch(E('textarea', { 'class': 'rn-textarea', 'style': 'min-height:130px', 'placeholder': '91.108.56.0/22\n149.154.160.0/20\n2001:67c:4e8::/48\ngeoip:telegram' }, proxySubnets));
@@ -617,6 +630,7 @@ return view.extend({
 						sniOverrideSw.chk.checked ? '1' : '0',
 						String(Math.max(0, Math.min(5000, parseInt(sniffDelayIn.value, 10) || 0))),
 						dnsmasqSw.chk.checked ? '1' : '0',
+						bypassRuSw.chk.checked ? '1' : '0',
 						api.linesToArray(taProxyDom.value),
 						api.linesToArray(taProxySub.value),
 						api.linesToArray(taDirectDom.value),
@@ -732,6 +746,14 @@ return view.extend({
 								E('div', { 'class': 'rn-row-desc' }, 'Дополнительно для не-TLS портов по DNS-ответам')
 							]),
 							E('div', { 'class': 'rn-row-ctrl' }, [dnsmasqSw.el])
+						]),
+						E('div', { 'class': 'rn-row' }, [
+							E('div', { 'class': 'rn-row-info' }, [
+								E('div', { 'class': 'rn-row-label' }, 'Пропускать РФ-подсети (geoip:ru) мимо SNI в ядре'),
+								E('div', { 'class': 'rn-row-desc' }, 'В выборочном режиме отправляет трафик к российским IP напрямую, если правила маршрутизации не требуют проверки имени. По умолчанию выключено.'),
+								bypassRuWarn
+							]),
+							E('div', { 'class': 'rn-row-ctrl' }, [bypassRuSw.el])
 						])
 					]),
 					E('details', { 'class': 'rn-disclosure', 'open': (sniffExclude || Number(sniffBypassDelay) > 0) ? '' : null }, [

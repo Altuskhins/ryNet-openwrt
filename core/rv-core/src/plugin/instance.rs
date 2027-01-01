@@ -166,7 +166,11 @@ pub(super) async fn drive(inst: Rc<Instance>) {
             if let Err(e) = inst.dispatch(k, a, b) {
                 diag.trapped(&format!("crashed: {e}"));
                 tracing::warn!(target: "rv::plugin", "{}: {e}", inst.ctx.plugin.manifest.id);
-                inst.kill(&format!("plugin {} crashed: {e}", inst.ctx.plugin.manifest.name));
+                inst.kill(&crate::tr!(
+                    "Плагин «{}» завершился со сбоем: {e}",
+                    "The plugin “{}” crashed: {e}",
+                    inst.ctx.plugin.manifest.name
+                ));
                 return;
             }
         }

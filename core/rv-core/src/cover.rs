@@ -19,7 +19,7 @@ fn hits(own: &Own, kind: &str, src: &Value, values: &[&str]) -> Vec<bool> {
         ("domain", "keyword") if !v.is_empty() => each(&|x| x.contains(&v)),
         ("ip", "cidr") => net(&v).map_or_else(Vec::new, |o| each(&|x| net(x).is_some_and(|n| covers(o, n)))),
         ("domain", "geosite") | ("ip", "geoip") => own.has(k, &v, values, src["user"] == true),
-        ("app", "app") => each(&|x| x.eq_ignore_ascii_case(&v)),
+        ("app", "app") => each(&|x| rv_rules::same_app(&v, x)),
         _ => Vec::new(),
     }
 }

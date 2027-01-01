@@ -117,7 +117,10 @@ impl Recv {
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
             refresh: config.window_refresh,
-            on_receipt: config.window_refresh == WindowRefresh::Quarter,
+            on_receipt: matches!(
+                config.window_refresh,
+                WindowRefresh::Quarter | WindowRefresh::Above { on_receipt: true, .. }
+            ),
             queued_conn_updates: Vec::new(),
         }
     }
@@ -463,7 +466,7 @@ impl Recv {
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if self.flow.unclaimed_capacity(self.refresh).is_some() {
+        if self.flow.unclaimed_capacity(self.refresh, true).is_some() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -478,7 +481,7 @@ impl Recv {
 
     fn connection_receipt(&mut self, sz: WindowSize) {
         self.release_connection_capacity(sz, &mut None);
-        if let Some(incr) = self.flow.unclaimed_capacity(self.refresh) {
+        if let Some(incr) = self.flow.unclaimed_capacity(self.refresh, true) {
             self.queue_connection_update(incr);
         }
     }
@@ -558,7 +561,7 @@ impl Recv {
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if stream.recv_flow.unclaimed_capacity(self.refresh).is_some() {
+        if stream.recv_flow.unclaimed_capacity(self.refresh, false).is_some() {
             // Queue the stream for sending the WINDOW_UPDATE frame.
             self.pending_window_updates.push(stream);
 
@@ -636,7 +639,7 @@ impl Recv {
         // If changing the target capacity means we gained a bunch of capacity,
         // enough that we went over the update threshold, then schedule sending
         // a connection WINDOW_UPDATE.
-        if self.flow.unclaimed_capacity(self.refresh).is_some() {
+        if self.flow.unclaimed_capacity(self.refresh, true).is_some() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -1211,7 +1214,7 @@ impl Recv {
         if self.send_queued_connection_updates(dst)? == BufferStatus::CodecFull {
             return Ok(BufferStatus::CodecFull);
         }
-        if let Some(incr) = self.flow.unclaimed_capacity(self.refresh) {
+        if let Some(incr) = self.flow.unclaimed_capacity(self.refresh, true) {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1270,7 +1273,7 @@ impl Recv {
                 }
 
                 // TODO: de-dup
-                if let Some(incr) = stream.recv_flow.unclaimed_capacity(self.refresh) {
+                if let Some(incr) = stream.recv_flow.unclaimed_capacity(self.refresh, false) {
                     // Create the WINDOW_UPDATE frame
                     let frame = frame::WindowUpdate::new(stream.id, incr);
 

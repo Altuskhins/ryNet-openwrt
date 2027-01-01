@@ -57,27 +57,35 @@ impl Page<'_> {
     fn marks(&self, level: u8) -> Vec<Mark> {
         let mut out: Vec<Mark> = Vec::new();
         for y in 0..self.h {
-            finder_runs(self.w, |x| self.at(x, y) < level, |x, unit| {
-                let cx = x as usize;
-                let reach = (unit * 6.0) as usize + 1;
-                let top = y.saturating_sub(reach);
-                let len = (y + reach + 1).min(self.h) - top;
-                let mut cross = None;
-                finder_runs(len, |i| self.at(cx, top + i) < level, |i, u| {
-                    if (i + top as f32 - y as f32).abs() < unit && (u / unit - 1.0).abs() < 0.4 {
-                        cross = Some((i + top as f32, (u + unit) / 2.0));
+            finder_runs(
+                self.w,
+                |x| self.at(x, y) < level,
+                |x, unit| {
+                    let cx = x as usize;
+                    let reach = (unit * 6.0) as usize + 1;
+                    let top = y.saturating_sub(reach);
+                    let len = (y + reach + 1).min(self.h) - top;
+                    let mut cross = None;
+                    finder_runs(
+                        len,
+                        |i| self.at(cx, top + i) < level,
+                        |i, u| {
+                            if (i + top as f32 - y as f32).abs() < unit && (u / unit - 1.0).abs() < 0.4 {
+                                cross = Some((i + top as f32, (u + unit) / 2.0));
+                            }
+                        },
+                    );
+                    let Some((cy, unit)) = cross else { return };
+                    match out.iter_mut().find(|m| (m.x - x).abs() < m.unit * 2.0 && (m.y - cy).abs() < m.unit * 2.0) {
+                        Some(m) => {
+                            let n = m.hits + 1.0;
+                            (m.x, m.y, m.unit) = (m.x + (x - m.x) / n, m.y + (cy - m.y) / n, m.unit + (unit - m.unit) / n);
+                            m.hits = n;
+                        }
+                        None => out.push(Mark { x, y: cy, unit, hits: 1.0 }),
                     }
-                });
-                let Some((cy, unit)) = cross else { return };
-                match out.iter_mut().find(|m| (m.x - x).abs() < m.unit * 2.0 && (m.y - cy).abs() < m.unit * 2.0) {
-                    Some(m) => {
-                        let n = m.hits + 1.0;
-                        (m.x, m.y, m.unit) = (m.x + (x - m.x) / n, m.y + (cy - m.y) / n, m.unit + (unit - m.unit) / n);
-                        m.hits = n;
-                    }
-                    None => out.push(Mark { x, y: cy, unit, hits: 1.0 }),
-                }
-            });
+                },
+            );
         }
         out.sort_by(|a, b| b.hits.total_cmp(&a.hits));
         out.truncate(MAX_MARKS);
@@ -168,7 +176,12 @@ mod tests {
     #[test]
     fn noise_is_not_a_code() {
         let mut v = 7u32;
-        let gray: Vec<u8> = (0..300 * 300).map(|_| { v = v.wrapping_mul(1664525).wrapping_add(1013904223); (v >> 24) as u8 }).collect();
+        let gray: Vec<u8> = (0..300 * 300)
+            .map(|_| {
+                v = v.wrapping_mul(1664525).wrapping_add(1013904223);
+                (v >> 24) as u8
+            })
+            .collect();
         assert_eq!(read(300, 300, &STANDARD.encode(gray)), None);
     }
 }

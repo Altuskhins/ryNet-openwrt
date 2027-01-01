@@ -55,18 +55,62 @@ fn padding_never_exceeds_buffer() {
     assert!(out.len() <= 16 + BUF_SIZE);
 }
 
+fn record(kind: u8, len: usize) -> Vec<u8> {
+    let mut v = vec![kind, 3, 3, (len >> 8) as u8, len as u8];
+    v.resize(5 + len, 0xaa);
+    v
+}
+
 #[test]
-fn complete_record_detection() {
-    let rec = |n: usize| {
-        let mut v = vec![0x17, 3, 3, (n >> 8) as u8, n as u8];
-        v.resize(5 + n, 0xaa);
-        v
-    };
-    assert!(is_complete_record(&rec(10)));
-    assert!(is_complete_record(&[rec(10), rec(300)].concat()));
-    assert!(!is_complete_record(&rec(10)[..9]));
-    assert!(!is_complete_record(&[0x16, 3, 3, 0, 1, 0]));
-    assert!(!is_complete_record(&[rec(10), vec![0x17, 3]].concat()));
+fn record_ends_are_followed_across_writes() {
+    let app = |n| record(0x17, n);
+    assert_eq!(last_record_end(&app(10), 0, 0), (15, 0, 0x17));
+    assert_eq!(last_record_end(&[app(10), app(300)].concat(), 0, 0), (320, 0, 0x17));
+    assert_eq!(last_record_end(&app(10)[..9], 0, 0), (0, 6, 0x17));
+    assert_eq!(last_record_end(&app(10)[9..], 6, 0x17), (6, 0, 0x17));
+    assert_eq!(last_record_end(&[app(10), app(300)].concat()[..100], 0, 0), (15, 220, 0x17));
+    assert_eq!(last_record_end(&[0xaa; 100], 220, 0x17), (0, 120, 0x17));
+    assert_eq!(last_record_end(&[app(10), vec![0x17, 3]].concat(), 0, 0), (15, 0, 0));
+    assert_eq!(last_record_end(&[record(0x14, 1), app(53)].concat(), 0, 0), (64, 0, 0x17));
+    assert_eq!(last_record_end(&[record(0x16, 40), app(53)].concat(), 0, 0), (0, 0, 0x17));
+    assert_eq!(last_record_end(&[vec![0xaa; 40], app(53)].concat(), 40, 0x16), (0, 0, 0x17));
+    assert_eq!(last_record_end(b"GET / HTTP/1.1", 0, 0), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn uploads_go_direct_wherever_reads_cut_the_records() {
+    let handshake = [record(0x14, 1), record(0x17, 53)].concat();
+    let bulk: Vec<u8> = (0..40).flat_map(|_| record(0x17, 16401)).collect();
+    let small: Vec<u8> = (0..400).flat_map(|_| record(0x17, 1400)).collect();
+    let late = [record(0x17, 16401)[9000..].to_vec(), bulk.clone()].concat();
+    for (left, data) in
+        [(0, [handshake.clone(), bulk.clone()].concat()), (0, [record(0x17, 500), bulk].concat()), (0, small), (late.len() % 16406, late)]
+    {
+        for read in [64, 1000, 8192, 16384, 65536] {
+            let (mut peer, mut inner) = duplex(1 << 20);
+            let mut s = VisionStream::new(&mut inner, &request(Flow::Vision)).unwrap();
+            s.header = None;
+            s.state.is_tls = true;
+            s.state.is_tls12_or_above = true;
+            s.state.enable_xtls = true;
+            s.state.number_of_packet_to_filter = 0;
+            (s.state.record_left, s.state.record_kind) = (left, 0x17);
+            let mut sent = 0;
+            for c in data.chunks(read) {
+                s.write_all(c).await.unwrap();
+                sent += if s.state.is_padding { c.len() } else { 0 };
+            }
+            s.shutdown().await.unwrap();
+            assert!(s.write_direct, "read {read} left {left}");
+            drop(inner);
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.unwrap();
+            assert!(sent < 2 * 16406, "read {read} left {left}: {sent}");
+            let mut out = Vec::new();
+            state().unpad(&request(Flow::Vision).id, &wire, &mut out);
+            assert!(out == data, "read {read} left {left}");
+        }
+    }
 }
 
 #[test]
@@ -214,9 +258,7 @@ impl DirectCapable for &mut DuplexStream {
         vec![4, 5]
     }
 
-    fn switch_write_to_direct(&mut self) {
-        panic!("downlink must not switch the uplink")
-    }
+    fn switch_write_to_direct(&mut self) {}
 }
 
 #[tokio::test]

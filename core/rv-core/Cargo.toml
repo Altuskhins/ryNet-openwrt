@@ -47,6 +47,7 @@ chacha20 = { version = "0.10.2", features = ["xchacha"], optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 
 [features]
+router = ["rv-rules/router"]
 plugins = ["dep:rv-plugin-abi", "dep:wasmi", "dep:smoltcp", "dep:chacha20", "dep:serde"]
 
 [dev-dependencies]

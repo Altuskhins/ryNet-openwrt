@@ -176,7 +176,7 @@ impl Dialer {
                     });
                 }
                 rv_config::TcpMask::Other(kind) => {
-                    return Err(Error::Unsupported(format!("finalmask tcp {kind}")));
+                    return Err(Error::unknown_mask(kind));
                 }
             }
         }
@@ -216,10 +216,23 @@ impl Dialer {
             ),
         };
         let reality_fallback = match (&stream.security, &tls) {
-            (Security::Reality(r), Some(t)) if !t.fingerprint.offers_hybrid_share() => Some(format!("{address}:{port}:{}", crate::hex(&r.public_key))),
+            (Security::Reality(r), Some(t)) if !t.fingerprint.offers_hybrid_share() => {
+                Some(format!("{address}:{port}:{}", crate::hex(&r.public_key)))
+            }
             _ => None,
         };
-        Ok(Self { address: address.to_string(), port, dial, fragment, masks, via, via_ip: so.dialer_proxy_ip, tls, reality, reality_fallback })
+        Ok(Self {
+            address: address.to_string(),
+            port,
+            dial,
+            fragment,
+            masks,
+            via,
+            via_ip: so.dialer_proxy_ip,
+            tls,
+            reality,
+            reality_fallback,
+        })
     }
 
     pub fn with_alpn(&self, alpn: &[&[u8]]) -> Self {
@@ -351,7 +364,9 @@ impl Dialer {
                 guard.0 = None;
             }
             match tls {
-                Err(rv_tls::Error::RealityAuth | rv_tls::Error::BadCertificate(_)) if fallback.is_some() && !modern && attempt < REALITY_TRIES => {
+                Err(rv_tls::Error::RealityAuth | rv_tls::Error::BadCertificate(_))
+                    if fallback.is_some() && !modern && attempt < REALITY_TRIES =>
+                {
                     tracing::info!(
                         target: "rv::dial",
                         "{}:{} reality refused {:?}, retrying as chrome 155",

@@ -11,7 +11,7 @@ fuzz_target!(|data: &[u8]| {
         1 => vision::unpad(data),
         2 => vision::roundtrip(data),
         3 => vision::filter(data),
-        4 => vision::complete_record(data),
+        4 => vision::record_end(data),
         5 => vision::downlink(data),
         6 => vision::uplink(data),
         7 => xudp::fuzzing::packets(data),

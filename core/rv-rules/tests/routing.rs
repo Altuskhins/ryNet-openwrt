@@ -8,7 +8,16 @@ fn router(file: &str, geo: &GeoData) -> Router {
     Router::new(&value, geo).unwrap()
 }
 fn ctx<'a>(domain: Option<&'a str>, ip: &str, port: u16, protocol: Option<&'a str>, inbound: Option<&'a str>) -> RouteCtx<'a> {
-    RouteCtx { domain, ip: Some(IpAddr::from_str(ip).unwrap()), source_ip: None, port, network: Network::Tcp, protocol, inbound_tag: inbound, process: None }
+    RouteCtx {
+        source: None,
+        domain,
+        ip: Some(IpAddr::from_str(ip).unwrap()),
+        port,
+        network: Network::Tcp,
+        protocol,
+        inbound_tag: inbound,
+        process: None,
+    }
 }
 
 #[test]

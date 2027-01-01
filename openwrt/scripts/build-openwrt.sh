@@ -73,9 +73,15 @@ export "CC_${TARGET_ENV}=$WRAP_DIR/zig-cc"
 export "CXX_${TARGET_ENV}=$WRAP_DIR/zig-cxx"
 export "AR_${TARGET_ENV}=$WRAP_DIR/zig-ar"
 export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$WRAP_DIR/zig-ld"
-export "CARGO_TARGET_${TARGET_UPPER}_RUSTFLAGS=-C target-feature=+crt-static"
+EXTRA_RUSTFLAGS=""
+if [[ -n "${RUST_CPU:-}" ]]; then
+  EXTRA_RUSTFLAGS="-C target-cpu=${RUST_CPU} "
+elif [[ "$OPENWRT_ARCH" == "aarch64_cortex-a53" ]]; then
+  EXTRA_RUSTFLAGS="-C target-cpu=cortex-a53 "
+fi
+export "CARGO_TARGET_${TARGET_UPPER}_RUSTFLAGS=${EXTRA_RUSTFLAGS}-C target-feature=+crt-static"
 
-echo "Building rv-openwrt for $RUST_TARGET ($OPENWRT_ARCH) using $ZIG_BIN..."
+echo "Building rv-openwrt for $RUST_TARGET ($OPENWRT_ARCH, RUSTFLAGS='${EXTRA_RUSTFLAGS}-C target-feature=+crt-static') using $ZIG_BIN..."
 (cd "$CORE_DIR" && cargo build --profile openwrt --target "$RUST_TARGET" -p rv-openwrt)
 
 BIN_PATH="$CORE_DIR/target/$RUST_TARGET/openwrt/rynetd"

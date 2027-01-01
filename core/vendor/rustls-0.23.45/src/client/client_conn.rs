@@ -165,6 +165,8 @@ pub struct ClientConfig {
     pub go_quic_compat: bool,
     #[allow(missing_docs)]
     pub chrome_quic: bool,
+    #[allow(missing_docs)]
+    pub trust_anchors: Vec<u8>,
     /// Which ALPN protocols we include in our client hello.
     /// If empty, no ALPN extension is sent.
     pub alpn_protocols: Vec<Vec<u8>>,

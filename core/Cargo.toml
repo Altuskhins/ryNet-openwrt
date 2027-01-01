@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["rv-plugin-abi", "rv-config", "rv-tls", "rv-net", "rv-vless", "rv-core", "rv-cli", "rv-tun", "rv-android", "rv-rules", "rv-xhttp", "rv-stats", "rv-desktop", "rv-dbus", "rv-tray", "rv-host", "rv-ios", "rv-service", "rv-openwrt"]
+members = ["rv-plugin-abi", "rv-config", "rv-tls", "rv-net", "rv-vless", "rv-core", "rv-cli", "rv-tun", "rv-android", "rv-rules", "rv-xhttp", "rv-stats", "rv-desktop", "rv-dbus", "rv-tray", "rv-host", "rv-ios", "rv-service", "rv-mac", "rv-openwrt"]
 
 [workspace.package]
 edition = "2024"
@@ -64,3 +64,36 @@ opt-level = "z"
 
 [profile.openwrt.package."*"]
 opt-level = "z"
+
+[profile.openwrt.package.rv-openwrt]
+opt-level = 3
+[profile.openwrt.package.rv-core]
+opt-level = 3
+[profile.openwrt.package.rv-net]
+opt-level = 3
+[profile.openwrt.package.rv-vless]
+opt-level = 3
+[profile.openwrt.package.rv-xhttp]
+opt-level = 3
+[profile.openwrt.package.rv-tls]
+opt-level = 3
+[profile.openwrt.package.tokio]
+opt-level = 3
+[profile.openwrt.package.quinn]
+opt-level = 3
+[profile.openwrt.package.quinn-proto]
+opt-level = 3
+[profile.openwrt.package.rustls]
+opt-level = 3
+[profile.openwrt.package.ring]
+opt-level = 3
+[profile.openwrt.package.aes]
+opt-level = 3
+[profile.openwrt.package.chacha20]
+opt-level = 3
+[profile.openwrt.package.x25519-dalek]
+opt-level = 3
+[profile.openwrt.package.curve25519-dalek]
+opt-level = 3
+[profile.openwrt.package.ml-kem]
+opt-level = 3

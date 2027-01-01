@@ -3,7 +3,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,7 +26,7 @@ pub fn parse_hosts(json: &str) -> HashMap<String, Vec<IpAddr>> {
     hosts.into_iter().map(|(h, ips)| (h, ips.iter().filter_map(|i| i.parse::<IpAddr>().ok()).collect())).collect()
 }
 
-fn set_system_dns(to: &SystemDns, list: &Value) {
+fn set_system_dns(to: &SystemDns, list: &Value) -> bool {
     let mut v: Vec<SocketAddr> = list
         .as_array()
         .into_iter()
@@ -35,9 +35,13 @@ fn set_system_dns(to: &SystemDns, list: &Value) {
         .map(|ip| SocketAddr::new(ip, 53))
         .collect();
     v.sort_by_key(|a| !a.is_ipv4());
-    if let Ok(mut s) = to.lock() {
+    let Ok(mut s) = to.lock() else { return false };
+    let changed = *s != v;
+    if changed {
         *s = v;
+        crate::SYSTEM_DNS_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
+    changed
 }
 
 pub fn block_on<F: Future>(f: F) -> Result<F::Output, String> {
@@ -51,21 +55,21 @@ pub struct Prepared {
     pub opts: Options,
     profile: rv_config::Profile,
     geo: rv_core::geo::GeoData,
+    keep_flows: bool,
+    hosts: HashMap<String, Vec<IpAddr>>,
+    options: Value,
 }
 
 pub fn prepare(config: &str, profile: &str, hosts: &str, geo_dir: &str, options: &str, system_dns: &SystemDns) -> Result<Prepared, String> {
     let profiles = rv_config::parse_subscription(config).map_err(|e| e.to_string())?;
     let mut p = rv_config::find_profile(&profiles, profile).ok_or_else(|| format!("no profile `{profile}`"))?;
-    rv_net::set_hosts(parse_hosts(hosts));
     let o: Value = serde_json::from_str(options).unwrap_or_default();
-    server_dns(&o)?;
     rv_core::tune::Tune::from_json(&o)?.apply(&mut p)?;
     let debug = flag(&o, "debugLog");
     journal::set_file(debug.then(|| Path::new(text(&o, "logDir"))));
     if !text(&o, "fakeDnsPath").is_empty() {
         rv_core::dns::fake::persist(Path::new(text(&o, "fakeDnsPath")));
     }
-    set_system_dns(system_dns, &o["systemDns"]);
     let mut opts = Options {
         user_rules: text(&o, "userRules").to_string(),
         routing: RoutingMode::from_name(text(&o, "routingMode")).unwrap_or_default(),
@@ -74,22 +78,26 @@ pub fn prepare(config: &str, profile: &str, hosts: &str, geo_dir: &str, options:
         fake_dns: flag(&o, "fakeDns"),
         ipv4_only: flag(&o, "ipv4Only"),
         owner: None,
-        log_apps: debug,
         on_failing: None,
+        on_loop: None,
         dns: texts(&o, "dns"),
         background: flag(&o, "background"),
         proxy_hosts: texts(&o, "proxyHosts"),
+        gateway: None,
     };
     let geo = rv_core::geodat::apply(&mut opts, &o["geoSources"], Path::new(geo_dir));
     if tunnel_dns(&mut p, &opts, &[]) {
         tracing::info!(target: "rv::core", "dns: none set, names go to {TUNNEL_DNS} through the tunnel, local ones to the system resolver");
     }
-    Ok(Prepared { opts, profile: p, geo })
+    Ok(Prepared { opts, profile: p, geo, keep_flows: flag(&o, "keepFlows"), hosts: parse_hosts(hosts), options: o })
 }
 
 impl Prepared {
     fn engine(&self, protect: Option<Protect>, what: &str, tun: &str) -> Result<Rc<Engine>, String> {
         let engine = Engine::new(&self.profile, &self.geo, protect, &self.opts).map_err(|e| e.to_string())?;
+        server_dns(&self.options)?;
+        rv_net::set_hosts(self.hosts.clone());
+        set_system_dns(&self.opts.system_dns, &self.options["systemDns"]);
         for w in &engine.warnings {
             tracing::warn!("{w}");
         }
@@ -141,6 +149,7 @@ impl Totals {
 }
 
 static PREV: Mutex<Option<Totals>> = Mutex::new(None);
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 pub fn begin(options: &str) -> Result<(Value, u64), String> {
     let o: Value = serde_json::from_str(options).unwrap_or_default();
@@ -151,7 +160,11 @@ pub fn begin(options: &str) -> Result<(Value, u64), String> {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     *PREV.lock().unwrap_or_else(|e| e.into_inner()) = Some(Totals::now());
     rv_stats::reset(now_ms);
-    rv_core::traffic::reset();
+    if RUNNING.load(Ordering::SeqCst) == 0 {
+        rv_core::traffic::reset();
+    } else {
+        rv_core::traffic::rules_changed();
+    }
     Ok((o, rv_stats::get(Slot::Generation)))
 }
 
@@ -222,7 +235,7 @@ impl Core {
                 local.spawn_local(async move {
                     while engine_net.changed().await.is_ok() {
                         tracing::info!(target: "rv::core", "network changed: pools reset");
-                        h.current().reset_pools();
+                        h.reset_pools();
                         rv_core::pipe::cut_on_network_change();
                     }
                 });
@@ -233,7 +246,7 @@ impl Core {
                             if e.has_balancers() {
                                 tokio::task::spawn_local(e.clone().watch_balancers());
                             }
-                            h.swap(e);
+                            h.swap(e, prepared.keep_flows);
                         });
                         drop(prepared);
                         let _ = reply.send(r);
@@ -269,6 +282,7 @@ impl Core {
             })
             .map_err(|e| e.to_string())?;
         ready_rx.recv().map_err(|_| "core thread died".to_string())??;
+        RUNNING.fetch_add(1, Ordering::SeqCst);
         Ok(Core {
             stop: Some(stop_tx),
             thread: Some(thread),
@@ -283,6 +297,7 @@ impl Core {
     }
     pub fn stop(mut self) {
         self.stopping.store(true, Ordering::SeqCst);
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
         if let Some(s) = self.stop.take() {
             let _ = s.send(());
         }
@@ -342,7 +357,7 @@ async fn serve_proxy(
     tracing::info!(target: "rv::core", "proxy listening on 127.0.0.1:{port}");
     tokio::select! {
         _ = stop => {}
-        () = proxy::serve(listener, || h.current()) => {}
+        () = proxy::serve(listener, h) => {}
     }
     Ok(())
 }
@@ -354,9 +369,15 @@ pub fn dial_profiles(config: &str, tune: &str) -> Result<(Vec<rv_config::Profile
     Ok((all, rv_core::tune::Tune::from_json(&tune)?))
 }
 
-pub static PING_CANCEL: rv_core::ping::Cancellation = rv_core::ping::Cancellation::new();
+static PING_CANCEL: [rv_core::ping::Cancellation; 4] = [const { rv_core::ping::Cancellation::new() }; 4];
 
+pub fn ping_cancel(scope: i32) -> &'static rv_core::ping::Cancellation {
+    &PING_CANCEL[usize::try_from(scope).unwrap_or(0).min(PING_CANCEL.len() - 1)]
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn ping(
+    scope: i32,
     config: &str,
     remarks: &str,
     tune: &str,
@@ -365,7 +386,8 @@ pub fn ping(
     protect: Option<Protect>,
     mut sink: impl FnMut(&str, i32, Option<&str>),
 ) -> Result<String, String> {
-    let since = PING_CANCEL.ticket();
+    let cancel = ping_cancel(scope);
+    let since = cancel.ticket();
     let wanted: Vec<String> = serde_json::from_str(remarks).map_err(|e| e.to_string())?;
     let (all, tune) = dial_profiles(config, tune)?;
     let rv_core::ping::Batch { names, profiles, broken } = rv_core::ping::prepare(all, wanted, &tune);
@@ -383,7 +405,7 @@ pub fn ping(
         });
         tokio::select! {
             out = stream => Some(out),
-            () = PING_CANCEL.cancelled(since) => None,
+            () = cancel.cancelled(since) => None,
         }
     })?;
     let res = finished.unwrap_or_else(|| {
@@ -454,15 +476,34 @@ mod tests {
     #[tokio::test]
     async fn ping_cancel_hits_only_pings_started_before_it() {
         let ms = Duration::from_millis;
-        let early = PING_CANCEL.ticket();
-        let running = tokio::spawn(PING_CANCEL.cancelled(early));
+        let cancel = ping_cancel(0);
+        let other = ping_cancel(1).ticket();
+        let early = cancel.ticket();
+        let running = tokio::spawn(cancel.cancelled(early));
         tokio::time::sleep(ms(20)).await;
         assert!(!running.is_finished());
-        PING_CANCEL.cancel();
+        cancel.cancel();
         tokio::time::timeout(ms(500), running).await.expect("cancel reaches a running ping").unwrap();
-        let late = PING_CANCEL.ticket();
-        assert!(tokio::time::timeout(ms(50), PING_CANCEL.cancelled(late)).await.is_err(), "a ping started after the cancel keeps going");
-        assert!(tokio::time::timeout(ms(50), PING_CANCEL.cancelled(early)).await.is_ok(), "a later ping does not undo the earlier cancel");
+        let late = cancel.ticket();
+        assert!(tokio::time::timeout(ms(50), cancel.cancelled(late)).await.is_err(), "a ping started after the cancel keeps going");
+        assert!(tokio::time::timeout(ms(50), cancel.cancelled(early)).await.is_ok(), "a later ping does not undo the earlier cancel");
+        assert!(tokio::time::timeout(ms(50), ping_cancel(1).cancelled(other)).await.is_err(), "another scope keeps going");
+    }
+
+    #[test]
+    fn a_profile_that_was_only_prepared_changes_nothing() {
+        let config = json!([{ "remarks": "a", "outbounds": [{ "tag": "proxy", "protocol": "vless", "settings": { "vnext": [{ "address": "192.0.2.1", "port": 443, "users": [{ "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none" }] }] } }] }]).to_string();
+        let dns = SystemDns::default();
+        let options = json!({ "systemDns": ["192.0.2.53"] }).to_string();
+        let p = prepare(&config, "a", r#"{"only-prepared.test":["192.0.2.7"]}"#, "", &options, &dns).unwrap();
+        assert!(rv_net::known_hosts("only-prepared.test").is_none());
+        assert!(dns.lock().unwrap().is_empty());
+        p.engine(None, "start", "").unwrap();
+        assert_eq!(rv_net::known_hosts("only-prepared.test").unwrap().len(), 1);
+        assert_eq!(dns.lock().unwrap().len(), 1);
+        let epoch = crate::SYSTEM_DNS_EPOCH.load(Ordering::Relaxed);
+        assert!(!set_system_dns(&dns, &json!(["192.0.2.53"])));
+        assert!(set_system_dns(&dns, &json!(["192.0.2.54"])) && crate::SYSTEM_DNS_EPOCH.load(Ordering::Relaxed) > epoch);
     }
 
     #[tokio::test(flavor = "current_thread")]

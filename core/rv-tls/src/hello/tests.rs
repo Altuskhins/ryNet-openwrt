@@ -274,7 +274,10 @@ fn utls_static_fingerprints() {
 
 #[test]
 fn utls_websocket_alpn() {
-    let expected: Vec<_> = fixture("chrome_ws").iter().map(|x| parse(x)).collect();
+    let mut expected: Vec<_> = fixture("chrome_ws").iter().map(|x| parse(x)).collect();
+    for h in &mut expected {
+        h.bodies.remove(&tag(EXT_APPLICATION_SETTINGS_NEW));
+    }
     let ours: Vec<_> = (0..40).map(|_| parse(&build(Fingerprint::Chrome, "www.example.com", &[b"http/1.1".to_vec()]).msg)).collect();
     let alpn = "000908687474702f312e31";
     for h in expected.iter().chain(&ours) {
@@ -370,25 +373,23 @@ fn modern_xray_templates_match_utls() {
 
 #[test]
 fn random_uses_xray_modern_pool() {
-    let expected: BTreeSet<_> = [
-        "HelloFirefox_120",
-        "HelloFirefox_148",
-        "HelloChrome_120",
-        "HelloChrome_131",
-        "HelloChrome_133",
-        "HelloChrome_155",
-        "HelloIOS_13",
-        "HelloIOS_14",
-        "HelloEdge_106",
-        "HelloSafari_26_3",
-        "Hello360_11_0",
-        "HelloQQ_11_1",
-    ]
-    .into_iter()
-    .map(|s| format!("{:?}", Fingerprint::from_xray(s).expect(s)))
-    .collect();
+    let expected: BTreeSet<_> = ["HelloFirefox_148", "HelloChrome_131", "HelloChrome_133", "HelloChrome_155", "HelloSafari_26_3"]
+        .into_iter()
+        .map(|s| format!("{:?}", Fingerprint::from_xray(s).expect(s)))
+        .collect();
     let actual: BTreeSet<_> = Fingerprint::ALL.iter().map(|f| format!("{f:?}")).collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn chrome_asks_for_application_settings_only_with_http2() {
+    let sent = |alpn: &[&[u8]]| {
+        let alpn: Vec<Vec<u8>> = alpn.iter().map(|a| a.to_vec()).collect();
+        let hello = super::build(Fingerprint::Chrome155, "test.example", &alpn, true).unwrap();
+        parse(&hello.msg).bodies.contains_key(&tag(EXT_APPLICATION_SETTINGS_NEW))
+    };
+    assert!(sent(&[b"h2".as_slice(), b"http/1.1"]));
+    assert!(!sent(&[b"http/1.1"]));
 }
 
 #[test]

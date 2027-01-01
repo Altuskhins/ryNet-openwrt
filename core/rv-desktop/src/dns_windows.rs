@@ -2,11 +2,11 @@ use std::io;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 
-fn check(status: u32) -> io::Result<()> {
+pub fn check(status: u32) -> io::Result<()> {
     if status == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(status as i32)) }
 }
 
-pub struct FilterSession(HANDLE);
+pub struct FilterSession(pub HANDLE);
 
 unsafe impl Send for FilterSession {}
 
@@ -17,14 +17,14 @@ impl Drop for FilterSession {
 }
 
 impl FilterSession {
-    pub fn open() -> io::Result<FilterSession> {
-        let session = FWPM_SESSION0 { flags: FWPM_SESSION_FLAG_DYNAMIC, ..Default::default() };
+    pub fn open(dynamic: bool) -> io::Result<FilterSession> {
+        let session = FWPM_SESSION0 { flags: if dynamic { FWPM_SESSION_FLAG_DYNAMIC } else { 0 }, ..Default::default() };
         let mut handle: HANDLE = std::ptr::null_mut();
         check(unsafe { FwpmEngineOpen0(std::ptr::null(), 10, std::ptr::null(), &session, &mut handle) })?;
         Ok(FilterSession(handle))
     }
 
-    fn add(&self, name: &str, conditions: &mut [FWPM_FILTER_CONDITION0], set: impl FnOnce(&mut FWPM_FILTER0)) -> io::Result<()> {
+    pub fn add(&self, name: &str, conditions: &mut [FWPM_FILTER_CONDITION0], set: impl FnOnce(&mut FWPM_FILTER0)) -> io::Result<()> {
         let mut name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let mut filter = FWPM_FILTER0::default();
         filter.displayData.name = name.as_mut_ptr();
@@ -43,6 +43,24 @@ impl FilterSession {
             filter.weight.r#type = FWP_UINT64;
             filter.weight.Anonymous.uint64 = &mut weight;
         })
+    }
+}
+
+pub struct App(pub *mut FWP_BYTE_BLOB);
+
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe { FwpmFreeMemory0((&mut self.0 as *mut *mut FWP_BYTE_BLOB).cast()) };
+    }
+}
+
+impl App {
+    pub fn me() -> io::Result<App> {
+        use std::os::windows::ffi::OsStrExt;
+        let exe: Vec<u16> = std::env::current_exe()?.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut app = std::ptr::null_mut();
+        check(unsafe { FwpmGetAppIdFromFileName0(exe.as_ptr(), &mut app) })?;
+        Ok(App(app))
     }
 }
 
@@ -80,11 +98,10 @@ unsafe fn admit(session: &FilterSession, app: *mut FWP_BYTE_BLOB, mut luid: u64)
     Ok(())
 }
 
-pub fn install(exe: &[u16], mut luid: u64) -> io::Result<FilterSession> {
+pub fn install(mut luid: u64) -> io::Result<FilterSession> {
     unsafe {
-        let session = FilterSession::open()?;
-        let mut app = std::ptr::null_mut();
-        check(FwpmGetAppIdFromFileName0(exe.as_ptr(), &mut app))?;
+        let session = FilterSession::open(true)?;
+        let app = App::me()?;
         let result = (|| {
             check(FwpmTransactionBegin0(session.0, 0))?;
             let mut conditions = [FWPM_FILTER_CONDITION0::default(); 4];
@@ -99,7 +116,7 @@ pub fn install(exe: &[u16], mut luid: u64) -> io::Result<FilterSession> {
             conditions[2].fieldKey = FWPM_CONDITION_ALE_APP_ID;
             conditions[2].matchType = FWP_MATCH_NOT_EQUAL;
             conditions[2].conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
-            conditions[2].conditionValue.Anonymous.byteBlob = app;
+            conditions[2].conditionValue.Anonymous.byteBlob = app.0;
             conditions[3].fieldKey = FWPM_CONDITION_FLAGS;
             conditions[3].matchType = FWP_MATCH_FLAGS_NONE_SET;
             conditions[3].conditionValue.r#type = FWP_UINT32;
@@ -110,11 +127,10 @@ pub fn install(exe: &[u16], mut luid: u64) -> io::Result<FilterSession> {
             check(FwpmTransactionCommit0(session.0))
         })();
         if result.is_ok()
-            && let Err(e) = admit(&session, app, luid)
+            && let Err(e) = admit(&session, app.0, luid)
         {
             tracing::warn!("tun: inbound filter: {e}");
         }
-        FwpmFreeMemory0((&mut app as *mut *mut FWP_BYTE_BLOB).cast());
         result?;
         Ok(session)
     }

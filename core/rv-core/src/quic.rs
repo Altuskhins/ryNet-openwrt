@@ -1,3 +1,5 @@
+mod echo;
+mod hop;
 mod kx;
 mod moderate;
 #[cfg(test)]
@@ -7,9 +9,9 @@ use crate::Error;
 use crate::outbound::{custom::udp as custom, hysteria::socket::Salamander};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
-use rv_config::UdpMask;
+use rv_config::{UdpHop, UdpMask};
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{
     Arc,
@@ -50,7 +52,12 @@ impl rustls::compress::CertDecompressor for Brotli {
     }
 }
 
-pub(crate) fn endpoint(socket: Arc<dyn AsyncUdpSocket>, runtime: Arc<dyn Runtime>, cid_len: usize, chrome: bool) -> io::Result<quinn::Endpoint> {
+pub(crate) fn endpoint(
+    socket: Arc<dyn AsyncUdpSocket>,
+    runtime: Arc<dyn Runtime>,
+    cid_len: usize,
+    chrome: bool,
+) -> io::Result<quinn::Endpoint> {
     let mut cfg = quinn::EndpointConfig::default();
     cfg.grease_quic_bit(false).quic_go_compat(true).chrome_parrot(chrome);
     cfg.max_udp_payload_size(if chrome { 1472 } else { 1452 }).map_err(io::Error::other)?;
@@ -95,6 +102,7 @@ pub(crate) fn crypto(
     tls.go_quic_compat = !chrome;
     tls.chrome_quic = chrome;
     if chrome {
+        tls.trust_anchors = rv_tls::chrome_trust_anchors();
         tls.cert_decompressors = vec![&Brotli];
     }
     quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| Error::Config(e.to_string()))
@@ -170,7 +178,11 @@ fn client_config_at(
         let mut bbr = quinn::congestion::BbrConfig::default();
         bbr.go_profile(&q.bbr_profile.to_ascii_lowercase()).map_err(|e| Error::Config(e.into()))?;
         bbr.initial_window(32 * 1280);
-        t.congestion_controller_factory(Arc::new(crate::outbound::hysteria::cc::Factory { brutal_bps: bps, bbr: Arc::new(bbr) }));
+        t.congestion_controller_factory(Arc::new(crate::outbound::hysteria::cc::Factory {
+            brutal_bps: bps,
+            fixed: q.brutal_fixed,
+            bbr: Arc::new(bbr),
+        }));
     }
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     cfg.transport_config(Arc::new(t));
@@ -180,13 +192,47 @@ fn client_config_at(
 
 pub(crate) fn masks(ob: &rv_config::Outbound) -> Result<Vec<UdpMask>, Error> {
     let masks = &ob.stream.finalmask.udp;
-    match masks.iter().find_map(|m| if let UdpMask::Other(t) = m { Some(t) } else { None }) {
-        Some(t) => Err(Error::Unsupported(format!("finalmask udp {t}"))),
-        None => Ok(masks.clone()),
+    if let Some(t) = masks.iter().find_map(|m| if let UdpMask::Other(t) = m { Some(t) } else { None }) {
+        return Err(Error::unknown_mask(t));
+    }
+    if masks.iter().rev().skip(1).any(|m| matches!(m, UdpMask::Hop(_))) {
+        return Err(Error::Config("udphop must be the last mask".into()));
+    }
+    match masks.iter().position(|m| matches!(m, UdpMask::Xicmp(_))) {
+        Some(0) => Ok(masks[..1].to_vec()),
+        Some(at) if at + 1 < masks.len() => Err(Error::Config("xicmp must be the last mask".into())),
+        _ => Ok(masks.clone()),
     }
 }
 
-pub(crate) fn masked(udp: tokio::net::UdpSocket, masks: &[UdpMask]) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+fn hop(q: &rv_config::QuicParams, masks: &[UdpMask]) -> Option<Arc<UdpHop>> {
+    match masks.last() {
+        Some(UdpMask::Hop(h)) => Some(h.clone()),
+        Some(UdpMask::Xicmp(_)) => None,
+        _ if q.udp_hop_ports.is_empty() => None,
+        _ => Some(Arc::new(UdpHop::ports(q.udp_hop_ports.clone(), q.udp_hop_interval))),
+    }
+}
+
+pub(crate) fn mask_ip(masks: &[UdpMask]) -> Option<IpAddr> {
+    match masks.last()? {
+        UdpMask::Xicmp(ips) => ips.first().copied(),
+        UdpMask::Hop(h) if h.remote || h.remote_once => hop::pick_ip(&h.ips),
+        _ => None,
+    }
+}
+
+pub(crate) fn first_port(port: u16, q: &rv_config::QuicParams, masks: &[UdpMask]) -> u16 {
+    hop(q, masks).filter(|h| h.remote || h.remote_once).and_then(|h| hop::pick(&h.ports)).unwrap_or(port)
+}
+
+fn raw(udp: tokio::net::UdpSocket, masks: &[UdpMask]) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    if masks.is_empty() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return Ok(Arc::new(moderate::Moderated::new(udp.into_std()?)?));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        return quinn::TokioRuntime.wrap_udp_socket(udp.into_std()?);
+    }
     const ROOM: usize = 1500 - 48 - 1280;
     let (mut extra, mut whole) = (0, true);
     for m in masks {
@@ -199,16 +245,24 @@ pub(crate) fn masked(udp: tokio::net::UdpSocket, masks: &[UdpMask]) -> io::Resul
                 n if c.standalone => whole &= n < 1400,
                 n => extra += n,
             },
-            UdpMask::Other(_) => {}
+            UdpMask::Xicmp(_) | UdpMask::Hop(_) | UdpMask::Other(_) => {}
         }
     }
     let udp = udp.into_std()?;
-    let mut io: Arc<dyn AsyncUdpSocket> =
-        if whole && extra <= ROOM { Arc::new(moderate::Moderated::new(udp)?) } else { Arc::new(moderate::Plain::new(udp)?) };
+    Ok(if whole && extra <= ROOM { Arc::new(moderate::Moderated::new(udp)?) } else { Arc::new(moderate::Plain::new(udp)?) })
+}
+
+#[cfg(test)]
+pub(crate) fn masked(udp: tokio::net::UdpSocket, masks: &[UdpMask]) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    wrap(raw(udp, masks)?, masks)
+}
+
+fn wrap(mut io: Arc<dyn AsyncUdpSocket>, masks: &[UdpMask]) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     for m in masks.iter().rev() {
         io = match m {
             UdpMask::Salamander { password, packet_size } => Arc::new(Salamander::new(io, password, *packet_size)?),
             UdpMask::Custom(c) => Arc::new(custom::Masked::new(io, c.clone())?),
+            UdpMask::Xicmp(_) | UdpMask::Hop(_) => return Err(io::Error::other("finalmask udp order")),
             UdpMask::Other(t) => return Err(io::Error::other(format!("finalmask udp {t}"))),
         };
     }
@@ -223,32 +277,22 @@ pub(crate) fn socket_endpoint(
     cid_len: usize,
     chrome: bool,
 ) -> io::Result<quinn::Endpoint> {
-    let runtime: Arc<dyn Runtime> = Arc::new(quinn::TokioRuntime);
-    let (protect, masks, v6) = (protect.cloned(), masks.to_vec(), server.is_ipv6());
-    let make = {
-        #[cfg_attr(any(target_os = "linux", target_os = "android"), allow(unused_variables))]
-        let runtime = runtime.clone();
-        move || -> io::Result<Arc<dyn AsyncUdpSocket>> {
-            let udp = rv_net::udp_socket(v6, protect.as_ref())?;
-            let inner: Arc<dyn AsyncUdpSocket> = if !masks.is_empty() {
-                masked(udp, &masks)?
-            } else {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                let plain: Arc<dyn AsyncUdpSocket> = Arc::new(moderate::Moderated::new(udp.into_std()?)?);
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                let plain = runtime.wrap_udp_socket(udp.into_std()?)?;
-                plain
-            };
-            Ok(Arc::new(GsoGuard(inner)))
+    let hop = hop(q, masks);
+    let (first, rest): (Arc<dyn AsyncUdpSocket>, _) = match masks.split_last() {
+        Some((UdpMask::Xicmp(ips), rest)) => (Arc::new(echo::Echo::new(server, ips, protect)?), rest),
+        last => {
+            let rest = last.filter(|(m, _)| matches!(m, UdpMask::Hop(_))).map_or(masks, |(_, rest)| rest);
+            let (protect, inner) = (protect.cloned(), rest.to_vec());
+            let make = move |v6: bool| raw(rv_net::udp_socket(v6, protect.as_ref())?, &inner);
+            let first = make(server.is_ipv6())?;
+            match hop.filter(|h| h.local || h.remote) {
+                Some(h) => (hop::Hop::new(server, h, first, Box::new(make)), rest),
+                None => (first, rest),
+            }
         }
     };
-    let first = make()?;
-    let socket = if q.udp_hop_ports.is_empty() {
-        first
-    } else {
-        crate::outbound::hysteria::hop::Hop::new(server, q.udp_hop_ports.clone(), q.udp_hop_interval, first, Box::new(make))
-    };
-    endpoint(socket, runtime, cid_len, chrome)
+    let socket = Arc::new(GsoGuard(wrap(first, rest)?));
+    endpoint(socket, Arc::new(quinn::TokioRuntime), cid_len, chrome)
 }
 
 #[derive(Debug)]
@@ -379,6 +423,20 @@ mod tests {
         let crypto = crypto("test.local", true, &rv_tls::Pins::default(), &[b"h3".to_vec()], false).unwrap();
         let cfg = client_config(crypto, q, 0, false, Arc::new(std::sync::atomic::AtomicU64::new(0)), false).unwrap();
         (endpoint, cfg)
+    }
+
+    #[test]
+    fn xicmp_stands_where_xray_wants_it() {
+        let link = "hysteria2://pw@192.0.2.1:443?sni=h.example#h";
+        let mut p = rv_config::parse_subscription(link).unwrap().remove(0);
+        let (icmp, sal) = (UdpMask::Xicmp(Vec::new()), UdpMask::Salamander { password: "pw".into(), packet_size: None });
+        let mut order = |udp: &[&UdpMask]| {
+            p.outbounds[0].stream.finalmask.udp = udp.iter().map(|&m| m.clone()).collect();
+            masks(&p.outbounds[0]).ok()
+        };
+        assert_eq!(order(&[&sal, &icmp]), Some(vec![sal.clone(), icmp.clone()]));
+        assert_eq!(order(&[&icmp, &sal]), Some(vec![icmp.clone()]));
+        assert_eq!(order(&[&sal, &icmp, &sal]), None);
     }
 
     #[tokio::test]

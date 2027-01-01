@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -8,6 +9,7 @@ pub mod custom;
 mod http_header;
 pub mod links;
 pub use http_header::HttpHeader;
+pub use links::plain_text;
 mod raw;
 mod singbox;
 mod slim;
@@ -67,13 +69,17 @@ impl Profile {
             && let Some(o) = p.outbounds.iter_mut().find(|o| o.tag == "proxy")
         {
             o.tag = renamed.clone();
+            for dp in p.outbounds.iter_mut().filter_map(|o| o.stream.sockopt.dialer_proxy.as_mut()).filter(|dp| *dp == "proxy") {
+                *dp = renamed.clone();
+            }
         }
         if let Some(r) = p.routing.as_mut().and_then(Value::as_object_mut) {
             let holds = |b: &Value| {
                 b.get("selector").and_then(Value::as_array).is_some_and(|s| s.iter().filter_map(Value::as_str).any(|s| tag.starts_with(s)))
             };
             let all: Vec<Value> = r.remove("balancers").and_then(|v| v.as_array().cloned()).unwrap_or_default();
-            let mine: Vec<String> = all.iter().filter(|b| holds(b)).filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_owned)).collect();
+            let mine: Vec<String> =
+                all.iter().filter(|b| holds(b)).filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_owned)).collect();
             let rest: Vec<Value> = all.into_iter().filter(|b| !holds(b)).collect();
             if !rest.is_empty() {
                 r.insert("balancers".into(), Value::Array(rest));
@@ -498,7 +504,48 @@ impl FragmentMask {
 pub enum UdpMask {
     Salamander { password: String, packet_size: Option<(u32, u32)> },
     Custom(Arc<custom::Udp>),
+    Xicmp(Vec<IpAddr>),
+    Hop(Arc<UdpHop>),
     Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpHop {
+    pub local: bool,
+    pub remote: bool,
+    pub remote_once: bool,
+    pub interval: (u32, u32),
+    pub ips: Vec<(IpAddr, u8)>,
+    pub ports: Vec<u16>,
+}
+
+impl UdpHop {
+    pub fn ports(ports: Vec<u16>, interval: (u32, u32)) -> Self {
+        Self { local: true, remote: true, remote_once: true, interval, ips: Vec::new(), ports }
+    }
+
+    fn parse(v: &Value) -> Result<Self, String> {
+        let mut hop = Self::ports(v.get("remotePorts").map(parse_ports).transpose()?.unwrap_or_default(), hop_interval(v.get("interval"))?);
+        (hop.local, hop.remote, hop.remote_once) = (false, false, false);
+        for mode in v.get("mode").and_then(Value::as_str).unwrap_or_default().split(',') {
+            match mode.to_ascii_lowercase().as_str() {
+                "intervallocal" => hop.local = true,
+                "intervalremote" => hop.remote = true,
+                "perconnremote" => hop.remote_once = true,
+                _ => return Err(format!("invalid mode {mode}")),
+            }
+        }
+        for ip in v.get("remoteIPs").and_then(Value::as_array).into_iter().flatten() {
+            let net = ip.as_str().and_then(|s| {
+                let (ip, bits) = s.split_once('/').map_or((s, None), |(ip, bits)| (ip, Some(bits)));
+                let ip = ip.parse::<IpAddr>().ok()?;
+                let max = if ip.is_ipv4() { 32 } else { 128 };
+                Some((ip, bits.map_or(Some(max), |b| b.parse::<u8>().ok().filter(|b| *b <= max))?))
+            });
+            hop.ips.push(net.ok_or_else(|| format!("invalid ip {ip}"))?);
+        }
+        Ok(hop)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +554,7 @@ pub struct QuicParams {
     pub bbr_profile: String,
     pub brutal_up: u64,
     pub brutal_down: u64,
+    pub brutal_fixed: bool,
     pub udp_hop_ports: Vec<u16>,
     pub udp_hop_interval: (u32, u32),
     pub init_stream_window: u64,
@@ -527,6 +575,7 @@ impl Default for QuicParams {
             bbr_profile: "standard".into(),
             brutal_up: 0,
             brutal_down: 0,
+            brutal_fixed: false,
             udp_hop_ports: Vec::new(),
             udp_hop_interval: (30, 30),
             init_stream_window: 8 << 20,
@@ -651,6 +700,7 @@ pub fn read_file(path: &str) -> std::io::Result<String> {
 }
 
 pub fn raw_profile(text: &str, remarks: Option<&str>) -> Option<Value> {
+    let remarks = remarks.map(|r| r.split_once(MEMBER_SEP).map_or(r, |(parent, _)| parent));
     slim::pick(text.trim_start_matches('\u{feff}').trim(), |v| remarks.is_none_or(|r| v["remarks"] == r)).ok().flatten()
 }
 
@@ -1122,6 +1172,19 @@ fn headers(m: Option<serde_json::Map<String, Value>>) -> Vec<(String, String)> {
         .collect()
 }
 
+fn host_and_headers(host: Option<String>, all: Option<serde_json::Map<String, Value>>) -> (String, Vec<(String, String)>) {
+    let mut host = host.unwrap_or_default();
+    let mut rest = headers(all);
+    rest.retain(|(k, v)| {
+        let named = k.eq_ignore_ascii_case("host");
+        if named && host.is_empty() {
+            host.clone_from(v);
+        }
+        !named
+    });
+    (host, rest)
+}
+
 fn split_early_data(path: &str) -> (String, usize) {
     let Some((base, query)) = path.split_once('?') else {
         return (path.to_string(), 0);
@@ -1159,10 +1222,10 @@ pub fn parse_bandwidth(v: &Value) -> Result<u64, String> {
     let num: f64 = s[..idx].parse().map_err(|_| format!("bad bandwidth `{s}`"))?;
     let mul: u64 = match s[idx..].trim() {
         "" | "b" | "bps" => 1,
-        "k" | "kb" | "kbps" => 1 << 10,
-        "m" | "mb" | "mbps" => 1 << 20,
-        "g" | "gb" | "gbps" => 1 << 30,
-        "t" | "tb" | "tbps" => 1 << 40,
+        "k" | "kb" | "kbps" => 1_000,
+        "m" | "mb" | "mbps" => 1_000_000,
+        "g" | "gb" | "gbps" => 1_000_000_000,
+        "t" | "tb" | "tbps" => 1_000_000_000_000,
         u => return Err(format!("unsupported unit `{u}`")),
     };
     Ok((num * mul as f64) as u64 / 8)
@@ -1259,6 +1322,13 @@ fn convert_finalmask(f: raw::FinalMask, xhttp: bool) -> Result<FinalMask, String
                 let password = s.get("password").and_then(Value::as_str).unwrap_or_default().to_string();
                 Ok(UdpMask::Salamander { password, packet_size })
             }
+            "xicmp" => {
+                let ips = m.settings.as_ref().and_then(|s| s.get("ips")).and_then(Value::as_array).into_iter().flatten();
+                let ips: Option<Vec<IpAddr>> = ips.map(|ip| ip.as_str()?.parse().ok()).collect();
+                Ok(ips.map_or_else(|| UdpMask::Other("xicmp: invalid ips".into()), UdpMask::Xicmp))
+            }
+            "udphop" => Ok(UdpHop::parse(m.settings.as_ref().unwrap_or(&Value::Null))
+                .map_or_else(|e| UdpMask::Other(format!("udphop: {e}")), |h| UdpMask::Hop(Arc::new(h)))),
             _ => Ok(UdpMask::Other(m.kind)),
         })
         .collect::<Result<_, String>>()?;
@@ -1276,6 +1346,7 @@ fn convert_finalmask(f: raw::FinalMask, xhttp: bool) -> Result<FinalMask, String
                 bbr_profile: q.bbr_profile.filter(|p| !p.is_empty()).map(|p| p.to_ascii_lowercase()).unwrap_or(d.bbr_profile),
                 brutal_up: parse_bandwidth(q.brutal_up.as_ref().unwrap_or(&Value::Null))?,
                 brutal_down: parse_bandwidth(q.brutal_down.as_ref().unwrap_or(&Value::Null))?,
+                brutal_fixed: q.brutal_disable_loss_compensation.unwrap_or(false),
                 udp_hop_ports: hop_ports,
                 udp_hop_interval: hop_interval,
                 init_stream_window: nz(q.init_stream_receive_window, d.init_stream_window),
@@ -1338,31 +1409,14 @@ fn convert_stream(mut s: raw::StreamSettings, hysteria: Option<&raw::HysteriaStr
         "ws" | "websocket" => {
             let w = s.ws_settings.unwrap_or_default();
             let (path, early_data) = split_early_data(w.path.as_deref().unwrap_or(""));
-            let mut host = w.host.unwrap_or_default();
-            let headers: Vec<(String, String)> = headers(w.headers)
-                .into_iter()
-                .filter(|(k, v)| {
-                    if k.eq_ignore_ascii_case("host") {
-                        if host.is_empty() {
-                            host = v.clone();
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .collect();
+            let (host, headers) = host_and_headers(w.host, w.headers);
             Network::Ws(Ws { path, host, headers, early_data, heartbeat_period: w.heartbeat_period.unwrap_or(0) })
         }
         "httpupgrade" => {
             let h = s.httpupgrade_settings.unwrap_or_default();
             let (path, early_data) = split_early_data(h.path.as_deref().unwrap_or(""));
-            Network::HttpUpgrade(HttpUpgrade {
-                path,
-                host: h.host.unwrap_or_default(),
-                headers: headers(h.headers).into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("host")).collect(),
-                early_data,
-            })
+            let (host, headers) = host_and_headers(h.host, h.headers);
+            Network::HttpUpgrade(HttpUpgrade { path, host, headers, early_data })
         }
         "hysteria" => Network::Hysteria(HysteriaStream {
             auth: hysteria.and_then(|h| h.auth.clone()),

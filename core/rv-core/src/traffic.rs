@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -14,14 +14,13 @@ struct Row {
     bytes: Bytes,
     count: u32,
     at: Instant,
+    rules: u32,
 }
 
 type Rows = HashMap<(String, String), Row>;
 
-const WATCH: Duration = Duration::from_secs(120);
-
-static WATCHED: Mutex<Option<Instant>> = Mutex::new(None);
 static ROWS: Mutex<Option<Rows>> = Mutex::new(None);
+static RULES: AtomicU32 = AtomicU32::new(0);
 
 fn rows() -> MutexGuard<'static, Option<Rows>> {
     ROWS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -37,12 +36,13 @@ pub fn open(app: &str, host: &str, to: &str) -> Bytes {
     {
         all.remove(&old);
     }
-    let row = all.entry(key).or_insert_with(|| Row { to: String::new(), bytes: Bytes::default(), count: 0, at: now });
+    let row = all.entry(key).or_insert_with(|| Row { to: String::new(), bytes: Bytes::default(), count: 0, at: now, rules: 0 });
     if row.to != to {
         row.to = to.to_string();
     }
     row.count = row.count.saturating_add(1);
     row.at = now;
+    row.rules = RULES.load(Relaxed);
     row.bytes.clone()
 }
 
@@ -56,18 +56,17 @@ pub fn reset() {
     *rows() = None;
 }
 
-pub fn watched() -> bool {
-    WATCHED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|at| at.elapsed() < WATCH)
+pub fn rules_changed() {
+    RULES.fetch_add(1, Relaxed);
 }
 
 pub fn snapshot() -> Value {
-    let now = Instant::now();
-    *WATCHED.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+    let (now, rules) = (Instant::now(), RULES.load(Relaxed));
     let mut list: Vec<Value> = Vec::new();
     for ((app, host), r) in rows().iter().flatten() {
         let ago = now.saturating_duration_since(r.at).as_secs();
         let live = Arc::strong_count(&r.bytes) > 1;
-        list.push(json!({ "app": app, "host": host, "to": r.to, "bytes": r.bytes.load(Relaxed), "count": r.count, "ago": ago, "live": live }));
+        list.push(json!({ "app": app, "host": host, "to": r.to, "bytes": r.bytes.load(Relaxed), "count": r.count, "ago": ago, "live": live, "old": r.rules != rules }));
     }
     Value::Array(list)
 }
@@ -92,6 +91,11 @@ mod tests {
         assert_eq!(snapshot().as_array().unwrap().len(), ROWS_MAX);
         assert!(row("a.example").is_some());
         assert!(row("0.example").is_none());
+        assert_eq!(row("a.example").unwrap()["old"], false);
+        rules_changed();
+        assert_eq!(row("a.example").unwrap()["old"], true);
+        open("app", "a.example", "direct");
+        assert_eq!(row("a.example").unwrap()["old"], false);
         reset();
         assert_eq!(snapshot(), json!([]));
     }

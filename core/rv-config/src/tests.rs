@@ -173,7 +173,7 @@ fn transports_finalmask_and_tolerance() {
     let hy = ps[1].main_outbound().unwrap();
     assert_eq!(hy.stream.finalmask.udp, vec![UdpMask::Salamander { password: "pw".into(), packet_size: None }]);
     let q = hy.stream.finalmask.quic.as_ref().unwrap();
-    assert_eq!(q.brutal_up, 100 * 1024 * 1024 / 8);
+    assert_eq!(q.brutal_up, 12_500_000);
     assert_eq!(q.keep_alive_period, 15);
     assert_eq!(q.udp_hop_ports, vec![20000, 20001, 20002, 443]);
     assert_eq!(q.udp_hop_interval, (5, 10));
@@ -211,6 +211,47 @@ fn pinned_peer_cert() {
     assert_eq!(t.pinned_sha256.len(), 1);
     assert_eq!(t.pinned_sha256[0][..2], [0x1f, 0x2e]);
     assert_eq!(t.verify_names, ["lk.x5.ru", "x5.ru"]);
+}
+
+#[test]
+fn xicmp_mask_keeps_its_addresses() {
+    let mask = |settings: &str| {
+        let fm = format!(r#"{{"udp":[{{"type":"xicmp"{settings}}}]}}"#);
+        let fm: String = fm.bytes().map(|b| format!("%{b:02x}")).collect();
+        let p = parse_subscription(&format!("hysteria2://pw@192.0.2.1:443/?sni=a.example&fm={fm}#A\n")).unwrap();
+        p[0].main_outbound().unwrap().stream.finalmask.udp.clone()
+    };
+    assert_eq!(mask(""), [UdpMask::Xicmp(Vec::new())]);
+    assert_eq!(mask(r#","settings":{"dgram":true}"#), [UdpMask::Xicmp(Vec::new())]);
+    let ips = vec!["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
+    assert_eq!(mask(r#","settings":{"ips":["192.0.2.7","2001:db8::7"]}"#), [UdpMask::Xicmp(ips)]);
+    assert!(matches!(&mask(r#","settings":{"ips":["a.example"]}"#)[..], [UdpMask::Other(_)]));
+}
+
+#[test]
+fn udphop_mask_like_xray() {
+    use serde_json::json;
+    let mask = |settings: Value| {
+        let fm = json!({"udp": [{"type": "udphop", "settings": settings}]});
+        convert_finalmask(serde_json::from_value(fm).unwrap(), false).unwrap().udp.remove(0)
+    };
+    let hop = |settings| if let UdpMask::Hop(h) = mask(settings) { (*h).clone() } else { panic!() };
+    let h =
+        hop(json!({"mode": "intervalLocal,IntervalRemote", "remotePorts": "443,2000-2002", "remoteIPs": ["192.0.2.1", "2001:db8::/32"]}));
+    assert_eq!((h.local, h.remote, h.remote_once, h.interval), (true, true, false, (30, 30)));
+    assert_eq!(h.ports, [443, 2000, 2001, 2002]);
+    assert_eq!(h.ips, [("192.0.2.1".parse().unwrap(), 32), ("2001:db8::".parse().unwrap(), 32)]);
+    let h = hop(json!({"mode": "perConnRemote", "interval": "5-9"}));
+    assert_eq!((h.local, h.remote, h.remote_once, h.interval), (false, false, true, (5, 9)));
+    for bad in [
+        json!({}),
+        json!({"mode": "intervalLocal, intervalRemote"}),
+        json!({"mode": "intervalLocal", "interval": 4}),
+        json!({"mode": "intervalLocal", "remoteIPs": ["a.example"]}),
+        json!({"mode": "intervalLocal", "remoteIPs": ["192.0.2.1/33"]}),
+    ] {
+        assert!(matches!(mask(bad.clone()), UdpMask::Other(_)), "{bad}");
+    }
 }
 
 #[test]
@@ -579,7 +620,26 @@ fn one_profile_is_picked_out_of_the_file() {
     let list = "\u{feff} [{\"remarks\":\"a\",\"n\":1},{\"remarks\":\"b\",\"n\":2},{\"remarks\":\"b\",\"n\":3}]";
     assert_eq!(raw_profile(list, Some("b")).unwrap()["n"], 2);
     assert_eq!(raw_profile(list, None).unwrap()["n"], 1);
+    assert_eq!(raw_profile(list, Some("b\u{1f}proxy-2")).unwrap()["n"], 2);
     assert!(raw_profile(list, Some("c")).is_none());
     assert_eq!(raw_profile("{\"remarks\":\"x\"}", Some("x")).unwrap()["remarks"], "x");
     assert!(raw_profile("vless://u@h:443#a", Some("a")).is_none());
+}
+
+#[test]
+fn a_host_header_names_the_httpupgrade_host() {
+    let read = |settings: serde_json::Value| {
+        let raw = serde_json::json!({"outbounds": [{"tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": "198.51.100.1", "port": 443, "users": [{"id": "9205c503-358f-4d8d-a081-20c98eddf64a", "encryption": "none"}]}]},
+            "streamSettings": {"network": "httpupgrade", "httpupgradeSettings": settings}}]});
+        let p = parse_subscription(&raw.to_string()).unwrap().remove(0);
+        let Network::HttpUpgrade(h) = p.outbounds[0].stream.network.clone() else { panic!() };
+        (h.host, h.headers)
+    };
+    let rest = vec![("X-Custom".to_string(), "1".to_string())];
+    assert_eq!(read(serde_json::json!({"headers": {"Host": "cdn.example", "X-Custom": "1"}})), ("cdn.example".into(), rest.clone()));
+    assert_eq!(
+        read(serde_json::json!({"host": "own.example", "headers": {"host": "cdn.example", "X-Custom": "1"}})),
+        ("own.example".into(), rest)
+    );
 }

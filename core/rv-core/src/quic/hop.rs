@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -9,13 +9,15 @@ use tokio::time::Instant;
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
+use rv_config::UdpHop;
 
-pub type Make = Box<dyn Fn() -> io::Result<Arc<dyn AsyncUdpSocket>> + Send + Sync>;
+use crate::outbound::hysteria::proto::random_u32;
+
+pub type Make = Box<dyn Fn(bool) -> io::Result<Arc<dyn AsyncUdpSocket>> + Send + Sync>;
 
 pub struct Hop {
     server: SocketAddr,
-    ports: Vec<u16>,
-    interval: (u32, u32),
+    plan: Arc<UdpHop>,
     make: Make,
     state: Mutex<State>,
 }
@@ -36,8 +38,23 @@ impl fmt::Debug for Hop {
     }
 }
 
-fn pick(ports: &[u16]) -> u16 {
-    ports[super::proto::random_u32() as usize % ports.len()]
+pub fn pick<T: Copy>(from: &[T]) -> Option<T> {
+    from.get(random_u32() as usize % from.len().max(1)).copied()
+}
+
+pub fn pick_ip(nets: &[(IpAddr, u8)]) -> Option<IpAddr> {
+    let (net, bits) = pick(nets)?;
+    let random = (0..4).fold(0u128, |r, _| r << 32 | u128::from(random_u32()));
+    Some(match net {
+        IpAddr::V4(ip) => {
+            let host = u32::MAX.checked_shr(bits.into()).unwrap_or(0);
+            IpAddr::V4((ip.to_bits() & !host | random as u32 & host).into())
+        }
+        IpAddr::V6(ip) => {
+            let host = u128::MAX.checked_shr(bits.into()).unwrap_or(0);
+            IpAddr::V6((ip.to_bits() & !host | random & host).into())
+        }
+    })
 }
 
 fn delay((min, max): (u32, u32)) -> Duration {
@@ -45,25 +62,24 @@ fn delay((min, max): (u32, u32)) -> Duration {
     debug_assert!(min >= 5 && max >= min);
     let base = u64::from(min) * 1_000_000_000;
     let span = u64::from(max - min) * 1_000_000_000 + 1;
-    let random = u64::from(super::proto::random_u32()) << 32 | u64::from(super::proto::random_u32());
+    let random = u64::from(random_u32()) << 32 | u64::from(random_u32());
     Duration::from_nanos(base + random % span)
 }
 
 impl Hop {
-    pub fn new(server: SocketAddr, ports: Vec<u16>, interval: (u32, u32), first: Arc<dyn AsyncUdpSocket>, make: Make) -> Arc<Self> {
+    pub fn new(server: SocketAddr, plan: Arc<UdpHop>, first: Arc<dyn AsyncUdpSocket>, make: Make) -> Arc<Self> {
         Arc::new(Self {
             server,
             state: Mutex::new(State {
                 cur: first,
                 dest: server,
                 prev: None,
-                next: Instant::now() + delay(interval),
+                next: Instant::now() + delay(plan.interval),
                 epoch: 0,
                 recv: None,
                 write: None,
             }),
-            ports,
-            interval,
+            plan,
             make,
         })
     }
@@ -81,13 +97,24 @@ impl Hop {
         if now < s.next {
             return;
         }
-        s.next = now + delay(self.interval);
-        match (self.make)() {
+        s.next = now + delay(self.plan.interval);
+        let mut dest = s.dest;
+        if self.plan.remote {
+            dest = SocketAddr::new(pick_ip(&self.plan.ips).unwrap_or(dest.ip()), pick(&self.plan.ports).unwrap_or(dest.port()));
+        }
+        if !self.plan.local {
+            if dest.is_ipv6() == s.dest.is_ipv6() {
+                s.dest = dest;
+                tracing::debug!("quic: hop to {dest}");
+            }
+            return;
+        }
+        match (self.make)(dest.is_ipv6()) {
             Ok(new) => {
                 s.prev = Some((std::mem::replace(&mut s.cur, new), s.next));
-                s.dest = SocketAddr::new(self.server.ip(), pick(&self.ports));
+                s.dest = dest;
                 s.epoch += 1;
-                tracing::debug!("hysteria: hop to port {}", s.dest.port());
+                tracing::debug!("quic: hop to {dest} from a new port");
                 if let Some(w) = s.recv.take() {
                     w.wake();
                 }
@@ -95,7 +122,7 @@ impl Hop {
                     w.wake();
                 }
             }
-            Err(e) => tracing::debug!("hysteria: hop socket: {e}"),
+            Err(e) => tracing::debug!("quic: hop socket: {e}"),
         }
     }
 }
@@ -224,10 +251,9 @@ mod tests {
         let tasks = tokio::runtime::Handle::current().metrics().num_alive_tasks();
         let hop = Hop::new(
             "127.0.0.1:50000".parse().unwrap(),
-            vec![50000, 50001],
-            (5, 5),
+            Arc::new(UdpHop::ports(vec![50000, 50001], (5, 5))),
             Arc::new(Socket),
-            Box::new(move || {
+            Box::new(move |_| {
                 count.fetch_add(1, Ordering::SeqCst);
                 Ok(Arc::new(Socket))
             }),
@@ -295,7 +321,12 @@ mod tests {
         let first = Arc::new(PacketSocket::default());
         let next = Arc::new(PacketSocket::default());
         let socket = next.clone();
-        let hop = Hop::new("127.0.0.1:50000".parse().unwrap(), vec![50001], (5, 5), first.clone(), Box::new(move || Ok(socket.clone())));
+        let hop = Hop::new(
+            "127.0.0.1:50000".parse().unwrap(),
+            Arc::new(UdpHop::ports(vec![50001], (5, 5))),
+            first.clone(),
+            Box::new(move |_| Ok(socket.clone())),
+        );
         let mut cx = Context::from_waker(Waker::noop());
         let mut poller = hop.clone().create_io_poller();
         assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
@@ -328,10 +359,9 @@ mod tests {
         let made = attempts.clone();
         let hop = Hop::new(
             "127.0.0.1:50000".parse().unwrap(),
-            vec![50000],
-            (5, 5),
+            Arc::new(UdpHop::ports(vec![50000], (5, 5))),
             first.clone(),
-            Box::new(move || {
+            Box::new(move |_| {
                 made.fetch_add(1, Ordering::SeqCst);
                 Err(io::Error::other("test bind failure"))
             }),
@@ -348,6 +378,40 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         send();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_side_changes_only_when_asked() {
+        for (local, remote) in [(false, true), (true, false)] {
+            let (first, next) = (Arc::new(PacketSocket::default()), Arc::new(PacketSocket::default()));
+            let (socket, mut plan) = (next.clone(), UdpHop::ports(vec![50001], (5, 5)));
+            (plan.local, plan.remote, plan.ips) = (local, remote, vec![("127.0.0.2".parse().unwrap(), 32)]);
+            let server = "127.0.0.1:50000".parse().unwrap();
+            let hop = Hop::new(server, Arc::new(plan), first.clone(), Box::new(move |_| Ok(socket.clone())));
+            for _ in 0..2 {
+                hop.try_send(&Transmit { destination: server, ecn: None, contents: b"a", segment_size: None, src_ip: None }).unwrap();
+                tokio::time::advance(Duration::from_secs(6)).await;
+            }
+            let moved = if remote { "127.0.0.2:50001".parse().unwrap() } else { server };
+            let (sent, later) = (first.sent.lock().unwrap().clone(), next.sent.lock().unwrap().clone());
+            assert_eq!([sent, later].concat(), [server, moved]);
+            assert_eq!(first.sent.lock().unwrap().len(), if local { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn addresses_stay_in_their_network() {
+        for (net, bits) in [("10.1.2.3", 8), ("10.1.2.3", 32), ("10.1.2.3", 0), ("2001:db8::1", 33), ("2001:db8::1", 128)] {
+            let net: IpAddr = net.parse().unwrap();
+            let all: Vec<IpAddr> = (0..64).map(|_| pick_ip(&[(net, bits)]).unwrap()).collect();
+            assert!(all.iter().all(|ip| match (ip, net) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros() >= bits.into(),
+                (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros() >= bits.into(),
+                _ => false,
+            }));
+            assert_eq!(all.iter().all(|ip| *ip == net), bits == if net.is_ipv4() { 32 } else { 128 });
+        }
+        assert_eq!(pick_ip(&[]), None);
     }
 
     #[test]

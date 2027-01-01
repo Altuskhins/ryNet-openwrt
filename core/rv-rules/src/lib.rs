@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -20,11 +20,13 @@ pub enum Network {
     Tcp,
     Udp,
 }
+const SOURCES: bool = cfg!(feature = "router");
+
 #[derive(Clone, Debug)]
 pub struct RouteCtx<'a> {
+    pub source: Option<SocketAddr>,
     pub domain: Option<&'a str>,
     pub ip: Option<IpAddr>,
-    pub source_ip: Option<IpAddr>,
     pub port: u16,
     pub network: Network,
     pub protocol: Option<&'a str>,
@@ -33,7 +35,7 @@ pub struct RouteCtx<'a> {
 }
 impl<'a> RouteCtx<'a> {
     pub fn new(domain: Option<&'a str>, ip: Option<IpAddr>, port: u16, network: Network) -> Self {
-        Self { domain, ip, source_ip: None, port, network, protocol: None, inbound_tag: None, process: None }
+        Self { source: None, domain, ip, port, network, protocol: None, inbound_tag: None, process: None }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +79,7 @@ impl GeoData {
             }
         };
         if key == "private" {
-            PRIVATE.iter().for_each(|s| add(s));
+            PRIVATE_NETS.iter().for_each(|s| add(s));
         } else {
             for (ip, prefix) in geo_entry(&self.geoip, code)? {
                 add(&format!("{ip}/{prefix}"));
@@ -110,12 +112,27 @@ impl GeoData {
         Ok(())
     }
 
+    pub fn share_site(&self, from: &GeoData, cat: &str) -> bool {
+        let key = cat.to_ascii_lowercase();
+        let Some(site) = from.compiled.site.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned() else { return false };
+        self.compiled.site.lock().unwrap_or_else(PoisonError::into_inner).insert(key, site);
+        true
+    }
+
     pub fn has_site(&self, cat: &str) -> bool {
         geo_entry(&self.geosite, cat).is_some()
             || self.compiled.site.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&cat.to_ascii_lowercase())
     }
 }
-const PRIVATE: [&str; 18] = [
+pub fn same_app(rule: &str, app: &str) -> bool {
+    let (rule, app) = (rule.as_bytes(), app.as_bytes());
+    app.eq_ignore_ascii_case(rule)
+        || app
+            .split_at_checked(rule.len())
+            .is_some_and(|(name, tail)| name.eq_ignore_ascii_case(rule) && tail.eq_ignore_ascii_case(b".exe"))
+}
+
+pub const PRIVATE_NETS: [&str; 18] = [
     "0.0.0.0/8",
     "10.0.0.0/8",
     "100.64.0.0/10",
@@ -365,9 +382,8 @@ struct Rule {
     domain_present: bool,
     ip_present: bool,
     ips: Vec<IpMatcher>,
-    source_ip_present: bool,
-    source_ips: Vec<IpMatcher>,
     ports: Vec<(u16, u16)>,
+    sources: Vec<IpMatcher>,
     source_ports: Vec<(u16, u16)>,
     networks: Vec<Network>,
     protocols: Vec<String>,
@@ -404,32 +420,24 @@ impl Rule {
         }
         dom_present &= !dom.is_empty();
         let domain = if dom_present { compile_domains(&dom, geo, warnings)? } else { None };
-        let mut pos = IpSide::default();
-        let mut neg = IpSide::default();
-        let mut codes = HashSet::new();
         let ip_values = field(v, "ip");
         let ip_present = !ip_values.is_empty();
         let nets: Option<Vec<(IpAddr, u8)>> = ip_values.iter().map(|s| cidr(s)).collect();
-        for ip in ip_values {
-            add_range(&ip, geo, &mut codes, &mut pos, &mut neg, warnings);
+        let ips = ip_matchers(ip_values, geo, warnings);
+        let source = ["sourceIP", "source"].iter().filter(|_| SOURCES).find_map(|k| v.get(*k).filter(|x| !x.is_null()));
+        let sources = source.map(|x| ip_matchers(strings(x), geo, warnings)).unwrap_or_default();
+        if source.is_some() && sources.is_empty() {
+            warnings.push(format!("rule {idx}: no valid sourceIP; rule ignored"));
+            return Ok(None);
         }
-        let ips: Vec<IpMatcher> = [pos.matcher(false), neg.matcher(true)].into_iter().flatten().collect();
-        let src_ip_values = [field(v, "source"), field(v, "sourceIP")].concat();
-        let source_ip_present = !src_ip_values.is_empty();
-        let mut src_pos = IpSide::default();
-        let mut src_neg = IpSide::default();
-        let mut src_codes = HashSet::new();
-        for sip in src_ip_values {
-            add_range(&sip, geo, &mut src_codes, &mut src_pos, &mut src_neg, warnings);
-        }
-        let source_ips: Vec<IpMatcher> = [src_pos.matcher(false), src_neg.matcher(true)].into_iter().flatten().collect();
         let ports = v.get("port").map(port_ranges).unwrap_or_default();
         if v.get("port").is_some_and(|p| !p.is_null()) && ports.is_empty() {
             warnings.push(format!("rule {idx}: unreadable port {}; rule ignored", v["port"]));
             return Ok(None);
         }
-        if let Some(k) = ["user", "vlessRoute", "attrs", "localIP", "localPort"]
+        if let Some(k) = ["sourceIP", "source", "user", "vlessRoute", "attrs", "localIP", "localPort"]
             .iter()
+            .skip(if SOURCES { 2 } else { 0 })
             .find(|k| v.get(**k).is_some_and(|x| !x.is_null()))
         {
             warnings.push(format!("rule {idx}: condition `{k}` cannot be evaluated on the client; rule ignored"));
@@ -440,10 +448,13 @@ impl Rule {
             return Ok(None);
         }
         let source_ports = v.get("sourcePort").map(port_ranges).unwrap_or_default();
-        if !source_ports.is_empty() {
-            warnings.push(format!(
-                "rule {idx}: sourcePort cannot be evaluated because RouteCtx has no source port; such rules will not match"
-            ));
+        if SOURCES && v.get("sourcePort").is_some_and(|p| !p.is_null()) && source_ports.is_empty() {
+            warnings.push(format!("rule {idx}: unreadable sourcePort; rule ignored"));
+            return Ok(None);
+        }
+        if !SOURCES && !source_ports.is_empty() {
+            warnings
+                .push(format!("rule {idx}: sourcePort cannot be evaluated because RouteCtx has no source port; such rules will not match"));
         }
         let networks: Vec<Network> = field(v, "network")
             .iter()
@@ -466,8 +477,8 @@ impl Rule {
         let processes = [field(v, "processName"), field(v, "process")].concat();
         let plain = ip_present
             && !dom_present
-            && !source_ip_present
             && ports.is_empty()
+            && sources.is_empty()
             && source_ports.is_empty()
             && (networks.is_empty() || (networks.contains(&Network::Tcp) && networks.contains(&Network::Udp)))
             && protocols.is_empty()
@@ -481,9 +492,8 @@ impl Rule {
             domain_present: dom_present,
             ip_present,
             ips,
-            source_ip_present,
-            source_ips,
             ports,
+            sources,
             source_ports,
             networks,
             protocols,
@@ -496,7 +506,7 @@ impl Rule {
     }
 
     fn may_catch(&self, four: bool, r: IpRange) -> bool {
-        if !self.source_ports.is_empty() || (self.ip_present && self.ips.is_empty()) {
+        if (!SOURCES && !self.source_ports.is_empty()) || (self.ip_present && self.ips.is_empty()) {
             return false;
         }
         self.ips.is_empty() || self.ips.iter().any(|m| m.may_match(four, r))
@@ -509,7 +519,14 @@ impl Rule {
             None => m.is_match(d),
         }
     }
+    fn matches_source(&self, c: &RouteCtx<'_>) -> bool {
+        (self.sources.is_empty() || c.source.is_some_and(|s| self.sources.iter().any(|m| m.matches(s.ip()))))
+            && (self.source_ports.is_empty() || SOURCES && c.source.is_some_and(|s| port_contains(&self.source_ports, s.port())))
+    }
     fn matches(&self, c: &RouteCtx<'_>) -> bool {
+        if !self.matches_source(c) {
+            return false;
+        }
         if self.domain_present && !c.domain.is_some_and(|d| self.domain_match(d)) {
             return false;
         }
@@ -519,16 +536,7 @@ impl Rule {
         if !self.ips.is_empty() && !c.ip.is_some_and(|ip| self.ips.iter().any(|m| m.matches(ip))) {
             return false;
         }
-        if self.source_ip_present && self.source_ips.is_empty() {
-            return false;
-        }
-        if !self.source_ips.is_empty() && !c.source_ip.is_some_and(|ip| self.source_ips.iter().any(|m| m.matches(ip))) {
-            return false;
-        }
         if !self.ports.is_empty() && !port_contains(&self.ports, c.port) {
-            return false;
-        }
-        if !self.source_ports.is_empty() {
             return false;
         }
         if !self.networks.is_empty() && !self.networks.contains(&c.network) {
@@ -540,7 +548,7 @@ impl Rule {
         if !self.inbounds.is_empty() && !c.inbound_tag.is_some_and(|p| self.inbounds.iter().any(|x| x == p)) {
             return false;
         }
-        if !self.processes.is_empty() && !c.process.is_some_and(|p| self.processes.iter().any(|x| x.eq_ignore_ascii_case(p))) {
+        if !self.processes.is_empty() && !c.process.is_some_and(|p| self.processes.iter().any(|x| same_app(x, p))) {
             return false;
         }
         !self.except.iter().any(|e| e.matches(c))
@@ -589,6 +597,15 @@ fn port_ranges(v: &Value) -> Vec<(u16, u16)> {
         }
     }
     merged
+}
+fn ip_matchers(values: Vec<String>, geo: &GeoData, warnings: &mut Vec<String>) -> Vec<IpMatcher> {
+    let mut pos = IpSide::default();
+    let mut neg = IpSide::default();
+    let mut codes = HashSet::new();
+    for ip in values {
+        add_range(&ip, geo, &mut codes, &mut pos, &mut neg, warnings);
+    }
+    [pos.matcher(false), neg.matcher(true)].into_iter().flatten().collect()
 }
 fn add_range(s: &str, geo: &GeoData, codes: &mut HashSet<(bool, String)>, pos: &mut IpSide, neg: &mut IpSide, warnings: &mut Vec<String>) {
     let cut = |s: &str| s.len() - s.trim_start_matches('!').len();
@@ -835,6 +852,9 @@ impl Router {
             DomainStrategy::IpIfNonMatch => self.route(ctx) == Decision::Default,
             DomainStrategy::IpOnDemand => {
                 for r in &self.rules {
+                    if !r.matches_source(ctx) {
+                        continue;
+                    }
                     if r.domain_present && !ctx.domain.is_some_and(|d| r.domain_match(d)) {
                         continue;
                     }
@@ -963,10 +983,16 @@ mod tests {
         ] {
             assert_eq!(direct(json!([before, { "ip": ["10.9.0.0/16"], "outboundTag": "direct" }])), Vec::<String>::new(), "{before}");
         }
+        for before in [
+            json!({ "ip": ["10.9.0.0/16"], "sourcePort": "1000", "outboundTag": "proxy" }),
+            json!({ "sourceIP": ["192.168.1.5"], "outboundTag": "proxy" }),
+        ] {
+            let list: &[&str] = if SOURCES { &[] } else { &["10.9.0.0/16"] };
+            assert_eq!(direct(json!([before, { "ip": ["10.9.0.0/16"], "outboundTag": "direct" }])), list, "{before}");
+        }
         assert_eq!(
             direct(json!([
                 { "ip": ["!10.0.0.0/8"], "outboundTag": "proxy" },
-                { "ip": ["10.9.0.0/16"], "sourcePort": "1000", "outboundTag": "proxy" },
                 { "domain": ["domain:example.com"], "outboundTag": "direct" },
                 { "ip": ["10.9.0.0/16"], "outboundTag": "direct" },
             ])),
@@ -983,5 +1009,11 @@ mod tests {
             assert_eq!(direct(json!([rule])), Vec::<String>::new(), "{rule}");
         }
         assert_eq!(direct(json!([{ "ip": ["10.9.0.0/16"], "network": "tcp,udp", "outboundTag": "direct" }])), ["10.9.0.0/16"]);
+    }
+
+    #[test]
+    fn app_names_match_with_and_without_exe() {
+        assert!(same_app("Steam.exe", "steam.exe") && same_app("steam", "Steam.exe") && same_app("steam", "steam"));
+        assert!(!same_app("steam", "steamwebhelper.exe") && !same_app("steam.exe", "steam") && !same_app("org.app", "org.app.other"));
     }
 }

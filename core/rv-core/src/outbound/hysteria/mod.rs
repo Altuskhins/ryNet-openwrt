@@ -1,7 +1,6 @@
 pub(crate) mod cc;
 mod h3;
-pub(crate) mod hop;
-mod proto;
+pub(crate) mod proto;
 pub(crate) mod socket;
 
 #[cfg(fuzzing)]
@@ -45,7 +44,6 @@ const IDLE_MARGIN: Duration = Duration::from_secs(5);
 pub struct Client {
     address: String,
     port: u16,
-    hop_ports: Vec<u16>,
     family: rv_config::Family,
     auth: String,
     server_name: String,
@@ -59,6 +57,7 @@ pub struct Client {
     conn: RefCell<Option<Rc<Conn>>>,
     connecting: tokio::sync::Mutex<()>,
     failed: RefCell<Option<(tokio::time::Instant, io::ErrorKind, String)>>,
+    fails: Cell<u64>,
     me: Weak<Client>,
 }
 
@@ -170,7 +169,6 @@ impl Client {
         Ok(Rc::new_cyclic(|me| Self {
             address: h.address.clone(),
             port: h.port,
-            hop_ports: quic.udp_hop_ports.clone(),
             family: ob.stream.sockopt.family,
             auth: h.auth.clone(),
             server_name: if tls.server_name.is_empty() { h.address.clone() } else { tls.server_name.clone() },
@@ -184,6 +182,7 @@ impl Client {
             conn: RefCell::new(None),
             connecting: tokio::sync::Mutex::new(()),
             failed: RefCell::new(None),
+            fails: Cell::new(0),
             me: me.clone(),
         }))
     }
@@ -204,14 +203,14 @@ impl Client {
             let l = Lease::new(&c, self.me.clone());
             return Ok((c, l));
         }
-        let queued = tokio::time::Instant::now();
+        let queued = self.fails.get();
         let _g = self.connecting.lock().await;
         if let Some(c) = self.alive() {
             let l = Lease::new(&c, self.me.clone());
             return Ok((c, l));
         }
         if let Some((at, kind, msg)) = self.failed.borrow().as_ref()
-            && *at > queued
+            && self.fails.get() != queued
             && at.elapsed() < FAIL_FAST
         {
             return Err(Error::Io(io::Error::new(*kind, msg.clone())));
@@ -223,10 +222,12 @@ impl Client {
         let c = match dialed {
             Ok(c) => Rc::new(c),
             Err(e) => {
+                rv_net::forget_host(&self.address);
                 let (kind, msg) = match &e {
                     Error::Io(err) => (err.kind(), err.to_string()),
                     other => (io::ErrorKind::Other, other.to_string()),
                 };
+                self.fails.set(self.fails.get() + 1);
                 *self.failed.borrow_mut() = Some((tokio::time::Instant::now(), kind, msg));
                 return Err(e);
             }
@@ -253,14 +254,17 @@ impl Client {
     }
 
     async fn dial(&self) -> Result<Conn, Error> {
-        let ips = rv_net::resolve_protected(&self.address, self.protect.as_ref()).await?;
-        let ip = crate::outbound::dial::udp_ip(&ips, self.family).ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))?;
-        let port = match self.hop_ports.len() {
-            0 => self.port,
-            n => self.hop_ports[proto::random_u32() as usize % n],
+        let ip = match crate::quic::mask_ip(&self.masks) {
+            Some(ip) => ip,
+            None => {
+                let ips = rv_net::resolve_protected(&self.address, self.protect.as_ref()).await?;
+                crate::outbound::dial::udp_ip(&ips, self.family).ok_or_else(|| Error::Io(io::ErrorKind::NotFound.into()))?
+            }
         };
+        let port = crate::quic::first_port(self.port, &self.quic, &self.masks);
         let server = SocketAddr::new(ip, port);
-        let endpoint = crate::quic::socket_endpoint(server, &self.quic, &self.masks, self.protect.as_ref(), 4, !self.quic.disable_chrome_parrot)?;
+        let endpoint =
+            crate::quic::socket_endpoint(server, &self.quic, &self.masks, self.protect.as_ref(), 4, !self.quic.disable_chrome_parrot)?;
         let bps = Arc::new(AtomicU64::new(0));
         let t0 = std::time::Instant::now();
         rv_stats::add(rv_stats::Slot::Handshakes, 1);
@@ -302,7 +306,7 @@ impl Client {
         drop(recv);
         let q = &self.quic;
         match q.congestion.as_str() {
-            "" | "brutal" if q.brutal_up > 0 && resp.cc_rx > 0 => bps.store(q.brutal_up.min(resp.cc_rx), Relaxed),
+            "" | "brutal" => bps.store(if resp.cc_rx > 0 { q.brutal_up.min(resp.cc_rx) } else { q.brutal_up }, Relaxed),
             "force-brutal" => bps.store(q.brutal_up, Relaxed),
             _ => {}
         }
@@ -339,10 +343,10 @@ impl Client {
         }))
     }
 
-    pub async fn udp_session(
+    pub(crate) async fn udp_session(
         &self,
         (first_dst, first): (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        rx: &mut crate::UdpIn<'_>,
         reply: &dyn Fn(SocketAddr, &[u8]),
     ) -> Result<(), Error> {
         let (conn, _lease) = crate::udp_setup(self.conn()).await?;
@@ -559,7 +563,8 @@ mod fingerprint_tests {
         endpoint_cfg.grease_quic_bit(false).quic_go_compat(true).chrome_parrot(true);
         endpoint_cfg.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(0)));
         let endpoint =
-            quinn::Endpoint::new(endpoint_cfg, None, std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), Arc::new(quinn::TokioRuntime)).unwrap();
+            quinn::Endpoint::new(endpoint_cfg, None, std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), Arc::new(quinn::TokioRuntime))
+                .unwrap();
         let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let connecting = endpoint.connect_with(cfg, receiver.local_addr().unwrap(), "test.local").unwrap();
         let mut packets = Vec::new();
@@ -623,6 +628,7 @@ mod fingerprint_tests {
         assert!(packets[0].iter().any(|(o, d)| *o as usize + d.len() == end), "the first Initial carries its tail");
         assert!(hello.windows(4).any(|w| w == b"ORIG"), "google_connection_options");
         assert!(hello.windows(4).any(|w| w == [0x44, 0xcd, 0x00, 0x05]), "ALPS");
+        assert!(hello.windows(6).any(|w| w == [0xca, 0x34, 0x00, 0xba, 0x00, 0xb8]), "trust anchors");
         drop(connecting);
         endpoint.close(0u8.into(), b"");
     }
@@ -694,10 +700,13 @@ mod pool_tests {
     use super::*;
 
     fn client(server: SocketAddr, quic: QuicParams) -> Rc<Client> {
+        guarded_client(server, quic, None)
+    }
+
+    fn guarded_client(server: SocketAddr, quic: QuicParams, protect: Option<rv_net::Protect>) -> Rc<Client> {
         Rc::new_cyclic(|me| Client {
             address: server.ip().to_string(),
             port: server.port(),
-            hop_ports: Vec::new(),
             family: rv_config::Family::Any,
             auth: String::new(),
             server_name: "test.local".into(),
@@ -707,10 +716,11 @@ mod pool_tests {
             masks: Vec::new(),
             quic,
             udp_idle: crate::UDP_IDLE,
-            protect: None,
+            protect,
             conn: RefCell::new(None),
             connecting: tokio::sync::Mutex::new(()),
             failed: RefCell::new(None),
+            fails: Cell::new(0),
             me: me.clone(),
         })
     }
@@ -767,7 +777,8 @@ mod pool_tests {
                 *client.conn.borrow_mut() = Some(c);
                 let (tx, mut rx) = mpsc::channel(1);
                 let first = ("192.0.2.1:53".parse().unwrap(), vec![0; 64]);
-                let session = client.udp_session(first, &mut rx, &|_, _| {});
+                let mut inner = crate::UdpIn::new(&mut rx);
+                let session = client.udp_session(first, &mut inner, &|_, _| {});
                 let check = async {
                     let mut defrag = proto::Defragger::default();
                     for (i, addr) in ["192.0.2.1:53", "192.0.2.1:53", "192.0.2.1:443", "[2001:db8::1]:443"].into_iter().enumerate() {
@@ -808,7 +819,8 @@ mod pool_tests {
                 let (tx, mut rx) = mpsc::channel(8);
                 let seen = got.clone();
                 let reply = move |_: SocketAddr, _: &[u8]| seen.set(seen.get() + 1);
-                let session = client.udp_session(("1.2.3.4:53".parse().unwrap(), b"hi".to_vec()), &mut rx, &reply);
+                let mut inner = crate::UdpIn::new(&mut rx);
+                let session = client.udp_session(("1.2.3.4:53".parse().unwrap(), b"hi".to_vec()), &mut inner, &reply);
                 let burst = async {
                     let first = remote.read_datagram().await.unwrap();
                     let id = u32::from_be_bytes(first[..4].try_into().unwrap());
@@ -894,5 +906,22 @@ mod pool_tests {
         let t1 = tokio::time::Instant::now();
         assert!(c.conn().await.is_err());
         assert!(t1.elapsed() >= CONNECT_TIMEOUT, "a caller after the failure dials again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiters_share_a_dial_that_fails_at_once() {
+        let tried = Arc::new(AtomicU64::new(0));
+        let seen = tried.clone();
+        let refuse: rv_net::Protect = Arc::new(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        let c = guarded_client("127.0.0.1:9".parse().unwrap(), QuicParams::default(), Some(refuse));
+        let busy = c.connecting.lock().await;
+        let (a, b, d, e, ()) = tokio::join!(c.conn(), c.conn(), c.conn(), c.conn(), async { drop(busy) });
+        assert!(a.is_err() && b.is_err() && d.is_err() && e.is_err());
+        assert_eq!(tried.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(c.conn().await.is_err());
+        assert_eq!(tried.load(std::sync::atomic::Ordering::Relaxed), 2, "a caller after the failure dials again");
     }
 }

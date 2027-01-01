@@ -163,9 +163,9 @@ impl AsyncRead for Coalesced {
         let _ = before;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if me.st.on {
-            let paced = crate::pace::active();
-            let sleep = me.st.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(imp::WAIT)));
-            if paced || sleep.as_mut().poll(cx).is_ready() {
+            let due = crate::pace::active()
+                || me.st.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(imp::WAIT))).as_mut().poll(cx).is_ready();
+            if due {
                 me.st.sleep = None;
                 match me.st.recv(&me.inner, buf) {
                     Some(Ok(_)) => return Poll::Ready(Ok(())),

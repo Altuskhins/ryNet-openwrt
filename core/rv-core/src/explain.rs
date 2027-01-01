@@ -45,6 +45,7 @@ pub fn passing(e: &Error) -> bool {
         "no http response",
         "not select h2",
         "header-custom",
+        "xicmp: no permission",
         "websocket: bad handshake",
         "httpupgrade: unrecognized reply",
         " 404",
@@ -90,8 +91,8 @@ fn by_text(text: &str) -> Option<&'static str> {
         t("Сервер ответил не по TLS: неверный порт, протокол или SNI", "The server did not answer with TLS: wrong port, protocol or SNI")
     } else if has("closed during handshake") || has("protocol violation") {
         t(
-            "Разрыв TLS: соединение оборвалось на рукопожатии (часто — блокировка)",
-            "TLS dropped: the connection broke during the handshake (often blocking)",
+            "Разрыв TLS: сервер оборвал соединение при установке связи (часто — блокировка)",
+            "TLS dropped: the server closed the connection during setup (often blocking)",
         )
     } else if has("decrypt failed") {
         t(
@@ -102,16 +103,23 @@ fn by_text(text: &str) -> Option<&'static str> {
         t("Неверный пароль: сервер Hysteria его не принял", "Wrong password: the Hysteria server rejected it")
     } else if has("no response header") || has("no http response") {
         t(
-            "Сервер закрыл соединение без ответа: неверный UUID/пароль или сервер не выпускает в интернет",
-            "The server closed the connection without answering: wrong UUID/password or the server has no internet access",
+            "Сервер закрыл соединение без ответа: неверный UUID или пароль либо сервер не выпускает в интернет",
+            "The server closed the connection without answering: wrong UUID or password, or the server has no internet access",
         )
     } else if has("header-custom: the server answered") {
         t("Маска не подошла: сервер ответил другим заголовком", "The mask did not match: the server sent a different header")
+    } else if has("xicmp: no permission") {
+        t("Маскировка под ping работает только с правами администратора", "Ping masking needs administrator rights")
     } else if has("not select h2") {
         t("Сервер не поддерживает HTTP/2 (XHTTP/gRPC)", "The server does not support HTTP/2 (XHTTP/gRPC)")
     } else if has("websocket: bad handshake") || has("httpupgrade: unrecognized reply") || has("http ") && has(" 404") {
         t("Сервер ответил ошибкой HTTP: неверный путь или хост", "The server answered with an HTTP error: wrong path or host")
-    } else if has("failed to lookup") || has("no address") || has("resolved to no addresses") || has("no usable address") || has("dns response") {
+    } else if has("failed to lookup")
+        || has("no address")
+        || has("resolved to no addresses")
+        || has("no usable address")
+        || has("dns response")
+    {
         t("Не удалось найти адрес сервера (DNS)", "Could not find the server address (DNS)")
     } else if has("timed out") || has("timeout") {
         t("Таймаут: сервер не ответил вовремя", "Timeout: the server did not answer in time")
@@ -147,10 +155,16 @@ mod tests {
         assert!(kind(io::ErrorKind::TimedOut) && kind(io::ErrorKind::ConnectionRefused) && kind(io::ErrorKind::NetworkUnreachable));
         assert!(!kind(io::ErrorKind::PermissionDenied));
         let text = |t: &str| passing(&Error::Io(io::Error::other(t.to_string())));
-        for t in ["tls: protocol violation: connection closed during handshake", "failed to lookup address", "operation timed out", crate::ping::SLOW] {
+        for t in [
+            "tls: protocol violation: connection closed during handshake",
+            "failed to lookup address",
+            "operation timed out",
+            crate::ping::SLOW,
+        ] {
             assert!(text(t), "{t}");
         }
-        for t in ["tls: REALITY authentication failed", "vless: no response header", "hysteria: auth failed", "tls alert: x", "weird thing"] {
+        for t in ["tls: REALITY authentication failed", "vless: no response header", "hysteria: auth failed", "tls alert: x", "weird thing"]
+        {
             assert!(!text(t), "{t}");
         }
         assert!(!passing(&Error::Config("x".into())));

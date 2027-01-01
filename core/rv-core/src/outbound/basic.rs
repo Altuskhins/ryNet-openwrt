@@ -9,10 +9,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::mpsc,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub struct BasicProxy {
     pub stream: Stream,
@@ -73,10 +70,10 @@ impl BasicProxy {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy handshake timed out"))?
     }
 
-    pub async fn udp_session(
+    pub(crate) async fn udp_session(
         &self,
         first: (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        rx: &mut crate::UdpIn<'_>,
         reply: &dyn Fn(SocketAddr, &[u8]),
     ) -> Result<(), Error> {
         if !self.udp_allowed() {
@@ -129,7 +126,7 @@ impl BasicProxy {
                         let ip = match addr {
                             Address::Ipv4(a) => Some(IpAddr::from(a)),
                             Address::Ipv6(a) => Some(IpAddr::from(a)),
-                            Address::Domain(d) => rv_net::resolve_protected(&d,self.protect.as_ref()).await.ok().and_then(|ips| super::dial::udp_ip(&ips,self.family)),
+                            Address::Domain(_) => None,
                         };
                         if let Some(ip) = ip { reply(SocketAddr::new(ip,port),data); }
                         crate::udp_touch(&mut last,idle.as_mut(),UDP_IDLE);
@@ -479,43 +476,48 @@ async fn review_socks_udp_continuous() {
     let u = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let relay = u.local_addr().unwrap().port().to_be_bytes();
-    let json = format!(r#"[{{"remarks":"s","outbounds":[{{"tag":"proxy","protocol":"socks","settings":{{"servers":[{{"address":"127.0.0.1","port":{port}}}]}}}}]}}]"#);
-    let p=rv_config::parse_subscription(&json).unwrap().remove(0);
-    let proxy=crate::Proxy::build(&p,"proxy",None).unwrap();
-    let (tx,mut rx)=mpsc::channel(10);
-    let dest="192.0.2.1:123".parse::<SocketAddr>().unwrap();
-    let reply=|_: SocketAddr,_:&[u8]| {};
-    let client=proxy.udp_session((dest,vec![1]),&mut rx,&reply);
-    let mut count=0;
-    let server=async {
-        let (mut s,_) = l.accept().await.unwrap();
-        let mut h=[0;2];
+    let json = format!(
+        r#"[{{"remarks":"s","outbounds":[{{"tag":"proxy","protocol":"socks","settings":{{"servers":[{{"address":"127.0.0.1","port":{port}}}]}}}}]}}]"#
+    );
+    let p = rv_config::parse_subscription(&json).unwrap().remove(0);
+    let proxy = crate::Proxy::build(&p, "proxy", None).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let dest = "192.0.2.1:123".parse::<SocketAddr>().unwrap();
+    let reply = |_: SocketAddr, _: &[u8]| {};
+    let client = proxy.udp_session((dest, vec![1]), &mut rx, &reply);
+    let mut count = 0;
+    let server = async {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut h = [0; 2];
         s.read_exact(&mut h).await.unwrap();
-        s.read_exact(&mut vec![0;h[1] as usize]).await.unwrap();
-        s.write_all(&[5,0]).await.unwrap();
-        let mut req=[0;10];
+        s.read_exact(&mut vec![0; h[1] as usize]).await.unwrap();
+        s.write_all(&[5, 0]).await.unwrap();
+        let mut req = [0; 10];
         s.read_exact(&mut req).await.unwrap();
-        assert_eq!(req[1],3);
-        s.write_all(&[5,0,0,1,127,0,0,1,relay[0],relay[1]]).await.unwrap();
-        let mut buf=[0;64];
+        assert_eq!(req[1], 3);
+        s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, relay[0], relay[1]]).await.unwrap();
+        let mut buf = [0; 64];
         u.recv_from(&mut buf).await.unwrap();
         tokio::time::pause();
         let limit = std::time::Instant::now() + Duration::from_secs(5);
         for _ in 0..610 {
             tokio::time::advance(Duration::from_millis(100)).await;
-            tx.send((dest,vec![1])).await.unwrap();
+            tx.send((dest, vec![1])).await.unwrap();
             loop {
                 assert!(std::time::Instant::now() < limit, "loopback stalled");
                 match u.try_recv_from(&mut buf) {
-                    Ok(_) => {count+=1;break},
-                    Err(e) if e.kind()==io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
-                    Err(e)=>panic!("{e}")
+                    Ok(_) => {
+                        count += 1;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+                    Err(e) => panic!("{e}"),
                 }
             }
         }
         drop(s);
     };
-    let early=tokio::select! { biased; r=client => {r.unwrap();true}, _=server => false };
+    let early = tokio::select! { biased; r=client => {r.unwrap();true}, _=server => false };
     eprintln!("loopback datagrams after first={count}, early={early}");
     assert!(!early);
 }

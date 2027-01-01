@@ -1660,6 +1660,7 @@ impl Peer {
         request: Request<()>,
         protocol: Option<Protocol>,
         pseudo_order: crate::ext::PseudoHeaderOrder,
+        alone: bool,
         end_of_stream: bool,
     ) -> Result<Headers, SendError> {
         use http::request::Parts;
@@ -1711,7 +1712,7 @@ impl Peer {
 
         // Create the HEADERS frame
         let mut frame = Headers::new(id, pseudo, headers);
-        frame.set_grpc_order(pseudo_order == crate::ext::PseudoHeaderOrder::Grpc);
+        frame.set_order(pseudo_order, alone);
 
         if end_of_stream {
             frame.set_end_stream()

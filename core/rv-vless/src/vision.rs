@@ -50,6 +50,8 @@ struct TrafficState {
     current_command: i32,
     is_padding: bool,
     uplink_writer_direct_copy: bool,
+    record_left: usize,
+    record_kind: u8,
     head: Vec<u8>,
     seen_uuid: bool,
 }
@@ -71,6 +73,8 @@ impl TrafficState {
             current_command: 0,
             is_padding: true,
             uplink_writer_direct_copy: false,
+            record_left: 0,
+            record_kind: 0,
             head: Vec::new(),
             seen_uuid: false,
         }
@@ -197,23 +201,25 @@ fn padding(rng: &SystemRandom, content: &[u8], cmd: u8, uuid: &mut Option<[u8; 1
     out.resize(out.len() + pad, 0);
 }
 
-fn is_complete_record(b: &[u8]) -> bool {
-    let mut i = 0;
-    while i < b.len() {
-        if b.len() - i < 5 || b[i..i + 3] != TLS_APPLICATION_DATA_START {
-            return false;
+fn last_record_end(b: &[u8], skip: usize, mut kind: u8) -> (usize, usize, u8) {
+    let mut handshake = skip > 0 && kind == 0x16;
+    let mut end = if skip > 0 && kind == 0x17 && skip <= b.len() { skip } else { 0 };
+    let mut i = skip;
+    while i + 5 <= b.len() {
+        kind = b[i];
+        if !(0x14..=0x17).contains(&kind) || b[i + 1] != 3 {
+            return (0, 0, 0);
         }
-        let len = u16::from_be_bytes([b[i + 3], b[i + 4]]) as usize;
-        if len == 0 {
-            return false;
+        handshake |= kind == 0x16;
+        i += 5 + u16::from_be_bytes([b[i + 3], b[i + 4]]) as usize;
+        if kind == 0x17 && i <= b.len() {
+            end = i;
         }
-        i += 5;
-        if b.len() - i < len {
-            return false;
-        }
-        i += len;
     }
-    true
+    if handshake {
+        end = 0;
+    }
+    if i < b.len() { (end, 0, 0) } else { (end, i - b.len(), kind) }
 }
 
 fn reshape(chunks: Vec<&[u8]>) -> Vec<&[u8]> {
@@ -302,19 +308,20 @@ impl<S> VisionStream<S> {
         )
     }
 
-    fn encode_write(&mut self, data: &[u8]) {
+    fn encode_write(&mut self, data: &[u8]) -> usize {
         self.wbuf.reserve(data.len() + 1024);
         let start = self.wbuf.len();
         let first = self.header.is_some();
-        self.encode_blocks(data);
+        let taken = self.encode_blocks(data);
         if first {
             self.ends.clear();
             self.ends.extend((start + BUF_SIZE..self.wbuf.len()).step_by(BUF_SIZE));
             self.ends.push_back(self.wbuf.len());
         }
+        taken
     }
 
-    fn encode_blocks(&mut self, data: &[u8]) {
+    fn encode_blocks(&mut self, data: &[u8]) -> usize {
         let out = &mut self.wbuf;
         if let Some(h) = self.header.take() {
             out.extend_from_slice(&h);
@@ -329,16 +336,19 @@ impl<S> VisionStream<S> {
                 out.extend_from_slice(c);
                 self.ends.push_back(out.len());
             }
-            return;
+            return data.len();
         }
-        let complete = is_complete_record(data);
-        let chunks = reshape(chunks.collect());
+        let end;
+        (end, s.record_left, s.record_kind) = last_record_end(data, s.record_left, s.record_kind);
+        let complete = s.is_tls && end > 0;
+        let data = if complete { &data[..end] } else { data };
+        let chunks = reshape(data.chunks(BUF_SIZE).collect());
         let mut long_padding = s.is_tls;
         let last = chunks.len() - 1;
         let mut i = 0;
         while i < chunks.len() {
             let b = chunks[i];
-            if s.is_tls && b.len() >= 6 && b[..3] == TLS_APPLICATION_DATA_START && complete {
+            if complete {
                 if s.enable_xtls {
                     s.uplink_writer_direct_copy = true;
                 }
@@ -360,7 +370,7 @@ impl<S> VisionStream<S> {
                     out.extend_from_slice(rest);
                     self.ends.push_back(out.len());
                 }
-                return;
+                return data.len();
             }
             let mut cmd = CMD_CONTINUE;
             if i == last && !s.is_padding {
@@ -370,6 +380,7 @@ impl<S> VisionStream<S> {
             self.ends.push_back(out.len());
             i += 1;
         }
+        data.len()
     }
 
     fn encode_empty(&mut self) {
@@ -448,9 +459,9 @@ impl<S: AsyncRead + AsyncWrite + DirectCapable + Unpin> AsyncWrite for VisionStr
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(if this.header.is_some() { BUF_SIZE } else { 2 * BUF_SIZE });
-        this.encode_write(&buf[..n]);
+        let taken = this.encode_write(&buf[..n]);
         let _ = this.poll_drain(cx)?;
-        Poll::Ready(Ok(n))
+        Poll::Ready(Ok(taken))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -519,11 +530,7 @@ impl<S: AsyncRead + AsyncWrite + DirectCapable + Unpin> AsyncRead for VisionStre
             let s = &mut this.state;
             let start = this.rout.len();
             s.unpad(&this.uuid, chunk, &mut this.rout);
-            if s.remaining_command > 0
-                || !s.head.is_empty()
-                || s.remaining_content > 0
-                || s.remaining_padding > 0
-                || s.current_command == 0
+            if s.remaining_command > 0 || !s.head.is_empty() || s.remaining_content > 0 || s.remaining_padding > 0 || s.current_command == 0
             {
                 s.within_padding_buffers = true;
             } else if s.current_command == 1 {

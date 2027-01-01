@@ -3,7 +3,8 @@ param(
     [string]$OpenWrtArch = "aarch64_cortex-a53",
     [string]$ZigTarget = "aarch64-linux-musl",
     [string]$ZigBin = "",
-    [string]$Version = "0.1.0-1"
+    [string]$Version = "0.1.0-1",
+    [string]$RustCpu = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -72,9 +73,16 @@ $TargetEnvUpper = $TargetEnv.ToUpperInvariant()
 Set-Item "Env:CC_$TargetEnv" $CcWrapper
 Set-Item "Env:AR_$TargetEnv" $ArWrapper
 Set-Item "Env:CARGO_TARGET_${TargetEnvUpper}_LINKER" $LdWrapper
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
+if (-not $RustCpu -and $OpenWrtArch -eq "aarch64_cortex-a53") {
+    $RustCpu = "cortex-a53"
+}
+$RustFlags = "-C target-feature=+crt-static"
+if ($RustCpu) {
+    $RustFlags = "-C target-cpu=$RustCpu $RustFlags"
+}
+$env:RUSTFLAGS = $RustFlags
 
-Write-Host "Building rv-openwrt for $RustTarget using $ZigBin..."
+Write-Host "Building rv-openwrt for $RustTarget ($OpenWrtArch, RUSTFLAGS='$RustFlags') using $ZigBin..."
 Push-Location $CoreDir
 try {
     & cargo build --profile openwrt --target $RustTarget -p rv-openwrt

@@ -36,13 +36,14 @@ impl Engine {
         let proxy_tag = profile.main_outbound().map(|o| o.tag.clone()).unwrap_or_else(|| "proxy".into());
         let balancer_tag = primary_balancer(profile);
         let balancer_tags = || profile.balancers().iter().filter_map(|b| b.get("tag").and_then(Value::as_str).map(str::to_owned));
+        let own = opts.user_rules.as_str();
+        let named = own.split([',', '\n']).map(|t| t.trim().to_string());
         let targets = rv_rules::mihomo::Targets {
             direct: direct_tag.clone(),
             reject: block_tag.clone(),
             proxy: proxy_tag.clone(),
-            known: profile.outbounds.iter().map(|o| o.tag.clone()).chain(balancer_tags()).filter(|t| t.starts_with("rynet-app")).collect(),
+            known: named.filter(|t| crate::tune::pinned(t)).collect::<std::collections::HashSet<_>>().into_iter().collect(),
         };
-        let own = opts.user_rules.as_str();
         let mut user = rv_rules::mihomo::translate(own, &targets);
         if let Some(b) = balancer_tag.as_deref() {
             redirect_proxy_to_balancer(&mut user.rules, &proxy_tag, b);
@@ -99,6 +100,7 @@ impl Engine {
             .unwrap_or("-")
             .to_string();
         let lan: Vec<Value> = match opts.routing {
+            _ if opts.gateway.is_some() => Vec::new(),
             RoutingMode::Smart => Vec::new(),
             _ => vec![serde_json::json!({ "type": "field", "ip": LAN_RANGES, "outboundTag": direct_tag })],
         };
@@ -234,6 +236,8 @@ impl Engine {
                 }
                 let selectors: Vec<&str> =
                     b.get("selector").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                let exact = b.get("exact").and_then(Value::as_bool).unwrap_or(false);
+                let pick = |t: &str| selectors.iter().any(|s| if exact { t == *s } else { t.starts_with(s) });
                 let strategy = crate::balance::Strategy::parse(&b["strategy"]).map_err(Error::Config)?;
                 if strategy.measured() {
                     tracing::info!(
@@ -244,7 +248,7 @@ impl Engine {
                 let all: Vec<_> = profile
                     .outbounds
                     .iter()
-                    .filter(|o| selectors.iter().any(|s| o.tag.starts_with(s)))
+                    .filter(|o| pick(&o.tag))
                     .filter_map(|o| outs.get(&o.tag).map(|out| (o.tag.clone(), out.clone())))
                     .collect();
                 if !strategy.measured() {
@@ -254,13 +258,13 @@ impl Engine {
                 let list: Vec<(String, Rc<Proxy>)> = profile
                     .outbounds
                     .iter()
-                    .filter(|o| selectors.iter().any(|s| o.tag.starts_with(s)))
+                    .filter(|o| pick(&o.tag))
                     .filter_map(|o| match outs.get(&o.tag) {
                         Some(Out::Proxy(p)) => Some((o.tag.clone(), p.clone())),
                         _ => None,
                     })
                     .collect();
-                if let Some((_, first)) = list.first() {
+                if let Some((_, first)) = list.first().filter(|_| strategies[tag].measured()) {
                     balancers.insert(tag.to_string(), Out::Proxy(first.clone()));
                 }
                 if !list.is_empty() {
@@ -273,19 +277,30 @@ impl Engine {
         let dns_json = profile.dns.as_ref().or(happ_dns.as_ref());
         let mut dns = parse_dns(dns_json, geo, &mut warnings);
         let hosts = parse_hosts(dns_json, geo, &mut warnings);
+        let mut own_dns = false;
         if !opts.dns.is_empty() {
             let own = parse_dns(Some(&serde_json::json!({ "servers": opts.dns })), geo, &mut warnings);
             if !own.is_empty() {
                 dns = own;
+                own_dns = true;
             }
         }
         if opts.ipv4_only {
-            dns.retain(|s| !s.up.endpoint().0.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()));
+            dns.retain(|s| {
+                let host = s.up.endpoint().0;
+                let v6 = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6());
+                if v6 {
+                    warnings.push(format!("dns server {host} is skipped: only IPv4 is allowed"));
+                }
+                !v6
+            });
             for s in &mut dns {
                 s.families.1 = false;
             }
         }
-        if dns.is_empty() {
+        let auto_dns = dns.is_empty();
+        if auto_dns {
+            own_dns = false;
             dns.push(DnsServer {
                 definition: serde_json::json!("localhost"),
                 outbound: None,
@@ -339,6 +354,28 @@ impl Engine {
             });
         }
         let direct_protect = opts.direct_protect.clone().or_else(|| protect.clone());
+        let mut dns_through = HashMap::new();
+        let proxied = |tag: &String| strategies.contains_key(tag) || matches!(outs.get(tag), Some(Out::Proxy(_)));
+        if auto_dns || !own_dns && user_domain_targets.iter().any(proxied) {
+            let tags: std::collections::BTreeSet<_> =
+                user_domain_targets.iter().chain([&proxy_tag]).filter(|t| proxied(t)).cloned().collect();
+            for tag in tags {
+                dns_through.insert(tag.clone(), dns.len());
+                dns.push(DnsServer {
+                    definition: serde_json::json!({"address":TUNNEL_DNS,"outboundTag":tag,"finalQuery":true,"skipFallback":true}),
+                    up: Upstream::Udp(DEFAULT_DNS.parse().unwrap()),
+                    outbound: Some(tag),
+                    local: false,
+                    domains: None,
+                    skip_fallback: true,
+                    final_query: true,
+                    timeout: DNS_TIMEOUT,
+                    families: (true, !opts.ipv4_only),
+                    expected: None,
+                    unexpected: None,
+                });
+            }
+        }
         let direct_dial = DialOptions {
             family: if opts.ipv4_only { rv_net::Family::V4 { force: true } } else { rv_net::Family::Any },
             tcp_no_delay: true,
@@ -354,6 +391,7 @@ impl Engine {
                 _ => None,
             })
             .collect();
+        let gateway = opts.gateway.as_ref().map(|g| gateway::State::new(g, geo)).transpose()?;
         let dns_flag = |k: &str| profile.dns.as_ref().and_then(|d| d.get(k)).and_then(Value::as_bool).unwrap_or(false);
         let warnings = join_missing(warnings);
         let routing_view = if inspect {
@@ -376,12 +414,32 @@ impl Engine {
         } else {
             Value::Null
         };
-        let owner_routes = router.uses_process();
+        let mut probed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut reached: Vec<&str> = routing
+            .get("rules")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|r| [r.get("balancerTag"), r.get("outboundTag")])
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(dns.iter().filter_map(|s| s.outbound.as_deref()))
+            .collect();
+        while let Some(tag) = reached.pop() {
+            if candidates.contains_key(tag) && probed.insert(tag.to_string()) {
+                reached.extend(fallbacks.get(tag).map(String::as_str));
+            }
+        }
         let owner = opts.owner.clone();
+        let owner_routes = router.uses_process();
         let own_name = owner.as_ref().and_then(|_| std::env::current_exe().ok()?.file_name()?.to_str().map(str::to_string));
         Ok(Engine {
             router,
             user_router,
+            auto_dns,
+            guard_dns: auto_dns || !user_domain_targets.is_empty(),
+            dns_through,
+            main_tag: proxy_tag,
             known: profile.outbounds.iter().map(|o| o.tag.clone()).collect(),
             outs,
             default,
@@ -413,6 +471,7 @@ impl Engine {
                 };
                 crate::ping::ProbeUrl::parse(url).ok_or_else(|| Error::Config("observatory: invalid probe URL".into()))?
             },
+            probed,
             candidates,
             fallbacks,
             no_udp443,
@@ -425,7 +484,11 @@ impl Engine {
                 })
                 .collect(),
             dns,
-            default_tag: profile.outbounds.first().map(|o| o.tag.clone()).unwrap_or_default(),
+            default_tag: if default_tag == "-" {
+                profile.outbounds.first().map(|o| o.tag.clone()).unwrap_or_default()
+            } else {
+                default_tag.to_string()
+            },
             http_blocks: profile
                 .outbounds
                 .iter()
@@ -463,7 +526,6 @@ impl Engine {
             on_route: opts.on_route.clone(),
             owner,
             owner_routes,
-            log_apps: opts.log_apps,
             udp_owners: RefCell::new(HashMap::new()),
             udp_owners_sweep: std::cell::Cell::new(UDP_SWEEP_MIN),
             forwarded: RefCell::new(Default::default()),
@@ -478,11 +540,15 @@ impl Engine {
             refused_held: std::cell::Cell::new(0),
             dial_fails: RefCell::new(HashMap::new()),
             stalls: RefCell::new(HashMap::new()),
+            detours: RefCell::new(HashMap::new()),
             fail_lines: RefCell::new(HashMap::new()),
             own_name,
             servers: profile.outbounds.iter().filter_map(|o| o.kind.server()).map(|(a, p)| (a.to_string(), p)).collect(),
             proxy_alive: std::cell::Cell::new(None),
             on_failing: opts.on_failing.clone(),
+            on_loop: opts.on_loop.clone(),
+            own_hosts: opts.proxy_hosts.clone(),
+            retired: Cell::new(false),
             fail_streak: std::cell::Cell::new(0),
             fail_since: std::cell::Cell::new(None),
             fail_signaled: std::cell::Cell::new(0),
@@ -491,6 +557,9 @@ impl Engine {
             routing_summary,
             routing_view,
             direct_nets,
+            gateway,
+            echo_line: Default::default(),
+            echo_watched: Default::default(),
         })
     }
 }

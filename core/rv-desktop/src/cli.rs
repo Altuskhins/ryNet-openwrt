@@ -123,7 +123,7 @@ impl Settings {
     fn migrate(&mut self) {
         let old = std::mem::take(&mut self.user_rules);
         if !old.trim().is_empty() {
-            self.sets.push(json!({ "id": "oldtext", "name": t("Мои правила mihomo", "My mihomo rules"), "action": "proxy", "enabled": true, "text": old }));
+            self.sets.push(json!({ "id": "oldtext", "name": t("Свои правила mihomo", "Own mihomo rules"), "action": "proxy", "enabled": true, "text": old }));
         }
     }
 
@@ -205,7 +205,7 @@ fn host(url: &str) -> &str {
 
 fn sub_name(s: &Sub) -> String {
     if is_local(s) {
-        return t("Свои серверы", "My servers").into();
+        return t("Свои серверы", "Your servers").into();
     }
     s.title.clone().unwrap_or_else(|| host(&s.url).to_string())
 }
@@ -334,7 +334,9 @@ fn span(secs: u64) -> String {
     match m {
         0 => t("меньше минуты", "under a minute").into(),
         1..60 => tr!("{} мин", "{} min", m),
+        _ if m < 1440 && m % 60 == 0 => tr!("{} ч", "{} h", m / 60),
         _ if m < 1440 => tr!("{} ч {} мин", "{} h {} min", m / 60, m % 60),
+        _ if m % 1440 < 60 => tr!("{} дн", "{} d", m / 1440),
         _ => tr!("{} дн {} ч", "{} d {} h", m / 1440, m % 1440 / 60),
     }
 }
@@ -433,7 +435,7 @@ const KEYS: &[(&str, &str, &str)] = &[
     (
         "kill-switch",
         "защита от утечки трафика в режиме tun: без сервера интернет блокируется",
-        "leak protection in tun mode: no server, no internet",
+        "leak protection in tun mode: blocks internet if the VPN drops",
     ),
     ("mtu", "MTU для tun, 0 — автоматически", "tun MTU, 0 — automatic"),
     ("dns", "свои DNS-серверы через запятую; пусто — из подписки", "own DNS servers, comma separated; empty — from the subscription"),
@@ -458,8 +460,8 @@ const KEYS: &[(&str, &str, &str)] = &[
     ),
     (
         "ping-mode",
-        "пинг: proxy — через сервер, proxy2 — повторный через сервер, tcp — до сервера, icmp — ICMP",
-        "ping: proxy — through the server, proxy2 — repeated through the server, tcp — to the server, icmp — ICMP",
+        "пинг: proxy — через сервер, proxy2 — повторный через сервер, tcp — до сервера, icmp — ICMP (не Windows)",
+        "ping: proxy — through the server, proxy2 — repeated through the server, tcp — to the server, icmp — ICMP (Linux/macOS)",
     ),
     ("ping-timeout", "таймаут пинга, с", "ping timeout, s"),
     ("ping-parallel", "сколько серверов пинговать одновременно", "how many servers to ping at once"),
@@ -471,8 +473,8 @@ const KEYS: &[(&str, &str, &str)] = &[
     ),
     (
         "processes",
-        "Windows, tun: имена процессов через запятую (chrome.exe, steam.exe); off — пусто",
-        "Windows, tun: process names, comma separated (chrome.exe, steam.exe); off — none",
+        "Linux и Windows, режим «Весь трафик»: имена процессов через запятую (chrome.exe, steam.exe); off — пусто",
+        "Linux and Windows, TUN mode: process names, comma separated (chrome.exe, steam.exe); off — none",
     ),
     (
         "direct-ports",
@@ -524,12 +526,12 @@ fn value_of(st: &State, key: &str) -> String {
         "fragment-interval" => s.fragment_interval.clone(),
         "chain" => chain_label(st),
         "ping-mode" => s.ping_mode.clone(),
-        "ping-timeout" => s.ping_timeout.to_string(),
+        "ping-timeout" => tr!("{} с", "{} s", s.ping_timeout),
         "ping-parallel" => s.ping_parallel.to_string(),
         "ping-url" => s.ping_url.clone(),
         "rules" => match s.rules().lines().filter(|l| !l.trim().is_empty()).count() {
             0 => "off".into(),
-            n => tr!("{} строк", "{} lines", n),
+            n => format!("{n} {}", rv_core::lang::forms(n, "строка", "строки", "строк", "line", "lines")),
         },
         "processes" => {
             if s.processes.is_empty() {
@@ -776,6 +778,7 @@ fn client(st: &State, chosen: &str) -> fetch::Client {
         headers: Vec::new(),
         hwid: s.send_hwid.then(|| Some(s.hwid.clone()).filter(|h| !h.trim().is_empty()).unwrap_or_else(store::hwid)),
         happ_retry: chosen == "rynet",
+        plugin: None,
     }
 }
 
@@ -783,14 +786,14 @@ fn subscription_headers(text: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for line in text.lines().filter(|s| !s.trim().is_empty()) {
         let Some((name, value)) = line.split_once(':') else {
-            return Err("Headers: Name: value".into());
+            return Err(tr!("Заголовок «{}»: нужен вид «Имя: значение»", "Header “{}” must look like “Name: value”", line.trim()));
         };
         let (name, value) = (name.trim(), value.trim());
         if name.is_empty()
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
             || value.chars().any(|c| c.is_control() && c != '\t')
         {
-            return Err("Invalid subscription header".into());
+            return Err(tr!("Недопустимый заголовок «{}»", "Invalid header “{}”", name));
         }
         out.push((name.into(), value.into()));
     }
@@ -806,6 +809,7 @@ fn fetch_sub(st: &mut State, url: &str, id: Option<&str>) -> Result<usize, Strin
         .or_else(|| st.settings.extra.get("subHeaders").and_then(Value::as_str))
         .unwrap_or("");
     client.headers = subscription_headers(headers)?;
+    client.plugin = id.and_then(|id| st.settings.extra.get("subPlugins")?.get(id)?.as_str().map(str::to_string));
     let (mut sub, text) = fetch::download(url, id, &client)?;
     if let Some(old) = previous {
         sub.client_override = old.client_override.clone();
@@ -926,6 +930,9 @@ fn remove_cmd(st: &mut State, arg: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(body_path(&s.id)?);
         st.pings.remove(&s.id);
         st.settings.routing_for.remove(&s.id);
+        if let Some(all) = st.settings.extra.get_mut("subPlugins").and_then(Value::as_object_mut) {
+            all.remove(&s.id);
+        }
         st.geo_pending.retain(|g| *g != s.id);
         if st.sub.as_deref() == Some(s.id.as_str()) {
             st.sub = None;
@@ -1029,7 +1036,7 @@ fn ping_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
     };
     let rt = runtime()?;
     let mut rx = events();
-    let tx = core::spawn();
+    let tx = core::spawn(false);
     let w = chosen.iter().map(|v| width(&v.remarks)).max().unwrap_or(0).min(40);
     let mut results: Vec<(usize, String, Value)> = Vec::new();
     for sub in 0..st.subs.len() {
@@ -1244,9 +1251,10 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
         let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
         tracing_subscriber::fmt().with_writer(Mutex::new(logfile::LogFile::new(f, path))).with_ansi(false).with_env_filter(filter).init();
     }
-    if saved.geo_pending.contains(&id) {
+    let rules = st.settings.rules();
+    if saved.geo_pending.contains(&id) || fetch::lacks_list(&rules) {
         println!("{}", t("Загружаю списки для маршрутов…", "Downloading routing lists…"));
-        fetch::update_geo(&format!("{text}\n{}", sub.routing.clone().unwrap_or_default()));
+        fetch::update_geo(&format!("{text}\n{}\n{rules}", sub.routing.clone().unwrap_or_default()));
         saved.geo_pending.retain(|g| *g != id);
         saved.save();
     }
@@ -1254,7 +1262,7 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
 
     let rt = runtime()?;
     let mut rx = events();
-    let tx = core::spawn();
+    let tx = core::spawn(false);
     #[cfg(any(target_os = "linux", windows))]
     rv_desktop::netwatch::start({
         let tx = tx.clone();
@@ -1293,10 +1301,13 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
         kill_switch: use_tun && st.settings.kill_switch,
         mtu: if (1280..=9000).contains(&st.settings.mtu) { st.settings.mtu as usize } else { 9000 },
         keep: true,
+        keep_flows: false,
     });
     let code = rt.block_on(async {
         #[cfg(unix)]
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        #[cfg(windows)]
+        let mut closed = tokio::signal::windows::ctrl_close().ok();
         let mut stopping = false;
         loop {
             #[cfg(unix)]
@@ -1307,7 +1318,12 @@ fn connect_cmd(st: &mut State, args: &[String]) -> Result<i32, String> {
                 }
             };
             #[cfg(windows)]
-            let terminate = std::future::pending::<Option<()>>();
+            let terminate = async {
+                match closed.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 ev = rx.recv() => {
                     let Some(ev) = ev else { return 1 };
@@ -1408,7 +1424,7 @@ fn status_cmd(st: &State) -> Result<(), String> {
     }
     println!("{}", t("Не подключено", "Not connected"));
     #[cfg(windows)]
-    if tun::leftover() == Some(true) {
+    if tun::leftover() == Some(false) {
         println!(
             "{}",
             t(
@@ -1417,7 +1433,6 @@ fn status_cmd(st: &State) -> Result<(), String> {
             )
         );
     }
-    #[cfg(unix)]
     if tun::leftover() == Some(true) {
         println!(
             "{}",
@@ -1469,12 +1484,12 @@ fn disconnect_cmd() -> Result<(), String> {
             return Err(tun_hint());
         }
         if tun::clear_leftover() {
-            println!("{}", t("Снято правило DNS, оставшееся от прошлого подключения", "Removed the DNS rule left by the last connection"));
+            println!("{}", t("Сняты правила, оставшиеся от прошлого подключения", "Removed the rules left by the last connection"));
             return Ok(());
         }
         return Err(t(
-            "Не удалось снять правило DNS, оставшееся от прошлого подключения (подробности в core.log)",
-            "Could not remove the DNS rule left by the last connection (see core.log)",
+            "Не удалось снять правила, оставшиеся от прошлого подключения (подробности в core.log)",
+            "Could not remove the rules left by the last connection (see core.log)",
         )
         .into());
     }
@@ -1510,10 +1525,11 @@ ryNet {v} — клиент ryNet для терминала
 Плагины протоколов и транспортов
   plugin                     список, разрешения и ошибки
   plugin install <файл.rnp> [--grant net_any,net_lan,memory,keepalive]
-                             поставить; опасные разрешения — только перечисленные
+                             установить; опасные разрешения — только перечисленные
   plugin enable|disable <плагин>
   plugin grant|deny <плагин> <разрешение>
   plugin set <плагин> <ключ> <значение>   общая настройка плагина
+  plugin use <плагин> <подписка> [off]    менять этой подписке название и серверы
   plugin logs <плагин> [--clear]
   plugin remove <плагин>
   plugin pack <модуль.wasm> [файл.rnp]   упаковать собранный плагин для раздачи
@@ -1534,7 +1550,7 @@ Subscriptions and servers
   remove <subscription|server>  remove a subscription or one of your own servers
   list                       subscriptions and numbered servers; * — selected
   ping [subscription|server …] [--mode proxy|proxy2|tcp|icmp]
-                             measure latency; no arguments — all servers
+                             measure ping; no arguments — all servers
   use <number|name>          select a server
 
 Connection
@@ -1555,6 +1571,7 @@ Protocol and transport plugins
   plugin enable|disable <plugin>
   plugin grant|deny <plugin> <permission>
   plugin set <plugin> <key> <value>   a plugin-wide setting
+  plugin use <plugin> <subscription> [off]   let it change the subscription's name and servers
   plugin logs <plugin> [--clear]
   plugin remove <plugin>
   plugin pack <module.wasm> [file.rnp]   package a built plugin for sharing
@@ -1596,7 +1613,7 @@ fn find_plugin(q: &str) -> Result<Value, String> {
                 || m["protocols"].as_array().into_iter().flatten().any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&q)))
         })
         .cloned()
-        .ok_or_else(|| tr!("Нет плагина «{}». Список: rynet-cli plugin", "No plugin \"{}\". List: rynet-cli plugin", q))
+        .ok_or_else(|| tr!("Нет плагина «{}». Список: rynet-cli plugin", "No plugin “{}”. List: rynet-cli plugin", q))
 }
 
 #[cfg(feature = "plugins")]
@@ -1606,6 +1623,7 @@ fn danger_label(k: &str) -> &'static str {
         "net_lan" => t("локальная сеть", "local network"),
         "memory" => t("больше 64 МБ памяти", "over 64 MB of memory"),
         "keepalive" => t("таймеры в простое (батарея)", "idle timers (battery)"),
+        "routes" => t("свои маршруты", "its own routes"),
         _ => "?",
     }
 }
@@ -1636,7 +1654,7 @@ fn print_plugin(p: &Value) {
 }
 
 #[cfg(feature = "plugins")]
-fn plugin_cmd(rest: &[String]) -> Result<(), String> {
+fn plugin_cmd(st: &mut State, rest: &[String]) -> Result<(), String> {
     let sub = rest.first().map_or("list", String::as_str);
     let arg = |i: usize, usage: &str| {
         rest.get(i).cloned().ok_or_else(|| tr!("Использование: rynet-cli plugin {}", "Usage: rynet-cli plugin {}", usage))
@@ -1649,7 +1667,7 @@ fn plugin_cmd(rest: &[String]) -> Result<(), String> {
                 println!(
                     "{}",
                     t(
-                        "Плагинов нет. Поставить: rynet-cli plugin install <файл.rnp>",
+                        "Плагинов нет. Установить: rynet-cli plugin install <файл.rnp>",
                         "No plugins. Install one: rynet-cli plugin install <file.rnp>"
                     )
                 );
@@ -1736,6 +1754,29 @@ fn plugin_cmd(rest: &[String]) -> Result<(), String> {
             }
             print_plugin(&rv_core::plugin::set_denied(p["manifest"]["id"].as_str().unwrap_or_default(), denied)?);
         }
+        "use" => {
+            let usage = "use <plugin> <subscription> [off]";
+            let p = find_plugin(&arg(1, usage)?)?;
+            let name = arg(2, usage)?;
+            let on = rest.get(3).is_none_or(|v| v != "off");
+            let i = find_sub(st, &name, true).ok_or_else(|| tr!("Нет подписки «{}»", "No subscription \"{}\"", name))?;
+            let (id, url) = (st.subs[i].id.clone(), st.subs[i].url.clone());
+            if !p["manifest"]["subscriptions"].as_bool().unwrap_or(false) || is_local(&st.subs[i]) || url.starts_with("plugin://") {
+                return Err(t("Этот плагин не меняет эту подписку", "This plugin can't change this subscription").into());
+            }
+            let mut all = st.settings.extra.get("subPlugins").and_then(Value::as_object).cloned().unwrap_or_default();
+            if on {
+                all.insert(id.clone(), p["manifest"]["id"].clone());
+            } else if all.get(&id) == Some(&p["manifest"]["id"]) {
+                all.remove(&id);
+            }
+            st.settings.extra.insert("subPlugins".into(), Value::Object(all));
+            st.save();
+            let i = fetch_sub(st, &url, Some(&id))?;
+            st.save();
+            let c = catalog(st);
+            print_subs(st, &c, Some(i));
+        }
         "set" => {
             let usage = "set <plugin> <key> <value>";
             let p = find_plugin(&arg(1, usage)?)?;
@@ -1805,7 +1846,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     match cmd {
         "" | "help" | "--help" | "-h" => help(),
         #[cfg(feature = "plugins")]
-        "plugin" | "plugins" => plugin_cmd(rest)?,
+        "plugin" | "plugins" => plugin_cmd(&mut st, rest)?,
         #[cfg(not(feature = "plugins"))]
         "plugin" | "plugins" => return Err(rv_core::plugin::call(cmd, &Value::Null, None).unwrap_err()),
         "--version" | "-V" | "version" => println!("rynet-cli {}", VERSION),
@@ -1853,6 +1894,8 @@ fn run(args: &[String]) -> Result<i32, String> {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    rv_mac::enter();
     rv_desktop::set_emit(emit);
     #[cfg(unix)]
     unsafe {

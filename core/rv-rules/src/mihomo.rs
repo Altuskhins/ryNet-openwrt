@@ -208,16 +208,18 @@ fn condition(kind: &str, value: &str, line: usize, cx: &mut Ctx<'_>) -> Result<V
             validate_cidr(value)?;
             vec![("ip", list(value.to_string()))]
         }
-        "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
+        "SRC-IP-CIDR" | "SRC-IP-CIDR6" if crate::SOURCES => {
             validate_cidr(value)?;
-            vec![("source", list(value.to_string()))]
+            vec![("sourceIP", list(value.to_string()))]
         }
         "IN-NAME" | "INBOUND" => vec![("inboundTag", list(value.to_string()))],
         "PROCESS-NAME" => vec![("processName", list(value.to_string()))],
         "GEOIP" => vec![("ip", list(format!("geoip:{}", value.to_ascii_lowercase())))],
         "DST-PORT" => vec![("port", json!(value.replace('/', ",")))],
         "SRC-PORT" => {
-            cx.out.warnings.push(format!("line {line}: SRC-PORT → sourcePort, which our core cannot match"));
+            if !crate::SOURCES {
+                cx.out.warnings.push(format!("line {line}: SRC-PORT → sourcePort, which our core cannot match"));
+            }
             vec![("sourcePort", json!(value.replace('/', ",")))]
         }
         "NETWORK" => {
@@ -242,6 +244,13 @@ fn validate_cidr(s: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn cidr(s: &str) -> Option<(IpAddr, u8)> {
+    validate_cidr(s).ok()?;
+    let (ip, len) = s.split_once('/').unwrap_or((s, ""));
+    let ip = IpAddr::from_str(ip).ok()?;
+    Some((ip, len.parse().unwrap_or(if ip.is_ipv4() { 32 } else { 128 })))
 }
 
 fn rule(conds: Vec<Cond>, tag: &str) -> Value {
@@ -333,7 +342,7 @@ fn translate_line(line_no: usize, line: &str, cx: &mut Ctx<'_>) -> Result<(), St
         "PROCESS-NAME-REGEX" | "PROCESS-PATH" => return Err(format!("{kind} is not supported, use PROCESS-NAME with a package name")),
         "RULE-SET" => {
             let url = parts.get(1).ok_or("no url")?;
-            let behavior = parts.get(3).map(|b| b.to_ascii_lowercase()).filter(|b| b != "no-resolve");
+            let behavior = set_behavior(&parts);
             let key = rule_set_key(url);
             let tag = cx.target(parts.get(2))?;
             if behavior.as_deref() != Some("ipcidr") {
@@ -380,15 +389,33 @@ fn translate_line(line_no: usize, line: &str, cx: &mut Ctx<'_>) -> Result<(), St
     Ok(())
 }
 
+fn bare(line: &str) -> &str {
+    let s = line.trim();
+    let s = s.strip_prefix("- ").map_or(s, str::trim);
+    s.split(" #").next().unwrap_or("").trim().trim_matches(['\'', '"'])
+}
+
+pub fn rule_sets(text: &str) -> Vec<RuleSetRef> {
+    let mut out: Vec<RuleSetRef> = Vec::new();
+    for line in text.lines().map(bare).filter(|l| l.get(..8).is_some_and(|k| k.eq_ignore_ascii_case("RULE-SET"))) {
+        let p = split_top(line);
+        let Some(url) = p.get(1).filter(|u| u.starts_with("https://") || u.starts_with("http://")) else { continue };
+        if !out.iter().any(|x| x.url == *url) {
+            out.push(RuleSetRef { url: url.clone(), behavior: set_behavior(&p), key: rule_set_key(url) });
+        }
+    }
+    out
+}
+
+fn set_behavior(parts: &[impl AsRef<str>]) -> Option<String> {
+    parts.get(3).map(|b| b.as_ref().to_ascii_lowercase()).filter(|b| b != "no-resolve")
+}
+
 pub fn translate(text: &str, targets: &Targets) -> Translated {
     let mut cx = Ctx { targets, unknown: HashSet::new(), out: Translated::default(), block: Block::default(), run: Run::default() };
     let mut bad: Vec<(String, Vec<String>)> = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let mut s = line.trim();
-        if let Some(x) = s.strip_prefix("- ") {
-            s = x.trim();
-        }
-        let s = s.split(" #").next().unwrap_or("").trim().trim_matches(['\'', '"']);
+        let s = bare(line);
         if s.is_empty() || s.starts_with('#') || s == "rules:" {
             continue;
         }
@@ -448,27 +475,14 @@ pub fn parse_rule_set(text: &str, behavior: Option<&str>) -> (Vec<String>, Vec<(
                     )
             })
             .count();
-        if classical * 2 >= lines.len().max(1) {
-            "classical".into()
-        } else if lines.iter().all(|l| validate_cidr(l).is_ok()) {
-            "ipcidr".into()
-        } else {
-            "domain".into()
-        }
+        if classical * 2 >= lines.len().max(1) { "classical".into() } else { "domain".into() }
     });
+    let foreign = behavior.is_none() || lines.iter().any(|l| validate_cidr(l).is_ok());
+    let wide = foreign && !lines.iter().any(|l| l.starts_with(['+', '*', '.']));
     let (mut domains, mut ips) = (Vec::new(), Vec::new());
     for s in lines {
         match beh.as_str() {
-            "ipcidr" => {
-                if validate_cidr(&s).is_ok() {
-                    let (ip, p) = s.split_once('/').unwrap_or((&s, ""));
-                    let addr = IpAddr::from_str(ip).ok();
-                    let max = if addr.is_some_and(|x| x.is_ipv4()) { 32 } else { 128 };
-                    if let Some(a) = addr {
-                        ips.push((a, p.parse().unwrap_or(max)))
-                    }
-                }
-            }
+            "ipcidr" => ips.extend(cidr(&s)),
             "classical" => {
                 let p = split_top(&s);
                 if p.len() < 2 {
@@ -480,21 +494,17 @@ pub fn parse_rule_set(text: &str, behavior: Option<&str>) -> (Vec<String>, Vec<(
                     "DOMAIN-SUFFIX" => domains.push(format!("domain:{}", ascii(x))),
                     "DOMAIN-KEYWORD" => domains.push(format!("keyword:{x}")),
                     "DOMAIN-REGEX" => domains.push(format!("regexp:{x}")),
-                    "IP-CIDR" | "IP-CIDR6" if validate_cidr(x).is_ok() => {
-                        let (a, b) = x.split_once('/').unwrap_or((x, ""));
-                        if let Ok(addr) = IpAddr::from_str(a) {
-                            let max = if addr.is_ipv4() { 32 } else { 128 };
-                            ips.push((addr, b.parse().unwrap_or(max)))
-                        }
-                    }
+                    "IP-CIDR" | "IP-CIDR6" => ips.extend(cidr(x)),
                     _ => {}
                 }
             }
             _ => {
-                if let Some(x) = s.strip_prefix("+.").or_else(|| s.strip_prefix("*.")).or_else(|| s.strip_prefix('.')) {
+                if let Some(net) = cidr(&s) {
+                    ips.push(net)
+                } else if let Some(x) = s.strip_prefix("+.").or_else(|| s.strip_prefix("*.")).or_else(|| s.strip_prefix('.')) {
                     domains.push(format!("domain:{}", ascii(x)))
                 } else {
-                    domains.push(format!("full:{}", ascii(&s)))
+                    domains.push(format!("{}:{}", if wide { "domain" } else { "full" }, ascii(&s)))
                 }
             }
         }

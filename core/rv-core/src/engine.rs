@@ -1,13 +1,15 @@
 mod address_cache;
 mod balancer;
 mod builder;
+mod gateway;
 mod health;
+mod icmp;
 mod resolver;
 mod routing;
 mod tcp;
 mod udp;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -25,6 +27,9 @@ use tokio::sync::mpsc;
 
 use crate::dns::Upstream;
 use crate::{BoxStream, Error, Proxy};
+pub use gateway::{DialHook, Gateway};
+
+pub use icmp::Echo;
 
 #[derive(Clone)]
 pub enum Out {
@@ -204,9 +209,9 @@ pub struct Options {
     pub fake_dns: bool,
     pub ipv4_only: bool,
     pub owner: Option<Owner>,
-    pub log_apps: bool,
     pub sub_routing: Option<Value>,
     pub on_failing: Option<Failing>,
+    pub on_loop: Option<Detour>,
     pub dns: Vec<String>,
     pub background: bool,
     pub proxy_hosts: Vec<String>,
@@ -218,11 +223,14 @@ pub struct Options {
     pub block_quic_matched: bool,
     pub direct_protect: Option<Protect>,
     pub on_route: Option<RouteHook>,
+    pub gateway: Option<Gateway>,
 }
 
 pub type Owner = std::sync::Arc<dyn Fn(bool, SocketAddr, SocketAddr) -> Option<String> + Send + Sync>;
 
 pub type Failing = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+
+pub type Detour = std::sync::Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
 pub const FAILING_STREAK: u32 = 6;
 pub const FAILING_SPAN: Duration = Duration::from_secs(8);
@@ -328,6 +336,7 @@ pub fn tunnel_dns(p: &mut rv_config::Profile, opts: &Options, search: &[String])
 const SMART_DIRECT: &str = "rv-smart-direct";
 const SMART_DIRECT_TRY: Duration = Duration::from_secs(5);
 const SMART_DIRECT_TTL: Duration = Duration::from_secs(600);
+const SMART_DIRECT_TTL_MAX: Duration = Duration::from_secs(3600);
 const SMART_DIRECT_SILENT: Duration = Duration::from_secs(6);
 const REFUSED_STRIKES: u8 = 2;
 const EMPTY_STRIKES: u8 = 5;
@@ -353,6 +362,8 @@ const STALL_DIAL: Duration = Duration::from_secs(1);
 const STALL_BURST: Duration = Duration::from_secs(2);
 const STALL_HELD: &str = "app connections get no reply via the server, retry held";
 const FAIL_LINES_FREE: u32 = 3;
+const DETOUR_FREE: u32 = 8;
+const DETOUR_RETRY: Duration = Duration::from_secs(60);
 
 const LAN_RANGES: [&str; 9] =
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8", "224.0.0.0/4", "fc00::/7", "fe80::/10", "ff00::/8"];
@@ -453,6 +464,11 @@ fn direct_blocked(e: &io::Error) -> bool {
     matches!(e.kind(), TimedOut | ConnectionRefused | ConnectionReset | ConnectionAborted | HostUnreachable | NetworkUnreachable | NotFound)
 }
 
+fn no_route(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(e.kind(), NetworkUnreachable | HostUnreachable | AddrNotAvailable)
+}
+
 fn probe_every(observatory: Option<&Value>) -> Duration {
     let v = observatory.and_then(|o| o.get("pingConfig").and_then(|p| p.get("interval")).or_else(|| o.get("probeInterval")));
     let secs = v.map(crate::balance::duration).filter(|s| *s > 0.0).unwrap_or(300.0);
@@ -483,7 +499,14 @@ fn jittered(every: Duration, permille_off: usize) -> Duration {
     every.mul_f64((850 + permille_off.min(300)) as f64 / 1000.0).max(Duration::from_millis(1))
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct UdpRoute {
+    key: u64,
+    picked: Rc<(Out, Trace)>,
+    stale: bool,
+}
+
+#[derive(Clone, Default)]
 struct Trace {
     path: String,
     balancer: Option<String>,
@@ -493,6 +516,10 @@ struct Trace {
 pub struct Engine {
     router: Router,
     user_router: Router,
+    auto_dns: bool,
+    guard_dns: bool,
+    dns_through: HashMap<String, usize>,
+    main_tag: String,
     outs: HashMap<String, Out>,
     default: Out,
     known: std::collections::HashSet<String>,
@@ -509,6 +536,7 @@ pub struct Engine {
     background: bool,
     balancer_used: std::cell::Cell<bool>,
     balancer_wake: Rc<tokio::sync::Notify>,
+    probed: std::collections::HashSet<String>,
     candidates: HashMap<String, Vec<(String, Rc<Proxy>)>>,
     fallbacks: HashMap<String, String>,
     loopbacks: HashMap<String, String>,
@@ -540,26 +568,29 @@ pub struct Engine {
     on_route: Option<RouteHook>,
     owner: Option<Owner>,
     owner_routes: bool,
-    log_apps: bool,
     udp_owners: RefCell<HashMap<SocketAddr, (Option<String>, Instant)>>,
     udp_owners_sweep: std::cell::Cell<usize>,
     forwarded: RefCell<std::collections::HashSet<(bool, SocketAddr)>>,
-    udp_routes: RefCell<HashMap<UdpFlow, (Option<u64>, Instant)>>,
+    udp_routes: RefCell<HashMap<UdpFlow, (Option<UdpRoute>, Instant)>>,
     conn_idle: Duration,
     smart_fallback: Option<Out>,
     smart_fallback_balancer: Option<String>,
-    direct_failed: RefCell<HashMap<String, Instant>>,
+    direct_failed: RefCell<HashMap<String, (Instant, Duration)>>,
     refused: RefCell<HashMap<String, Refused>>,
     refused_hits: RefCell<HashMap<String, RefusedHits>>,
     empty_hits: RefCell<HashMap<String, RefusedHits>>,
     refused_held: std::cell::Cell<usize>,
     dial_fails: RefCell<HashMap<*const Proxy, DialFails>>,
     stalls: RefCell<HashMap<String, Stalls>>,
+    detours: RefCell<HashMap<String, Stalls>>,
     fail_lines: RefCell<HashMap<String, RefusedHits>>,
     own_name: Option<String>,
     servers: Vec<(String, u16)>,
     proxy_alive: std::cell::Cell<Option<Instant>>,
     on_failing: Option<Failing>,
+    on_loop: Option<Detour>,
+    own_hosts: Vec<String>,
+    retired: Cell<bool>,
     fail_streak: std::cell::Cell<u32>,
     fail_since: std::cell::Cell<Option<Instant>>,
     fail_signaled: std::cell::Cell<u32>,
@@ -568,6 +599,9 @@ pub struct Engine {
     pub routing_summary: String,
     pub routing_view: Value,
     direct_nets: Vec<(IpAddr, u8)>,
+    gateway: Option<gateway::State>,
+    echo_line: tokio::sync::Mutex<Option<Rc<icmp::Line>>>,
+    echo_watched: Cell<bool>,
 }
 
 type PendingDns<'a> = Vec<(usize, std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + 'a>>)>;
@@ -626,6 +660,10 @@ impl Engine {
         });
     }
 
+    pub fn network_epoch(&self) -> u64 {
+        self.network_epoch.get()
+    }
+
     pub fn reset_pools(self: &Rc<Self>) {
         for out in self.outs.values() {
             if let Out::Proxy(p) = out {
@@ -635,12 +673,14 @@ impl Engine {
         self.health.borrow_mut().clear();
         self.network_epoch.set(self.network_epoch.get() + 1);
         self.cancel_setup.notify_waiters();
+        self.echo_reset();
         self.direct_failed.borrow_mut().clear();
         self.refused.borrow_mut().clear();
         self.refused_hits.borrow_mut().clear();
         self.empty_hits.borrow_mut().clear();
         self.dial_fails.borrow_mut().clear();
         self.stalls.borrow_mut().clear();
+        self.detours.borrow_mut().clear();
         self.real.borrow_mut().clear();
         self.lookups.borrow_mut().clear();
         self.udp_routes.borrow_mut().clear();
@@ -654,7 +694,7 @@ impl Engine {
                 self.balancers.borrow_mut().remove(tag);
             }
         }
-        if self.strategies.iter().any(|(tag, s)| s.measured() && self.candidates.contains_key(tag)) {
+        if !self.retired.get() && self.strategies.iter().any(|(tag, s)| s.measured() && self.probed.contains(tag)) {
             let e = self.clone();
             tokio::task::spawn_local(async move { e.probe_balancers().await });
         }
@@ -669,15 +709,11 @@ fn server_refused(r: &crate::pipe::Relayed) -> bool {
 }
 
 fn refusal(r: &crate::pipe::Relayed, empty: bool) -> Option<u8> {
-    if server_refused(r) {
-        Some(REFUSED_STRIKES)
-    } else {
-        (empty && r.eof == Some(crate::pipe::Side::Remote)).then_some(EMPTY_STRIKES)
-    }
+    if server_refused(r) { Some(REFUSED_STRIKES) } else { (empty && r.eof == Some(crate::pipe::Side::Remote)).then_some(EMPTY_STRIKES) }
 }
 
 const REFUSED_RECENTLY: &str = "server refused this host recently";
-const OWN_LOOP: &str = "own connection to own server came into the tunnel, dropped";
+const OWN_LOOP: &str = "connection to own server came back into the tunnel, dropped";
 
 fn dial_held(e: &Error) -> bool {
     matches!(e, Error::Io(io) if io.get_ref().is_some_and(|i| i.to_string() == DIAL_HELD))
@@ -689,6 +725,11 @@ fn stall(r: &crate::pipe::Relayed, sent: u64) -> bool {
         && !r.idle
         && (r.eof == Some(crate::pipe::Side::Local) || r.error_side == Some(crate::pipe::Side::Local))
         && r.quiet >= STALL_QUIET
+}
+
+fn unanswered(r: &crate::pipe::Relayed, sent: u64) -> bool {
+    use crate::pipe::Side::Remote;
+    r.down == 0 && sent > 0 && (r.eof == Some(Remote) || r.error_side == Some(Remote) || r.quiet >= STALL_QUIET)
 }
 
 fn route_slots(direct: bool, fell_back: bool) -> (rv_stats::Slot, rv_stats::Slot) {
@@ -806,14 +847,6 @@ fn note_served(ok: bool) {
     }
 }
 
-fn udp_class(out: &Out) -> Option<u64> {
-    match out {
-        Out::Proxy(p) => Some(Rc::as_ptr(p) as u64),
-        Out::Direct => Some(1),
-        Out::Block => None,
-    }
-}
-
 fn target<'a>(out: &Out, trace: &'a Trace) -> &'a str {
     match out {
         Out::Block => "block",
@@ -840,11 +873,15 @@ fn offline(e: &Error) -> bool {
     matches!(e, Error::Io(io) if io_offline(io))
 }
 
-fn udp_ctx(src: Option<SocketAddr>, dst: SocketAddr, fake: bool, process: Option<&str>) -> RouteCtx<'_> {
-    RouteCtx {
-        source_ip: src.map(|s| s.ip()),
-        process,
-        ..RouteCtx::new(None, (!fake).then(|| dst.ip()), dst.port(), Network::Udp)
+fn udp_ctx(source: Option<SocketAddr>, dst: SocketAddr, fake: bool, process: Option<&str>) -> RouteCtx<'_> {
+    RouteCtx { source, process, ..RouteCtx::new(None, (!fake).then(|| dst.ip()), dst.port(), Network::Udp) }
+}
+
+fn udp_class(out: &Out) -> Option<u64> {
+    match out {
+        Out::Proxy(p) => Some(Rc::as_ptr(p) as u64),
+        Out::Direct => Some(1),
+        Out::Block => None,
     }
 }
 
@@ -999,28 +1036,13 @@ fn parse_hosts(dns: Option<&Value>, geo: &GeoData, warnings: &mut Vec<String>) -
 
 async fn direct_udp(
     first: (SocketAddr, Vec<u8>),
-    rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
-    reply: &dyn Fn(SocketAddr, &[u8]),
-    protect: Option<&Protect>,
-) -> io::Result<()> {
-    direct_udp_with_extra(first, Vec::new(), rx, reply, protect).await
-}
-
-async fn direct_udp_with_extra(
-    first: (SocketAddr, Vec<u8>),
-    extra: Vec<(SocketAddr, Vec<u8>)>,
-    rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    rx: &mut crate::UdpIn<'_>,
     reply: &dyn Fn(SocketAddr, &[u8]),
     protect: Option<&Protect>,
 ) -> io::Result<()> {
     let sock = rv_net::udp_socket(first.0.is_ipv6(), protect)?;
     let sent = sock.send_to(&first.1, first.0).await?;
     rv_stats::add(rv_stats::Slot::DirectUp, sent as u64);
-    for (dst, data) in extra {
-        if let Ok(sent) = sock.send_to(&data, dst).await {
-            rv_stats::add(rv_stats::Slot::DirectUp, sent as u64);
-        }
-    }
     let idle = tokio::time::sleep(crate::UDP_IDLE);
     tokio::pin!(idle);
     let mut last = tokio::time::Instant::now();
@@ -1117,7 +1139,7 @@ mod tests {
         let DnsTarget::Reply(reply) = e.dns_route(&query) else { panic!("AAAA must be answered locally") };
         assert!(crate::dns::addresses(&reply).is_empty());
         assert_eq!(e.resolve_host("v4.test").await.unwrap(), "192.0.2.9".parse::<IpAddr>().unwrap());
-        assert_eq!(e.system_server(), "192.0.2.53:53".parse().unwrap());
+        assert_eq!(e.system_server(), "192.0.2.53:53".parse().ok());
         assert!(e.dns.iter().all(|s| !s.up.endpoint().0.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6())));
         assert!(e.direct_nets().iter().all(|(ip, _)| ip.is_ipv4()));
         let destination = "[2001:db8::1]:443".parse().unwrap();
@@ -1177,9 +1199,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -1198,9 +1220,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: Some(owner),
-            log_apps: true,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -1440,27 +1462,39 @@ mod tests {
     }
 
     #[test]
-    fn owner_lookup_only_for_rules_while_quiet() {
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c = calls.clone();
-        let owner: Owner = std::sync::Arc::new(move |_, _, _| {
-            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some("app".into())
-        });
-        let opts = Options { routing: RoutingMode::Global, owner: Some(owner), log_apps: true, ..Default::default() };
-        let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
-        let (src, dst) = ("10.0.0.2:5000".parse().unwrap(), "1.1.1.1:443".parse().unwrap());
-        assert_eq!(e.process_when(false, true, Some(src), dst).as_deref(), Some("app"));
-        assert_eq!(e.process_when(true, true, Some(src), dst), None, "экран выключен: владелец только ради лога не ищется");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let opts = Options { log_apps: false, ..opts };
-        let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
-        crate::traffic::snapshot();
-        assert_eq!(e.process_when(false, true, Some(src), dst).as_deref(), Some("app"), "экран трафика открыт");
-        assert_eq!(e.process_when(true, true, Some(src), dst), None);
+    fn apps_are_named_even_while_quiet() {
+        let owner: Owner = std::sync::Arc::new(|_, _, _| Some("app".into()));
+        let opts = Options { routing: RoutingMode::Global, owner: Some(owner), ..Default::default() };
+        let (src, dst) = (Some("10.0.0.2:5000".parse().unwrap()), "1.1.1.1:443".parse().unwrap());
+        let app = |opts: &Options| Engine::new(&profile(), &GeoData::default(), None, opts).unwrap().process(true, src, dst);
+        set_quiet(true);
+        let quiet = app(&opts);
+        set_quiet(false);
+        assert_eq!((quiet.as_deref(), app(&opts).as_deref()), (Some("app"), Some("app")));
         let rules = Options { user_rules: "PROCESS-NAME,app,DIRECT".into(), routing: RoutingMode::Custom, ..opts };
-        let e = Engine::new(&profile(), &GeoData::default(), None, &rules).unwrap();
-        assert_eq!(e.process_when(true, true, Some(src), dst).as_deref(), Some("app"), "правилам по приложениям владелец нужен всегда");
+        assert_eq!(app(&rules).as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn rule_to_a_server_that_is_gone_never_uses_another_one() {
+        let link = "trojan://pw@backup.example:443?type=tcp&security=tls&sni=backup.example#b";
+        let v = serde_json::json!({"servers": [
+            {"file": "/nope", "profile": "b", "tag": "rynet-app0"},
+            {"config": link, "profile": "gone", "tag": "rynet-app1"},
+            {"config": link, "profile": "b", "tag": "rynet-app3"},
+        ]});
+        let mut p = profile();
+        crate::tune::Tune::from_json(&v).unwrap().apply(&mut p).unwrap();
+        let rules = "DOMAIN-SUFFIX,a.test,rynet-app0\nDOMAIN-SUFFIX,b.test,rynet-app1\nAND,((DOMAIN-SUFFIX,c.test),(NETWORK,tcp)),rynet-app2\nDOMAIN-SUFFIX,d.test,rynet-app3";
+        for routing in [RoutingMode::Global, RoutingMode::Smart, RoutingMode::Custom] {
+            let opts = Options { user_rules: rules.into(), routing, ..Options::default() };
+            let e = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
+            let route = |d| e.route_tagged(&RouteCtx::new(Some(d), None, 443, Network::Tcp)).0;
+            for d in ["a.test", "b.test", "c.test"] {
+                assert!(matches!(route(d), Out::Block), "{routing:?} {d}");
+            }
+            assert!(matches!(route("d.test"), Out::Proxy(_)) && matches!(route("e.test"), Out::Proxy(_)));
+        }
     }
 
     #[test]
@@ -1636,12 +1670,139 @@ mod tests {
             let DnsHop::Stream(i) = first(e.dns_route(&crate::dns::query_for(q, crate::dns::TYPE_A))) else { panic!() };
             assert_eq!(e.dns_label(i), SMART_RU_DNS);
         }
-        assert_eq!(
-            first(e.dns_route(&crate::dns::query_for("google.com", crate::dns::TYPE_A))),
-            DnsHop::Direct(DEFAULT_DNS.parse().unwrap())
-        );
-        let g = engine(RoutingMode::Global);
-        assert_eq!(first(g.dns_route(&crate::dns::query_for("ya.ru", crate::dns::TYPE_A))), DnsHop::Direct(DEFAULT_DNS.parse().unwrap()));
+        let through = |e: &Engine, name: &str| {
+            let DnsHop::Stream(i) = first(e.dns_route(&crate::dns::query_for(name, crate::dns::TYPE_A))) else { panic!("{name}") };
+            assert!(e.dns_pinned(i) && matches!(e.dns_out(i), Out::Proxy(_)));
+            assert_eq!(e.dns_label(i), DEFAULT_DNS);
+        };
+        through(&e, "google.com");
+        through(&engine(RoutingMode::Global), "ya.ru");
+    }
+
+    fn dns_engine(rules: &str, routing: RoutingMode, geo: &GeoData, edit: impl FnOnce(&mut Options, &mut Profile)) -> Engine {
+        let mut p = profile();
+        let mut opts = Options {
+            routing,
+            user_rules: rules.into(),
+            system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec!["192.168.1.1:53".parse().unwrap()])),
+            ..Default::default()
+        };
+        edit(&mut opts, &mut p);
+        tunnel_dns(&mut p, &opts, &[]);
+        Engine::new(&p, geo, None, &opts).unwrap()
+    }
+
+    fn hops(e: &Engine, name: &str) -> Vec<DnsHop> {
+        let DnsTarget::Servers(hops) = e.dns_route(&crate::dns::query_for(name, crate::dns::TYPE_A)) else { panic!("{name}") };
+        hops.into_iter().map(|h| h.0).collect()
+    }
+
+    fn only_through(e: &Engine, name: &str) -> usize {
+        match hops(e, name)[..] {
+            [DnsHop::Stream(i)] if matches!(e.dns_out(i), Out::Proxy(_)) => i,
+            ref h => panic!("{name}: {h:?}"),
+        }
+    }
+
+    const PROVIDER: &str = "192.168.1.1:53";
+
+    #[test]
+    fn direct_mode_asks_for_vpn_sites_through_the_vpn() {
+        let geo = GeoData::default();
+        let rules = "DOMAIN-SUFFIX,blocked.example,PROXY\nDOMAIN-SUFFIX,own.example,rynet-app0\nDOMAIN,ads.example,REJECT";
+        let e = dns_engine(rules, RoutingMode::Direct, &geo, |_, p| {
+            let mut second = p.outbounds[0].clone();
+            second.tag = "rynet-app0".into();
+            p.outbounds.push(second);
+        });
+        assert_eq!(e.dns[only_through(&e, "www.blocked.example")].outbound.as_deref(), Some("proxy"));
+        assert_eq!(e.dns[only_through(&e, "own.example")].outbound.as_deref(), Some("rynet-app0"));
+        for name in ["example.org", "ads.example", "nas.lan"] {
+            assert_eq!(hops(&e, name), [DnsHop::Direct(PROVIDER.parse().unwrap())], "{name}");
+        }
+        let own = dns_engine(rules, RoutingMode::Direct, &geo, |o, _| o.dns = vec!["192.168.1.7".into()]);
+        assert_eq!(hops(&own, "www.blocked.example"), [DnsHop::Direct("192.168.1.7:53".parse().unwrap())]);
+        let sub = dns_engine(rules, RoutingMode::Direct, &geo, |_, p| p.dns = Some(serde_json::json!({"servers": ["8.8.8.8"]})));
+        only_through(&sub, "www.blocked.example");
+        assert_eq!(hops(&sub, "example.org"), [DnsHop::Direct("8.8.8.8:53".parse().unwrap())]);
+    }
+
+    #[test]
+    fn direct_mode_asks_through_a_server_group() {
+        let v = serde_json::json!({"servers": [{"config": "trojan://pw@backup.example:443?type=tcp&security=tls&sni=backup.example#b",
+            "profile": "b", "tag": "rynet-app0", "backups": [{"config": "trojan://pw@backup.example:443?type=tcp&security=tls&sni=backup.example#b", "profile": "b"}]}]});
+        let e = dns_engine("DOMAIN-SUFFIX,example.org,rynet-app0", RoutingMode::Direct, &GeoData::default(), |_, p| {
+            crate::tune::Tune::from_json(&v).unwrap().apply(p).unwrap();
+        });
+        assert!(e.strategies.contains_key("rynet-app0"));
+        assert_eq!(e.dns[only_through(&e, "www.example.org")].outbound.as_deref(), Some("rynet-app0"));
+    }
+
+    #[test]
+    fn smart_mode_keeps_vpn_and_blocked_russian_sites_from_the_russian_dns() {
+        let mut geo = GeoData::default();
+        geo.geoip.insert("ru".into(), vec![("77.88.8.8".parse().unwrap(), 32)]);
+        let rules = "DOMAIN,secret.ru,PROXY\nDOMAIN,ads.ru,REJECT";
+        let russian = DnsHop::Direct(SMART_RU_DNS.parse().unwrap());
+        for dns in [vec![], vec!["8.8.8.8".to_string()]] {
+            let e = dns_engine(rules, RoutingMode::Smart, &geo, |o, _| o.dns = dns.clone());
+            only_through(&e, "secret.ru");
+            only_through(&e, "ads.ru");
+            assert_eq!(hops(&e, "ya.ru")[0], russian);
+        }
+        let e = dns_engine(rules, RoutingMode::Smart, &geo, |o, _| o.dns = vec!["192.168.1.7".into()]);
+        assert_eq!(hops(&e, "secret.ru"), [DnsHop::Direct("192.168.1.7:53".parse().unwrap())]);
+    }
+
+    #[test]
+    fn local_names_do_not_go_to_a_public_dns_when_the_network_has_none() {
+        for list in [vec![], vec!["[2001:4860:4860::8888]:53".parse().unwrap()]] {
+            let e = dns_engine("", RoutingMode::Global, &GeoData::default(), |o, _| {
+                o.ipv4_only = true;
+                o.system_dns = std::sync::Arc::new(std::sync::Mutex::new(list));
+            });
+            only_through(&e, "intranet.corp.lan");
+        }
+    }
+
+    #[test]
+    fn unusable_dns_servers_do_not_open_names_to_the_provider() {
+        for dns in ["2606:4700:4700::1111", "quic://dns.example"] {
+            let e = dns_engine("DOMAIN,direct.example,DIRECT", RoutingMode::Global, &GeoData::default(), |o, _| {
+                o.ipv4_only = true;
+                o.dns = vec![dns.into()];
+            });
+            only_through(&e, "sensitive.example");
+            assert_eq!(hops(&e, "direct.example"), [DnsHop::Direct(PROVIDER.parse().unwrap())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxied_dns_server_name_is_left_to_the_vpn_server() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let mut p = rv_config::parse_subscription(&format!(
+                    "vless://9205c503-358f-4d8d-a081-20c98eddf64a@127.0.0.1:{port}?type=tcp&security=none#t"
+                ))
+                .unwrap()
+                .remove(0);
+                p.dns = Some(serde_json::json!({"servers": [{"address": "https://doh-name.invalid/dns-query"}]}));
+                let opts = Options { routing: RoutingMode::Global, ipv4_only: true, ..Default::default() };
+                let e = Rc::new(Engine::new(&p, &GeoData::default(), None, &opts).unwrap());
+                let ask = tokio::task::spawn_local({
+                    let e = e.clone();
+                    async move { e.dns_stream(0).await.map(drop) }
+                });
+                let (mut s, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("name was looked up here").unwrap();
+                let mut head = vec![0u8; 256];
+                let n = s.read(&mut head).await.unwrap();
+                assert!(head[..n].windows(16).any(|w| w == b"doh-name.invalid"));
+                ask.abort();
+            })
+            .await;
     }
 
     #[test]
@@ -1650,7 +1811,8 @@ mod tests {
         let v = serde_json::json!({"servers": [{"config": link, "profile": "b", "tag": "rynet-app0", "backups": [{"config": link, "profile": "b"}]}]});
         let mut p = profile();
         crate::tune::Tune::from_json(&v).unwrap().apply(&mut p).unwrap();
-        let opts = Options { user_rules: "DOMAIN-SUFFIX,example.org,rynet-app0".into(), routing: RoutingMode::Global, ..Options::default() };
+        let opts =
+            Options { user_rules: "DOMAIN-SUFFIX,example.org,rynet-app0".into(), routing: RoutingMode::Global, ..Options::default() };
         let e = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
         let (out, trace) = e.route_tagged(&RouteCtx::new(Some("www.example.org"), None, 443, Network::Tcp));
         assert!(matches!(out, Out::Proxy(_)));
@@ -1668,6 +1830,7 @@ mod tests {
         let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
         let route = |domain| e.route_tagged(&RouteCtx::new(Some(domain), None, 443, Network::Tcp)).0;
         assert!(matches!(route("ipwho.is"), Out::Proxy(_)));
+        assert_eq!(std::sync::Arc::strong_count(&e.counted("", "ipwho.is", "proxy")), 1);
         let direct = Options { routing: RoutingMode::Direct, proxy_hosts: vec!["ipwho.is".into()], ..Options::default() };
         let d = Engine::new(&profile(), &GeoData::default(), None, &direct).unwrap();
         assert!(matches!(d.route_tagged(&RouteCtx::new(Some("ipwho.is"), None, 443, Network::Tcp)).0, Out::Direct));
@@ -1703,9 +1866,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -1716,7 +1879,11 @@ mod tests {
         assert!(engine(RoutingMode::Global).smart_fallback.is_none());
 
         assert!(!e.direct_failed_recently("ya.ru"));
-        e.remember_direct_failure("ya.ru".into());
+        let t0 = Instant::now();
+        let fail = |s: u64| e.remember_direct_failure("ya.ru".into(), t0 + Duration::from_secs(s)).as_secs();
+        assert_eq!([fail(0), fail(5), fail(601), fail(605), fail(1900), fail(4400), fail(8100)], [600, 600, 1200, 1200, 2400, 3600, 3600]);
+        e.direct_failed.borrow_mut().clear();
+        fail(0);
         assert!(e.direct_failed_recently("ya.ru"));
         e.reset_pools();
         assert!(!e.direct_failed_recently("ya.ru"));
@@ -1799,6 +1966,7 @@ mod tests {
         let opts = Options {
             routing: RoutingMode::Global,
             on_failing: Some(std::sync::Arc::new(move |failing| s.lock().unwrap().push(failing))),
+            on_loop: None,
             ..Default::default()
         };
         let e = Rc::new(Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap());
@@ -1839,9 +2007,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: Some(happ),
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -1872,9 +2040,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -1916,9 +2084,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -1952,9 +2120,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -1990,10 +2158,7 @@ mod tests {
             assert!(e.dial_fails.borrow().is_empty());
             assert_eq!(e.fail_streak.get(), 0);
         };
-        tokio::task::LocalSet::new()
-            .run_until(tokio::time::timeout(Duration::from_secs(3), scenario))
-            .await
-            .unwrap();
+        tokio::task::LocalSet::new().run_until(tokio::time::timeout(Duration::from_secs(3), scenario)).await.unwrap();
     }
 
     #[test]
@@ -2024,6 +2189,85 @@ mod tests {
         assert_eq!(e.fail_streak.get(), 1);
         assert_eq!(e.fail_since.get(), Some(later));
         assert_eq!(e.proxy_alive.get(), None);
+    }
+
+    #[test]
+    fn fake_udp_routes_have_distinct_sessions() {
+        let mut p = profile();
+        p.routing = Some(serde_json::json!({"rules": [
+            {"network":"udp","port":"3478","outboundTag":"direct"},
+            {"network":"tcp,udp","outboundTag":"proxy"}
+        ]}));
+        let opts = Options { routing: RoutingMode::Subscription, fake_dns: true, ..Default::default() };
+        let e = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
+        let name = "call.example";
+        let q = crate::dns::query_for(name, crate::dns::TYPE_A);
+        let DnsTarget::Reply(reply) = e.dns_route(&q) else { panic!() };
+        let ip = crate::dns::addresses(&reply)[0];
+        assert!(e.is_fake(ip));
+        let src = Some("10.0.0.2:40000".parse().unwrap());
+        let pick = |port| e.route(&RouteCtx::new(Some(name), None, port, Network::Udp));
+        assert!(matches!(pick(3478), Out::Direct));
+        assert!(matches!(pick(443), Out::Proxy(_)));
+        let key = |port| e.udp_route(src, SocketAddr::new(ip, port)).unwrap();
+        assert_ne!(key(3478), key(443));
+    }
+
+    #[test]
+    fn round_robin_counts_udp_sessions_once() {
+        let mut p = profile();
+        let mut b = p.outbounds[0].clone();
+        b.tag = "second".into();
+        p.outbounds.push(b);
+        p.routing = Some(serde_json::json!({
+            "balancers":[{"tag":"auto","selector":["proxy","second"],
+                "strategy":{"type":"roundRobin"}}],
+            "rules":[{"network":"udp","balancerTag":"auto"}]
+        }));
+        let opts = Options { routing: RoutingMode::Subscription, ..Default::default() };
+        let e = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
+        let dst = "192.0.2.1:3478".parse().unwrap();
+        let start = |port| {
+            let src = Some(SocketAddr::new("10.0.0.2".parse().unwrap(), port));
+            let key = e.udp_route(src, dst).unwrap();
+            let (out, trace) = e.udp_session_out(src, dst, None);
+            assert_eq!(udp_class(&out), Some(key));
+            trace.last.unwrap()
+        };
+        assert_eq!([start(40000), start(40001)], ["proxy", "second"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_route_does_not_depend_on_the_first_read() {
+        let mut p = profile();
+        p.outbounds.clear();
+        for (tag, http) in [("silent", false), ("notice", true)] {
+            let mut ob = profile().outbounds[1].clone();
+            ob.tag = tag.into();
+            ob.kind = OutboundKind::Blackhole { http };
+            p.outbounds.push(ob);
+        }
+        p.routing = Some(serde_json::json!({"rules":[
+            {"domain":["full:docs.example"],"outboundTag":"notice"},
+            {"network":"tcp","outboundTag":"silent"}
+        ]}));
+        let opts = Options { routing: RoutingMode::Subscription, ..Default::default() };
+        let e = Engine::new(&p, &GeoData::default(), None, &opts).unwrap();
+        let data = b"OPTIONS / HTTP/1.1\r\nHost: docs.example\r\n\r\n";
+        for n in [data.len(), 20] {
+            let (mut app, local) = tokio::io::duplex(512);
+            app.write_all(&data[..n]).await.unwrap();
+            let client = async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = app.write_all(&data[n..]).await;
+                let mut got = Vec::new();
+                app.read_to_end(&mut got).await.unwrap();
+                got
+            };
+            let (r, got) = tokio::join!(e.tcp(local, "203.0.113.9:80".parse().unwrap()), client);
+            r.unwrap();
+            assert_eq!(got, HTTP_403, "first read = {n}");
+        }
     }
 
     #[test]
@@ -2090,9 +2334,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -2119,9 +2363,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -2152,9 +2396,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -2166,10 +2410,7 @@ mod tests {
         assert!(matches!(e.dns_out(i), Out::Direct));
         let DnsHop::Stream(i) = first(e.dns_route(&crate::dns::query_for("x.su", crate::dns::TYPE_A))) else { panic!() };
         assert!(matches!(e.dns_out(i), Out::Proxy(_)));
-        assert_eq!(
-            labels(&e, "google.com"),
-            ["https://77.88.8.8:443/dns-query", "77.88.8.1:53", "https://8.8.8.8:443/dns-query", "1.1.1.1:53"]
-        );
+        assert_eq!(labels(&e, "google.com"), ["https://77.88.8.8:443/dns-query", "77.88.8.1:53", "https://8.8.8.8:443/dns-query"]);
         assert_eq!(labels(&e, "x.su")[..2], ["77.88.8.1:53", "https://77.88.8.8:443/dns-query"]);
     }
 
@@ -2192,6 +2433,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let before_up = rv_stats::get(rv_stats::Slot::DirectUp);
         let before_down = rv_stats::get(rv_stats::Slot::DirectDown);
+        let mut rx = crate::UdpIn::new(&mut rx);
         let session = direct_udp((addr, vec![7]), &mut rx, &push, None);
         let check = async {
             while got.borrow().len() < 2 {
@@ -2248,6 +2490,118 @@ mod tests {
             .unwrap();
         assert_eq!(attempts.load(SeqCst), 2);
         r.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_follows_the_route_of_the_site() {
+        let refuse: Protect = std::sync::Arc::new(|_| Err(io::ErrorKind::NetworkUnreachable.into()));
+        let config = serde_json::json!({
+            "outbounds": [
+                {"tag": "direct", "protocol": "freedom"},
+                {"tag": "block", "protocol": "blackhole"},
+            ],
+            "routing": {"rules": [
+                {"type": "field", "domain": ["full:bad.test"], "outboundTag": "block"},
+                {"type": "field", "ip": ["192.0.2.0/24"], "outboundTag": "block"},
+            ]},
+        });
+        let p = rv_config::parse_subscription(&config.to_string()).unwrap().remove(0);
+        let open = Engine::new(&p, &GeoData::default(), None, &Options::default()).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(open.echo(ip("192.0.2.7"), None).await, Echo::Unreachable);
+        assert_eq!(open.echo(ip("198.51.100.7"), Some("bad.test".into())).await, Echo::Unreachable);
+        let here = open.echo(ip("127.0.0.1"), Some("good.test".into())).await;
+        assert_eq!(here, if rv_net::icmp_allowed() { Echo::Reply } else { Echo::Silent });
+        if rv_net::icmp_allowed() {
+            let shut = Engine::new(&p, &GeoData::default(), Some(refuse), &Options::default()).unwrap();
+            assert_eq!(shut.echo(ip("127.0.0.1"), None).await, Echo::Unreachable);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_through_the_server_keeps_one_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let link = format!("vless://9205c503-358f-4d8d-a081-20c98eddf64a@127.0.0.1:{port}?type=tcp&security=none#t");
+        let p = rv_config::parse_subscription(&link).unwrap().remove(0);
+        let e = Engine::new(&p, &GeoData::default(), None, &Options { routing: RoutingMode::Global, ..Default::default() }).unwrap();
+        let taken = std::rc::Rc::new(Cell::new(0));
+        let count = taken.clone();
+        let server = async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                count.set(count.get() + 1);
+                for (head, together) in [(&[0u8, 0][..], 1), (&[], 8)] {
+                    for _ in 0..together {
+                        let mut asked = Vec::new();
+                        while !asked.ends_with(b"\r\n\r\n") {
+                            asked.push(s.read_u8().await.unwrap());
+                        }
+                    }
+                    s.write_all(&[head, &b"HTTP/1.1 204 No Content\r\n\r\n".repeat(together)].concat()).await.unwrap();
+                }
+            }
+        };
+        let dst: IpAddr = "8.8.8.8".parse().unwrap();
+        let client = async {
+            for want in [1, 2] {
+                assert_eq!(Box::pin(e.echo(dst, None)).await, Echo::Reply);
+                assert_eq!(taken.get(), want);
+                let all = (0..if want == 1 { 8 } else { 0 }).map(|_| e.echo(dst, None));
+                assert!(crate::speedtest::join_all(all).await.iter().all(|r| *r == Echo::Reply));
+                assert_eq!(taken.get(), want);
+            }
+            e.echo_idle(Duration::from_secs(60));
+            assert!(e.echo_line.try_lock().unwrap().is_some());
+            e.echo_idle(Duration::ZERO);
+            assert!(e.echo_line.try_lock().unwrap().is_none());
+        };
+        tokio::select! {
+            () = server => {}
+            r = tokio::time::timeout(Duration::from_secs(10), client) => r.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn direct_site_goes_over_ipv4_when_there_is_no_ipv6() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = SocketAddr::new("2001:db8::1".parse().unwrap(), listener.local_addr().unwrap().port());
+        let config = serde_json::json!({"outbounds": [{"tag": "direct", "protocol": "freedom"}], "dns": {"hosts": {"dual.test": ["127.0.0.1", "2001:db8::1"]}}});
+        let p = rv_config::parse_subscription(&config.to_string()).unwrap().remove(0);
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let protect: Protect = std::sync::Arc::new(move |_| match counter.fetch_add(1, SeqCst) {
+            0 => Err(io::ErrorKind::NetworkUnreachable.into()),
+            _ => Ok(()),
+        });
+        let e = Engine::new(&p, &GeoData::default(), Some(protect), &Options::default()).unwrap();
+        let (mut app, local) = tokio::io::duplex(1024);
+        let server = async {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut b = [0; 35];
+            s.read_exact(&mut b).await.unwrap();
+            assert!(b.starts_with(b"GET"));
+            s.write_all(b"hello").await.unwrap();
+        };
+        let client = async {
+            app.write_all(b"GET / HTTP/1.1\r\nHost: dual.test\r\n\r\n").await.unwrap();
+            let mut b = [0; 5];
+            app.read_exact(&mut b).await.unwrap();
+            assert_eq!(b, *b"hello");
+            drop(app);
+        };
+        let (_, _, _) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(Box::pin(e.tcp(local, dest)), server, client) })
+            .await
+            .unwrap();
+        assert_eq!(attempts.load(SeqCst), 2);
+
+        attempts.store(0, SeqCst);
+        let (mut app, local) = tokio::io::duplex(1024);
+        app.write_all(b"no name").await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), Box::pin(e.tcp(local, dest))).await.unwrap();
+        assert!(matches!(r, Err(Error::Io(e)) if e.kind() == io::ErrorKind::NetworkUnreachable));
+        assert_eq!(attempts.load(SeqCst), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2455,9 +2809,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -2485,9 +2839,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -2548,7 +2902,11 @@ mod tests {
     async fn concurrent_dns_shares_zero_ttl_answers_but_separates_families() {
         use crate::dns::{TYPE_A, TYPE_AAAA};
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let opts = Options { system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![sock.local_addr().unwrap()])), ..Default::default() };
+        let opts = Options {
+            system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![sock.local_addr().unwrap()])),
+            routing: RoutingMode::Direct,
+            ..Default::default()
+        };
         let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
         let (v4, v6) = (IpAddr::from([192, 0, 2, 1]), "::1".parse::<IpAddr>().unwrap());
         let count = std::cell::Cell::new(0);
@@ -2584,7 +2942,11 @@ mod tests {
         use crate::dns::TYPE_A;
         for reset in [false, true] {
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let opts = Options { system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![sock.local_addr().unwrap()])), ..Default::default() };
+            let opts = Options {
+                system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![sock.local_addr().unwrap()])),
+                routing: RoutingMode::Direct,
+                ..Default::default()
+            };
             let e = Rc::new(Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap());
             let scenario = async {
                 let mut buf = [0; 512];
@@ -2623,7 +2985,11 @@ mod tests {
     #[tokio::test]
     async fn shared_dns_preserves_rcode_and_each_query_id() {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let opts = Options { system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![sock.local_addr().unwrap()])), ..Default::default() };
+        let opts = Options {
+            system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![sock.local_addr().unwrap()])),
+            routing: RoutingMode::Direct,
+            ..Default::default()
+        };
         let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
         let a = crate::dns::query_for("absent.test", crate::dns::TYPE_A);
         let mut b = a.clone();
@@ -2657,7 +3023,11 @@ mod tests {
                 sock.send_to(&r, from).await.unwrap();
             }
         };
-        let opts = Options { system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![addr])), ..Default::default() };
+        let opts = Options {
+            system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![addr])),
+            routing: RoutingMode::Direct,
+            ..Default::default()
+        };
         let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
         let check = async {
             for _ in 0..2 {
@@ -2674,7 +3044,11 @@ mod tests {
     async fn delayed_dns_reply_cannot_replace_the_new_network_answer() {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
-        let opts = Options { system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![addr])), ..Default::default() };
+        let opts = Options {
+            system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![addr])),
+            routing: RoutingMode::Direct,
+            ..Default::default()
+        };
         let e = Rc::new(Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap());
         let name = "switch.test";
         let kind = crate::dns::TYPE_A;
@@ -2728,7 +3102,11 @@ mod tests {
                 sock.send_to(&r, from).await.unwrap();
             }
         };
-        let opts = Options { system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![addr])), ..Default::default() };
+        let opts = Options {
+            system_dns: std::sync::Arc::new(std::sync::Mutex::new(vec![addr])),
+            routing: RoutingMode::Direct,
+            ..Default::default()
+        };
         let e = Rc::new(Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap());
         let check = async {
             let (_, ttl) = e.resolve_query_ttl("long.test", crate::dns::TYPE_A).await.unwrap();
@@ -2901,8 +3279,7 @@ mod tests {
             "balancers": [{"tag": "auto", "selector": ["proxy"], "strategy": {"type": "leastLoad"}, "fallbackTag": "proxy-1"}],
             "rules": [{"network": "tcp,udp", "balancerTag": "auto"}]
         }));
-        let e =
-            Engine::new(&p, &GeoData::default(), None, &Options { routing: RoutingMode::Subscription, ..Default::default() }).unwrap();
+        let e = Engine::new(&p, &GeoData::default(), None, &Options { routing: RoutingMode::Subscription, ..Default::default() }).unwrap();
         for tag in ["proxy", "proxy-2"] {
             e.health.borrow_mut().entry(tag.into()).or_default().transport(None);
         }
@@ -2966,8 +3343,9 @@ mod tests {
             v.address = "127.0.0.1".into();
             v.port = port;
         }
-        p.routing =
-            Some(serde_json::json!({"rules": [], "balancers": [{"tag": "b", "selector": ["proxy"], "strategy": {"type": "leastPing"}}]}));
+        p.routing = Some(
+            serde_json::json!({"rules": [{"network": "tcp,udp", "balancerTag": "b"}], "balancers": [{"tag": "b", "selector": ["proxy"], "strategy": {"type": "leastPing"}}]}),
+        );
         p.observatory = Some(serde_json::json!({"probeURL": "http://test.invalid/selected"}));
         let e = Engine::new(&p, &GeoData::default(), None, &Options::default()).unwrap();
         let e = Rc::new(e);
@@ -2984,8 +3362,9 @@ mod tests {
             v.address = "127.0.0.1".into();
             v.port = 9;
         }
-        p.routing =
-            Some(serde_json::json!({"rules": [], "balancers": [{"tag": "b", "selector": ["proxy"], "strategy": {"type": "leastPing"}}]}));
+        p.routing = Some(
+            serde_json::json!({"rules": [{"network": "tcp,udp", "balancerTag": "b"}], "balancers": [{"tag": "b", "selector": ["proxy"], "strategy": {"type": "leastPing"}}]}),
+        );
         p.observatory = Some(serde_json::json!({"probeURL": "http://127.0.0.1:9/x", "probeInterval": "1m"}));
         let off = Rc::new(Engine::new(&p, &GeoData::default(), None, &Options::default()).unwrap());
         let done = tokio::time::timeout(Duration::from_secs(20), off.watch_balancers()).await;
@@ -3018,7 +3397,7 @@ mod tests {
     fn own_dns_replaces_subscription_dns() {
         let mut opts = Options { routing: RoutingMode::Global, ..Default::default() };
         let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
-        assert_eq!(e.dns.len(), 1);
+        assert_eq!(e.dns.len(), 2);
         assert!(matches!(e.dns[0].up, Upstream::System));
         opts.dns = vec!["https://dns.example/dns-query".into(), "tls+local://9.9.9.9".into(), "bogus://x".into()];
         let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
@@ -3045,9 +3424,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -3087,9 +3466,9 @@ mod tests {
             fake_dns: true,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -3114,9 +3493,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -3142,9 +3521,9 @@ mod tests {
             fake_dns: true,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -3171,9 +3550,9 @@ mod tests {
             fake_dns: false,
             ipv4_only: false,
             owner: None,
-            log_apps: false,
             sub_routing: None,
             on_failing: None,
+            on_loop: None,
             dns: Vec::new(),
             background: false,
             proxy_hosts: Vec::new(),
@@ -3403,11 +3782,79 @@ mod tests {
             .await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn round_robin_failover_reaches_the_only_live_server() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (port, _) = fake_vless(std::rc::Rc::new(std::cell::Cell::new(true))).await;
+                for kind in ["roundRobin", "random"] {
+                    let routing = serde_json::json!({
+                    "balancers": [{"tag": "b", "selector": ["proxy"], "strategy": {"type": kind}}],
+                    "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "b"}]});
+                    let opts = Options { routing: RoutingMode::Subscription, ..Default::default() };
+                    let e = Engine::new(&local_vless(&[closed_port(), closed_port(), port], routing), &GeoData::default(), None, &opts)
+                        .unwrap();
+                    let second = e.candidates["b"][1].1.clone();
+                    let err = Error::Io(io::ErrorKind::ConnectionRefused.into());
+                    let r = e.failover("b", &second, Address::Domain("a.example".into()), 443, err, None).await;
+                    assert!(r.is_ok(), "{kind}");
+                    assert!(e.balancers.borrow().is_empty(), "{kind}");
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_network_drops_the_ping_line() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+                let count = opened.clone();
+                tokio::task::spawn_local(async move {
+                    loop {
+                        let (mut s, _) = listener.accept().await.unwrap();
+                        count.set(count.get() + 1);
+                        tokio::task::spawn_local(async move {
+                            let mut buf = [0u8; 2048];
+                            while s.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                            }
+                        });
+                    }
+                });
+                let cfg = serde_json::json!({"outbounds": [{"tag": "proxy", "protocol": "trojan",
+                    "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": "pw"}]}}]});
+                let p = rv_config::parse_subscription(&cfg.to_string()).unwrap().remove(0);
+                let opts = Options { routing: RoutingMode::Global, ..Default::default() };
+                let e = Rc::new(Engine::new(&p, &GeoData::default(), None, &opts).unwrap());
+                let dst = "203.0.113.9".parse().unwrap();
+                for (lines, new_network) in [(1, false), (1, true), (2, false)] {
+                    assert_eq!(e.echo(dst, None).await, crate::engine::Echo::Reply);
+                    assert_eq!(opened.get(), lines);
+                    if new_network {
+                        e.reset_pools();
+                    }
+                }
+            })
+            .await;
+    }
+
     #[test]
     fn stall_is_an_app_giving_up_on_a_silent_proxied_connection() {
         use crate::pipe::{Relayed, Side};
-        let r =
-            |down, eof, error_side, idle, quiet| Relayed { up: 68, down, idle, error: None, error_side, eof, quiet, gap: Duration::ZERO, cut: false };
+        let r = |down, eof, error_side, idle, quiet| Relayed {
+            up: 68,
+            down,
+            idle,
+            error: None,
+            error_side,
+            eof,
+            quiet,
+            gap: Duration::ZERO,
+            cut: false,
+        };
         let long = Duration::from_millis(10_240);
         assert!(stall(&r(0, None, Some(Side::Local), false, long), 68), "qBittorrent: сброс через 10 с тишины");
         assert!(stall(&r(0, Some(Side::Local), None, false, long), 68));
@@ -3446,7 +3893,7 @@ mod tests {
             .run_until(async {
                 let (port, accepted) = fake_vless(std::rc::Rc::new(std::cell::Cell::new(true))).await;
                 let owner: Owner = std::sync::Arc::new(|_, _, _| Some("torrent".into()));
-                let opts = Options { routing: RoutingMode::Smart, owner: Some(owner), log_apps: true, ..Default::default() };
+                let opts = Options { routing: RoutingMode::Smart, owner: Some(owner), ..Default::default() };
                 let e = Engine::new(&local_vless(&[port], Value::Null), &GeoData::default(), None, &opts).unwrap();
                 let dst = SocketAddr::from(([127, 0, 0, 1], closed_port()));
                 let src: SocketAddr = "10.0.0.2:40000".parse().unwrap();
@@ -3478,19 +3925,128 @@ mod tests {
     }
 
     #[test]
+    fn detour_is_unanswered_when_the_server_closes_or_stays_silent() {
+        use crate::pipe::{Relayed, Side};
+        let r = |down, eof, error_side, idle, quiet: u64| Relayed {
+            up: 68,
+            down,
+            idle,
+            error: None,
+            error_side,
+            eof,
+            quiet: Duration::from_millis(quiet),
+            gap: Duration::ZERO,
+            cut: false,
+        };
+        assert!(unanswered(&r(0, Some(Side::Remote), None, false, 35), 68));
+        assert!(unanswered(&r(0, None, Some(Side::Remote), false, 35), 68));
+        assert!(unanswered(&r(0, Some(Side::Local), None, true, 10_098), 68));
+        assert!(!unanswered(&r(0, Some(Side::Local), None, false, 35), 68));
+        assert!(!unanswered(&r(1, Some(Side::Remote), None, false, 35), 68));
+        assert!(!unanswered(&r(0, Some(Side::Remote), None, false, 35), 0));
+    }
+
+    #[test]
+    fn detours_without_an_answer_shrink_to_one_a_minute() {
+        let e = engine(RoutingMode::Smart);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        for _ in 0..DETOUR_FREE {
+            assert!(e.detour_allowed(Some("torrent"), t0));
+            e.detour_note("torrent", false, t0);
+        }
+        assert!(!e.detour_allowed(Some("torrent"), at(59)));
+        assert!(e.detour_allowed(Some("chrome"), at(59)) && e.detour_allowed(None, at(59)));
+        assert!(e.detour_allowed(Some("torrent"), at(60)));
+        assert!(!e.detour_allowed(Some("torrent"), at(61)));
+        e.detour_note("torrent", true, at(62));
+        assert!(e.detour_allowed(Some("torrent"), at(63)) && e.detours.borrow().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn smart_fallback_stops_for_addresses_silent_both_ways() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let answer = std::rc::Rc::new(std::cell::Cell::new(false));
+                let (port, accepted) = fake_vless(answer.clone()).await;
+                let owner: Owner = std::sync::Arc::new(|_, _, _| Some("torrent".into()));
+                let opts = Options { routing: RoutingMode::Smart, owner: Some(owner), ..Default::default() };
+                let e = Engine::new(&local_vless(&[port], Value::Null), &GeoData::default(), None, &opts).unwrap();
+                let dst = SocketAddr::from(([127, 0, 0, 1], closed_port()));
+                let conn = |first: &'static [u8]| {
+                    let e = &e;
+                    async move {
+                        let (mut app, local) = tokio::io::duplex(1024);
+                        app.write_all(first).await.unwrap();
+                        let reader = async {
+                            let mut got = Vec::new();
+                            let _ = app.read_to_end(&mut got).await;
+                            got
+                        };
+                        tokio::join!(e.tcp_from(local, Some("10.0.0.2:40000".parse().unwrap()), dst), reader)
+                    }
+                };
+                const PEER: &[u8] = &[0xef; 64];
+                for _ in 0..DETOUR_FREE + 3 {
+                    let _ = conn(PEER).await;
+                }
+                assert_eq!(accepted.get(), DETOUR_FREE as usize);
+                e.direct_failed.borrow_mut().clear();
+                assert!(conn(PEER).await.0.is_err());
+                assert_eq!(accepted.get(), DETOUR_FREE as usize);
+                assert!(e.direct_failed.borrow().is_empty());
+
+                answer.set(true);
+                let (_, got) = conn(b"GET / HTTP/1.1\r\nHost: 127.0.0.1.example\r\n\r\n").await;
+                assert_eq!((got.as_slice(), accepted.get()), (&b"ok"[..], DETOUR_FREE as usize + 1));
+                assert!(conn(PEER).await.0.is_err());
+
+                e.detours.borrow_mut().get_mut("torrent").unwrap().next = Instant::now();
+                for i in 2..5 {
+                    let (r, got) = conn(PEER).await;
+                    r.unwrap();
+                    assert_eq!((got.as_slice(), accepted.get()), (&b"ok"[..], DETOUR_FREE as usize + i));
+                }
+            })
+            .await;
+    }
+
+    #[test]
     fn own_connection_to_own_server_is_a_loop() {
         let owner: Owner = std::sync::Arc::new(|_, _, _| None);
-        let opts = Options { routing: RoutingMode::Global, owner: Some(owner), log_apps: true, ..Default::default() };
+        let opts = Options { routing: RoutingMode::Global, owner: Some(owner), ..Default::default() };
         let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
         let own = std::env::current_exe().unwrap().file_name().unwrap().to_str().unwrap().to_string();
         let server: SocketAddr = "203.0.113.1:443".parse().unwrap();
-        assert!(e.own_loop(Some(&own), "", server));
-        assert!(e.own_loop(Some(&own[..own.len().min(15)]), "", server) || own.len() < 15);
-        assert!(!e.own_loop(Some(&own), "", "203.0.113.1:80".parse().unwrap()), "другой порт");
-        assert!(!e.own_loop(Some(&own), "sub.example", "198.51.100.7:443".parse().unwrap()), "подписка через туннель — можно");
-        assert!(!e.own_loop(Some("chrome"), "", server), "чужое приложение к тому же адресу");
-        assert!(!e.own_loop(None, "", server));
-        assert!(!engine(RoutingMode::Global).own_loop(Some(&own), "", server), "без владельцев не проверить");
+        assert!(e.tcp_loop(Some(&own), "", server));
+        assert!(e.tcp_loop(Some(&own[..own.len().min(15)]), "", server) || own.len() < 15);
+        assert!(!e.tcp_loop(Some(&own), "", "203.0.113.1:80".parse().unwrap()), "другой порт");
+        assert!(!e.tcp_loop(Some(&own), "sub.example", "198.51.100.7:443".parse().unwrap()), "подписка через туннель — можно");
+        assert!(!e.tcp_loop(Some("chrome"), "", server), "чужое приложение к тому же адресу");
+        assert!(!e.tcp_loop(None, "", server));
+        assert!(e.udp_loop(Some(&own), "203.0.113.1:20000".parse().unwrap()) && !e.udp_loop(Some("chrome"), server));
+        assert!(!engine(RoutingMode::Global).tcp_loop(Some(&own), "", server), "без владельцев не проверить");
+    }
+
+    #[test]
+    fn a_loop_through_another_program_gets_a_direct_route() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let on_loop: Detour = std::sync::Arc::new(move |ip| {
+            log.lock().unwrap().push(ip);
+            true
+        });
+        let opts = Options { routing: RoutingMode::Global, on_loop: Some(on_loop), ..Default::default() };
+        let e = Engine::new(&profile(), &GeoData::default(), None, &opts).unwrap();
+        let server: SocketAddr = "203.0.113.1:443".parse().unwrap();
+        assert!(!e.tcp_loop(Some("chrome"), "", "198.51.100.7:443".parse().unwrap()));
+        assert!(!e.tcp_loop(Some("chrome"), "", "203.0.113.1:80".parse().unwrap()));
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(e.tcp_loop(Some("filter.exe"), "", server) && e.udp_loop(None, server));
+        assert_eq!(*seen.lock().unwrap(), [server.ip(), server.ip()]);
+        e.proxy_alive.set(Some(Instant::now()));
+        assert!(!e.tcp_loop(Some("chrome"), "", server) && !e.udp_loop(Some("chrome"), server), "сервер отвечает: это не петля");
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]

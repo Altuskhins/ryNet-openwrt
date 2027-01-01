@@ -5,6 +5,10 @@ impl Engine {
         self.note_proxy_at(ok, Instant::now());
     }
 
+    pub fn retire(&self) {
+        self.retired.set(true);
+    }
+
     pub(super) fn reset_failure_window(&self) {
         self.fail_streak.set(0);
         self.fail_since.set(None);
@@ -12,6 +16,9 @@ impl Engine {
     }
 
     pub(super) fn note_proxy_at(&self, ok: bool, now: Instant) {
+        if self.retired.get() {
+            return;
+        }
         if ok {
             self.reset_failure_window();
             self.note_recovery();
@@ -156,17 +163,80 @@ impl Engine {
         true
     }
 
-    pub(super) fn own_loop(&self, process: Option<&str>, host: &str, dst: SocketAddr) -> bool {
-        let (Some(own), Some(p)) = (self.own_name.as_deref(), process) else { return false };
-        if !(p == own || (p.len() == 15 && own.starts_with(p))) {
+    pub(super) fn detour_allowed(&self, who: Option<&str>, now: Instant) -> bool {
+        let mut m = self.detours.borrow_mut();
+        let Some(s) = who.and_then(|w| m.get_mut(w)) else { return true };
+        if s.streak < DETOUR_FREE {
+            return true;
+        }
+        if now < s.next {
             return false;
         }
+        s.next = now + DETOUR_RETRY;
+        true
+    }
+
+    pub(super) fn detour_note(&self, who: &str, got: bool, now: Instant) {
+        let mut m = self.detours.borrow_mut();
+        if got {
+            m.remove(who);
+            return;
+        }
+        if m.len() >= 256 && !m.contains_key(who) {
+            m.retain(|_, s| now.saturating_duration_since(s.last) < SMART_DIRECT_TTL);
+            if m.len() >= 256 {
+                m.clear();
+            }
+        }
+        let s = m.entry(who.to_string()).or_insert(Stalls { streak: 0, last: now, next: now });
+        s.streak += 1;
+        s.last = now;
+        if s.streak >= DETOUR_FREE {
+            s.next = now + DETOUR_RETRY;
+        }
+        if s.streak == DETOUR_FREE {
+            tracing::info!(target: "rv::core", "app {who}: {DETOUR_FREE} addresses in a row are silent both directly and via the server, its next ones stay direct");
+        }
+    }
+
+    fn own_app(&self, process: Option<&str>) -> bool {
+        let (Some(own), Some(p)) = (self.own_name.as_deref(), process) else { return false };
+        p == own || (p.len() == 15 && own.starts_with(p))
+    }
+
+    fn at_server(&self, dst: SocketAddr, any_port: bool) -> bool {
         self.servers.iter().any(|(a, port)| {
-            *port == dst.port()
-                && (a == host
-                    || a.parse::<IpAddr>().is_ok_and(|ip| ip == dst.ip())
-                    || rv_net::known_hosts(a).is_some_and(|ips| ips.contains(&dst.ip())))
+            (any_port || *port == dst.port()) && (a.parse::<IpAddr>().is_ok_and(|ip| ip == dst.ip()) || rv_net::host_has(a, dst.ip()))
         })
+    }
+
+    fn server_silent(&self) -> bool {
+        self.proxy_alive.get().is_none_or(|t| t.elapsed() >= PROXY_ALIVE && !self.dial_fails.borrow().is_empty())
+    }
+
+    fn detoured(&self, dst: SocketAddr) -> bool {
+        self.on_loop.as_ref().is_some_and(|f| f(dst.ip()))
+    }
+
+    pub(super) fn tcp_loop(&self, process: Option<&str>, host: &str, dst: SocketAddr) -> bool {
+        let at = self.at_server(dst, false);
+        if self.own_app(process) {
+            let own = at || self.servers.iter().any(|(a, port)| a == host && *port == dst.port());
+            if at {
+                self.detoured(dst);
+            }
+            return own;
+        }
+        at && self.server_silent() && self.detoured(dst)
+    }
+
+    pub(super) fn udp_loop(&self, process: Option<&str>, dst: SocketAddr) -> bool {
+        if !self.at_server(dst, true) {
+            return false;
+        }
+        let own = self.own_app(process);
+        let detoured = (own || self.server_silent()) && self.detoured(dst);
+        own || detoured
     }
 
     pub(super) fn refused_now(&self, key: &str) -> bool {
@@ -244,17 +314,24 @@ impl Engine {
     }
 
     pub(super) fn direct_failed_recently(&self, key: &str) -> bool {
-        self.direct_failed.borrow().get(key).is_some_and(|t| t.elapsed() < SMART_DIRECT_TTL)
+        self.direct_failed.borrow().get(key).is_some_and(|(at, ttl)| at.elapsed() < *ttl)
     }
 
-    pub(super) fn remember_direct_failure(&self, key: String) {
+    pub(super) fn remember_direct_failure(&self, key: String, now: Instant) -> Duration {
         let mut m = self.direct_failed.borrow_mut();
+        let past = |at: Instant| now.saturating_duration_since(at);
         if m.len() >= 256 {
-            m.retain(|_, t| t.elapsed() < SMART_DIRECT_TTL);
+            m.retain(|_, (at, ttl)| past(*at) < *ttl);
             if m.len() >= 256 {
                 m.clear();
             }
         }
-        m.insert(key, Instant::now());
+        let ttl = match m.get(&key) {
+            Some((at, ttl)) if past(*at) < *ttl => return *ttl,
+            Some((_, ttl)) => (*ttl * 2).min(SMART_DIRECT_TTL_MAX),
+            None => SMART_DIRECT_TTL,
+        };
+        m.insert(key, (now, ttl));
+        ttl
     }
 }

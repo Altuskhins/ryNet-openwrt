@@ -1,0 +1,13 @@
+[package]
+name = "rv-mac"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rynet-helper"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+serde_json = "1"

@@ -1,6 +1,6 @@
 use std::io;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use crate::netlink::{Route, lookup, messages, open, recv};
 use crate::tun;
@@ -8,6 +8,7 @@ use crate::tun;
 const QUIET_MS: i64 = 1000;
 const LONGEST_MS: i64 = 5000;
 const LATE_DNS_MS: i64 = 5000;
+const SLEPT_MS: i64 = 10_000;
 
 const GROUPS: u32 = (libc::RTMGRP_LINK
     | libc::RTMGRP_IPV4_IFADDR
@@ -50,6 +51,8 @@ pub fn start(on_change: Box<dyn Fn(bool) + Send>) {
 fn watch(on_change: &dyn Fn(bool)) -> io::Result<()> {
     let events = open(libc::NETLINK_ROUTE, GROUPS)?;
     let ask = open(libc::NETLINK_ROUTE, 0)?;
+    let clock_set = clock_set()?;
+    let mut asleep = clock() - clock_of(libc::CLOCK_MONOTONIC);
     let mut last = Net::now(&ask);
     let mut online = last.route.is_some();
     if !online {
@@ -60,7 +63,7 @@ fn watch(on_change: &dyn Fn(bool)) -> io::Result<()> {
     loop {
         let left = due.map(|d: i64| d - clock());
         if left.is_none_or(|ms| ms > 0)
-            && let Some(removed) = wait(&events, left)?
+            && let Some(removed) = wait(&events, &clock_set, left)?
         {
             let now = clock();
             rules |= removed;
@@ -86,7 +89,8 @@ fn watch(on_change: &dyn Fn(bool)) -> io::Result<()> {
             }
             continue;
         }
-        if !online || away >= QUIET_MS || net.key() != last.key() {
+        let before = std::mem::replace(&mut asleep, clock() - clock_of(libc::CLOCK_MONOTONIC));
+        if !online || away >= QUIET_MS || asleep - before >= SLEPT_MS || net.key() != last.key() {
             on_change(true);
             due = Some(clock() + LATE_DNS_MS);
         }
@@ -95,19 +99,42 @@ fn watch(on_change: &dyn Fn(bool)) -> io::Result<()> {
 }
 
 fn clock() -> i64 {
+    clock_of(libc::CLOCK_BOOTTIME)
+}
+
+fn clock_of(id: libc::clockid_t) -> i64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
+    unsafe { libc::clock_gettime(id, &mut t) };
     t.tv_sec * 1000 + t.tv_nsec / 1_000_000
 }
 
-fn wait(fd: &OwnedFd, timeout: Option<i64>) -> io::Result<Option<bool>> {
-    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    if unsafe { libc::poll(&mut p, 1, timeout.map_or(-1, |t| t as i32)) } < 0 {
+fn clock_set() -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut never: libc::itimerspec = unsafe { std::mem::zeroed() };
+    never.it_value.tv_sec = libc::time_t::MAX;
+    let flags = libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET;
+    if unsafe { libc::timerfd_settime(fd.as_raw_fd(), flags, &never, std::ptr::null_mut()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn wait(fd: &OwnedFd, clock_set: &OwnedFd, timeout: Option<i64>) -> io::Result<Option<bool>> {
+    let mut p = [fd, clock_set].map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+    if unsafe { libc::poll(p.as_mut_ptr(), 2, timeout.map_or(-1, |t| t as i32)) } < 0 {
         let e = io::Error::last_os_error();
         return if e.kind() == io::ErrorKind::Interrupted { Ok(Some(false)) } else { Err(e) };
     }
-    if p.revents == 0 {
+    if p.iter().all(|p| p.revents == 0) {
         return Ok(None);
+    }
+    if p[1].revents != 0 {
+        let mut fired = 0u64;
+        unsafe { libc::read(clock_set.as_raw_fd(), (&raw mut fired).cast(), 8) };
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
     let mut removed = false;
@@ -171,7 +198,7 @@ mod tests {
         assert_eq!(fired(&rx, 500), 0);
 
         let fd = tun::up(1500, true, false).unwrap();
-        tun::direct(&[("100.64.0.0".parse().unwrap(), 10)]);
+        tun::direct(&[("100.64.0.0".parse().unwrap(), 10)], false);
         ip("link add br0 type dummy");
         ip("link set br0 up");
         ip("addr add 172.17.0.1/16 dev br0");

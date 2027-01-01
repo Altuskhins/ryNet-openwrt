@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
 use std::time::Duration;
 
 fn reply(q: &[u8], last: u8) -> Vec<u8> {
@@ -18,10 +18,14 @@ async fn server_address_from_encrypted_dns_is_looked_up_again_after_a_network_ch
     let dns = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     rv_net::bootstrap::configure(&format!("custom:{}", dns.local_addr().unwrap())).unwrap();
     let (last, delay) = (Arc::new(AtomicU8::new(1)), Arc::new(AtomicU8::new(0)));
-    let (l, d) = (last.clone(), delay.clone());
+    let silent = Arc::new(AtomicBool::new(false));
+    let (l, d, mute) = (last.clone(), delay.clone(), silent.clone());
     tokio::spawn(async move {
         let mut b = [0u8; 512];
         while let Ok((n, from)) = dns.recv_from(&mut b).await {
+            if mute.load(SeqCst) {
+                continue;
+            }
             let r = reply(&b[..n], l.load(SeqCst));
             let (dns, wait) = (dns.clone(), Duration::from_millis(d.load(SeqCst).into()));
             tokio::spawn(async move {
@@ -53,6 +57,21 @@ async fn server_address_from_encrypted_dns_is_looked_up_again_after_a_network_ch
     let closed = std::net::TcpListener::bind("127.0.0.3:0").unwrap().local_addr().unwrap().port();
     assert!(rv_net::dial_tcp("server.test", closed, &Default::default()).await.is_err());
     assert_eq!(ask().await.unwrap(), ip(4));
+
+    silent.store(true, SeqCst);
+    assert!(rv_net::dial_tcp("server.test", closed, &Default::default()).await.is_err());
+    assert_eq!(ask().await.unwrap(), ip(4), "the last known address while DNS is silent");
+    let again = std::time::Instant::now();
+    assert_eq!(ask().await.unwrap(), ip(4));
+    assert!(again.elapsed() < Duration::from_millis(100), "no wait for the silent DNS each time");
+    silent.store(false, SeqCst);
+    last.store(5, SeqCst);
+    assert!(rv_net::dial_tcp("server.test", closed, &Default::default()).await.is_err());
+    assert_eq!(ask().await.unwrap(), ip(5), "a failed dial asks DNS again");
+    silent.store(true, SeqCst);
+    rv_net::forget_lookups();
+    assert!(ask().await.is_err(), "nothing is kept from another network");
+    silent.store(false, SeqCst);
 
     rv_net::add_hosts([("server.test".to_string(), ip(9))].into());
     rv_net::forget_lookups();

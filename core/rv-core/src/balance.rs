@@ -61,6 +61,7 @@ pub(crate) enum Strategy {
     LeastPing,
     LeastLoad(Value),
     Fallback,
+    Managed { sticky: bool },
 }
 impl Strategy {
     pub fn parse(v: &Value) -> Result<Self, String> {
@@ -70,6 +71,7 @@ impl Strategy {
             "leastping" => Ok(Self::LeastPing),
             "leastload" => Ok(Self::LeastLoad(v.get("settings").cloned().unwrap_or(Value::Null))),
             "fallback" => Ok(Self::Fallback),
+            "managed" => Ok(Self::Managed { sticky: v.get("sticky").and_then(Value::as_bool).unwrap_or(false) }),
             t => Err(format!("balancer: unknown strategy {t}")),
         }
     }
@@ -78,7 +80,7 @@ impl Strategy {
     }
     pub fn select(&self, nodes: &[(&str, Health)]) -> Vec<usize> {
         match self {
-            Self::Random | Self::RoundRobin => (0..nodes.len()).collect(),
+            Self::Random | Self::RoundRobin | Self::Managed { .. } => (0..nodes.len()).collect(),
             Self::Fallback => nodes.iter().position(|(_, h)| h.alive && h.fresh()).map(|i| vec![i]).unwrap_or_default(),
             Self::LeastPing => nodes
                 .iter()

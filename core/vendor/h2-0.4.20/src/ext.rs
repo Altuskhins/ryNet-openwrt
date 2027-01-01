@@ -10,6 +10,7 @@ pub enum PseudoHeaderOrder {
     #[default]
     GoHttp,
     Grpc,
+    Chromium { weight: u8 },
 }
 
 /// Represents the `:protocol` pseudo-header used by

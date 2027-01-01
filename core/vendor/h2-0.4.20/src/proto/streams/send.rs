@@ -122,6 +122,10 @@ impl Send {
         Ok(())
     }
 
+    pub fn has_pending_open(&self) -> bool {
+        self.prioritize.has_pending_open()
+    }
+
     pub fn send_headers<B>(
         &mut self,
         frame: frame::Headers,

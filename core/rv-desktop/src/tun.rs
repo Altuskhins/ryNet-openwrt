@@ -1,6 +1,6 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -66,6 +66,7 @@ struct Live {
 }
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 static STRICT_RP_FILTER: Mutex<Option<String>> = Mutex::new(None);
+static HOLD: Mutex<Option<OwnedFd>> = Mutex::new(None);
 
 fn live() -> MutexGuard<'static, Option<Live>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
@@ -76,14 +77,14 @@ pub fn link() -> u32 {
 }
 
 fn foreign(live: &Option<Live>) -> bool {
-    live.is_none() && link() != 0
+    live.is_none() && link() != 0 && HOLD.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
 fn busy() -> String {
     if rv_core::lang::english() {
-        format!("TUN: {IFACE} is used by another program")
+        format!("The {IFACE} interface is used by another program")
     } else {
-        format!("TUN: {IFACE} занят другой программой")
+        format!("Интерфейс {IFACE} занят другой программой")
     }
 }
 
@@ -448,8 +449,8 @@ fn nm_dnsmasq() -> bool {
 pub fn up(mtu: usize, kill_switch: bool, ipv4_only: bool) -> Result<RawFd, String> {
     if !capable() {
         return Err(rv_core::lang::t(
-            "Нет прав на режим TUN: разрешите его в настройках",
-            "No permission for TUN mode: allow it in settings",
+            "Нет прав на режим «Весь трафик»: разрешите его в настройках",
+            "No permission for “All traffic” mode: allow it in settings",
         )
         .into());
     }
@@ -465,7 +466,7 @@ pub fn up(mtu: usize, kill_switch: bool, ipv4_only: bool) -> Result<RawFd, Strin
     loosen_rp_filter();
     let fd = open_tun().map_err(|e| match e.raw_os_error() {
         Some(libc::EBUSY) => busy(),
-        _ => format!("TUN: {e}"),
+        _ => format!("{}: {e}", rv_core::lang::t("Не удалось создать интерфейс", "Couldn't create the interface")),
     })?;
     let mut fresh = Live { kill_switch, ipv4_only, ..Live::default() };
     let ready = set_link(Some(mtu)).and_then(|()| addresses(&mut fresh)).map(|()| route_resolved());
@@ -500,10 +501,13 @@ pub fn up(mtu: usize, kill_switch: bool, ipv4_only: bool) -> Result<RawFd, Strin
                     "systemd-resolved не принял DNS для rynet0, имена могут уходить мимо VPN",
                     "systemd-resolved did not take the DNS for rynet0, names may leave outside the VPN"
                 ),
-                rv_core::lang::t("Kill switch в этом случае имена не блокирует.", "The kill switch does not block names in this case."),
                 rv_core::lang::t(
-                    "Выдайте права заново в приложении: Настройки → Сеть → «Разрешить режим «Весь трафик»» (ставит правило polkit для resolvectl). Или выполните от root: resolvectl dns rynet0 172.19.0.2; resolvectl domain rynet0 '~.'; resolvectl default-route rynet0 yes",
-                    "Grant the permission again in the app: Settings → Network → \"Allow \"All traffic\" mode\" (installs a polkit rule for resolvectl). Or run as root: resolvectl dns rynet0 172.19.0.2; resolvectl domain rynet0 '~.'; resolvectl default-route rynet0 yes"
+                    "Защита от утечки трафика в этом случае DNS-запросы не блокирует.",
+                    "The kill switch doesn't block DNS queries in this case."
+                ),
+                rv_core::lang::t(
+                    "Выдайте права заново в приложении: Настройки → Подключение → DNS и режим работы → Разрешить режим «Весь трафик» (ставит правило polkit для resolvectl). Или выполните от root: resolvectl dns rynet0 172.19.0.2; resolvectl domain rynet0 '~.'; resolvectl default-route rynet0 yes",
+                    "Grant the permission again in the app: Settings → Connection → DNS and connection mode → Allow “All traffic” mode (installs a polkit rule for resolvectl). Or run as root: resolvectl dns rynet0 172.19.0.2; resolvectl domain rynet0 '~.'; resolvectl default-route rynet0 yes"
                 )
             );
             ""
@@ -518,10 +522,14 @@ pub fn up(mtu: usize, kill_switch: bool, ipv4_only: bool) -> Result<RawFd, Strin
 fn intact() -> bool {
     let want = [PREF_MARK, PREF_MAIN, PREF_LAN, PREF_TUN, PREF_OWN];
     let link = Some(link());
+    let own = |m: &Mutex<Vec<(IpAddr, u8)>>, v: u8| m.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|n| family(n.0) == v).count();
     routes(INET, Some(TABLE)).iter().any(|r| r[1] == 0 && netlink::number(&r[12..], libc::RTA_OIF) == link)
         && families().iter().all(|&v| {
             let have = prefs(v);
+            let kept = |m, pref| have.iter().filter(|p| **p == pref).count() >= own(m, v);
             want.iter().all(|p| have.contains(p) || (v == INET6 && *p == PREF_LAN))
+                && kept(&CAPTURE, PREF_CAPTURE)
+                && kept(&DIRECT, PREF_DIRECT)
         })
 }
 
@@ -568,7 +576,7 @@ pub async fn config(
     network: tokio::sync::watch::Receiver<u64>,
 ) -> Result<rv_tun::Config, String> {
     let fd = up(mtu, kill_switch, ipv4_only)?;
-    Ok(rv_tun::Config { fd, mtu, v4: Some(V4), v6: (!ipv4_only).then_some(V6), network, stack: rv_tun::Stack::User })
+    Ok(rv_tun::Config { fd, mtu, v4: Some(V4), v6: (!ipv4_only).then_some(V6), network, stack: rv_tun::Stack::User, tso: true })
 }
 
 pub fn capture(nets: &[(IpAddr, u8)]) {
@@ -609,7 +617,7 @@ fn capture_nets(nets: &[(IpAddr, u8)]) {
     nft_nets(None, Some(&have));
 }
 
-pub fn direct(nets: &[(IpAddr, u8)]) {
+pub fn direct(nets: &[(IpAddr, u8)], _keep_flows: bool) {
     let _live = live();
     direct_nets(nets);
 }
@@ -696,8 +704,9 @@ fn nft_script(lan: &[(IpAddr, u8)], direct: &[(IpAddr, u8)], capture: &[(IpAddr,
     s += &set("capture4", capture, false);
     s += &set("capture6", capture, true);
     s += "\tchain output {\n\t\ttype filter hook output priority 0; policy accept;\n";
+    let own = if block { "reject" } else { "accept" };
     s += &format!(
-        "\t\tmeta mark {MARK:#x} accept\n\t\toifname \"lo\" accept\n\t\toifname \"{IFACE}\" accept\n\t\tmeta oiftype 65534 accept\n"
+        "\t\tmeta mark {MARK:#x} accept\n\t\toifname \"lo\" accept\n\t\toifname \"{IFACE}\" {own}\n\t\tmeta oiftype 65534 accept\n"
     );
     s += "\t\tudp sport 68 udp dport 67 accept\n\t\tudp sport 546 udp dport 547 accept\n";
     s += "\t\ticmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n";
@@ -779,8 +788,12 @@ pub fn block() -> Result<(), String> {
     guard();
     clear(true);
     *now = None;
+    loosen_rp_filter();
+    if let Err(e) = hold() {
+        tracing::warn!("kill switch: no {IFACE}, the replies of the server may be dropped: {e}");
+    }
     let r = (|| -> io::Result<()> {
-        route(libc::RTM_NEWROUTE, INET, None, libc::RTN_BLACKHOLE, 0)?;
+        route(libc::RTM_NEWROUTE, INET, None, libc::RTN_BLACKHOLE, 1000)?;
         if families().contains(&INET6) {
             route(libc::RTM_NEWROUTE, INET6, None, libc::RTN_UNREACHABLE, 0)?;
         }
@@ -799,6 +812,14 @@ pub fn block() -> Result<(), String> {
             Err(e.to_string())
         }
     }
+}
+
+fn hold() -> io::Result<()> {
+    let fd = unsafe { OwnedFd::from_raw_fd(open_tun()?) };
+    set_link(None)?;
+    route(libc::RTM_NEWROUTE, INET, None, libc::RTN_UNICAST, 0)?;
+    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(fd);
+    Ok(())
 }
 
 fn guard() {
@@ -893,6 +914,7 @@ fn clear(keep_guard: bool) {
     } else {
         nft_del();
     }
+    *HOLD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     DIRECT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     wipe(keep_guard);
@@ -1093,8 +1115,21 @@ mod tests {
             ip(&["route", "flush", "table", "100"]).unwrap();
             ip(&["route", "add", "default", "via", "192.0.2.1"]).unwrap();
             unsafe { libc::close(fd) };
+            std::fs::write(format!("{CONF_V4}/phys0/rp_filter"), "2").unwrap();
             block().unwrap();
-            assert_eq!((dev("1.1.1.1").as_str(), marked("1.1.1.1").as_str()), ("unreachable", "phys0"));
+            block().unwrap();
+            assert_eq!((dev("1.1.1.1").as_str(), marked("1.1.1.1").as_str()), (IFACE, "phys0"));
+            assert!(show(&["route", "get", "192.0.2.2", "from", "1.1.1.1", "iif", "phys0"]).contains("local"));
+            let closed = |port: u16| std::net::TcpStream::connect(("1.1.1.1", port)).unwrap_err().kind();
+            assert_eq!([80, 53].map(closed), [io::ErrorKind::ConnectionRefused; 2]);
+            assert_eq!(leftover(), Some(true));
+            *HOLD.lock().unwrap() = None;
+            assert_eq!((link(), dev("1.1.1.1").as_str()), (0, "unreachable"));
+            assert_eq!(leftover(), Some(true));
+            block().unwrap();
+            let fd = up(1500, true, false).unwrap();
+            assert!(HOLD.lock().unwrap().is_none() && dev("1.1.1.1") == IFACE);
+            unsafe { libc::close(fd) };
             down();
             assert!(ours("-4").is_empty() && ours("-6").is_empty(), "{:?} {:?}", ours("-4"), ours("-6"));
         }
@@ -1229,7 +1264,7 @@ mod tests {
         for kill_switch in [false, true] {
             let fd = up(1500, kill_switch, false).unwrap();
             capture(&[("203.0.113.0".parse().unwrap(), 24)]);
-            direct(&[("100.64.0.0".parse().unwrap(), 10)]);
+            direct(&[("100.64.0.0".parse().unwrap(), 10)], false);
             let before = (ours("-4"), ours("-6"));
             refresh();
             assert_eq!((ours("-4"), ours("-6")), before);
@@ -1253,6 +1288,29 @@ mod tests {
             refresh();
             assert!(ours("-4").is_empty() && ours("-6").is_empty());
         }
+    }
+
+    #[test]
+    #[ignore = "нужен unshare -rn"]
+    fn single_capture_or_direct_rule_comes_back() {
+        fresh_netns();
+        phys("phys0", "192.0.2");
+        let fd = up(1500, false, false).unwrap();
+        let net = |a: &str| (a.parse().unwrap(), 16);
+        capture(&[net("10.1.0.0"), net("10.2.0.0")]);
+        direct(&[net("203.0.0.0")], false);
+        let seen = || ["10.1.2.3", "10.2.2.3", "203.0.2.3"].map(dev);
+        let want = [IFACE, IFACE, "phys0"].map(String::from);
+        assert_eq!(seen(), want);
+        ip(&["-4", "rule", "del", "pref", &PREF_CAPTURE.to_string()]).unwrap();
+        ip(&["-4", "rule", "del", "pref", &PREF_DIRECT.to_string()]).unwrap();
+        assert_ne!(seen(), want);
+        refresh();
+        let got = seen();
+        assert!(intact());
+        unsafe { libc::close(fd) };
+        down();
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -1331,7 +1389,10 @@ mod tests {
             let fd = up(1500, kill_switch, false).unwrap();
             assert_eq!(dev("100.64.1.1"), IFACE);
             assert_eq!(dev("fd7a:115c:a1e0::1"), "unreachable");
-            direct(&[net("100.64.0.0/10"), net("fd7a:115c:a1e0::/48"), net("10.1.0.0/16"), net("198.51.100.0/24"), net("100.64.0.0/10")]);
+            direct(
+                &[net("100.64.0.0/10"), net("fd7a:115c:a1e0::/48"), net("10.1.0.0/16"), net("198.51.100.0/24"), net("100.64.0.0/10")],
+                false,
+            );
             assert_eq!((direct_rules("-4"), direct_rules("-6")), (2, 1), "{:?}", ours("-4"));
             for (a, want) in [
                 ("100.64.1.1", "phys0"),
@@ -1352,7 +1413,7 @@ mod tests {
                 );
                 assert!(text.contains("oifname \"rynet0\" accept"), "{text}");
             }
-            direct(&[net("100.64.0.0/10"), net("203.0.113.0/24")]);
+            direct(&[net("100.64.0.0/10"), net("203.0.113.0/24")], false);
             if kill_switch {
                 let text = String::from_utf8_lossy(&nft_table().stdout).into_owned();
                 assert!(text.contains("203.0.113.0/24") && !text.contains("198.51.100.0/24"), "{text}");

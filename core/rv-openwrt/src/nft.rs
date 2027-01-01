@@ -195,7 +195,9 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     let (proxy_v4_raw, proxy_v6_raw) = collect_cidrs(&cfg.proxy_subnets, &geo_dir, &cfg.remote_subnet_lists);
     let (direct_v4_raw, direct_v6_raw) = collect_cidrs(&cfg.direct_subnets, &geo_dir, &[]);
     let smart_mode = cfg.scope == "all_lan" && cfg.routing_mode == "smart";
-    let (smart_v4_raw, smart_v6_raw) = if smart_mode {
+    let allow_ru = cfg.ru_bypass_conflict_reason().is_none();
+    let selective_ru_bypass = cfg.bypass_ru_direct && cfg.scope != "all_lan" && allow_ru;
+    let (smart_v4_raw, smart_v6_raw) = if (smart_mode && allow_ru) || selective_ru_bypass {
         collect_cidrs(&["geoip:ru".to_string()], &geo_dir, &[])
     } else {
         (Vec::new(), Vec::new())
@@ -219,7 +221,7 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     let srv_v4 = merge_v4(&srv_v4_raw);
     let srv_v6 = merge_v6(&srv_v6_raw);
 
-    let mut split_ip_entries = Vec::new();
+    let mut split_ip_entries = cfg.custom_non_direct_ip_entries();
     for r in &cfg.split_rules {
         if r.enabled && r.match_kind == "ip" && r.action != "direct" {
             split_ip_entries.extend(r.entries.iter().cloned());
@@ -417,13 +419,25 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
     }
     s += "\t}\n";
 
-    // Selective chain: subnets/dnsmasq -> to_proxy; SNI ports -> to_rules
+    // Selective chain: user split/proxy subnets & dnsmasq sets -> optional safe geoip:ru direct bypass -> SNI ports
     s += "\n\tchain selective_rules {\n";
+    s += "\t\tip daddr @split_nets4 jump to_rules\n";
+    s += "\t\tip daddr @dns_rules4 jump to_rules\n";
     s += "\t\tip daddr @proxy_nets4 jump to_proxy\n";
     s += "\t\tip daddr @dns_proxy4 jump to_proxy\n";
     if !cfg.ipv4_only {
+        s += "\t\tip6 daddr @split_nets6 jump to_rules\n";
+        s += "\t\tip6 daddr @dns_rules6 jump to_rules\n";
         s += "\t\tip6 daddr @proxy_nets6 jump to_proxy\n";
         s += "\t\tip6 daddr @dns_proxy6 jump to_proxy\n";
+    }
+    if selective_ru_bypass {
+        if !smart_v4.is_empty() {
+            s += "\t\tip daddr @smart_direct4 return\n";
+        }
+        if !smart_v6.is_empty() {
+            s += "\t\tip6 daddr @smart_direct6 return\n";
+        }
     }
     // Let kernel reply immediately with ICMP/ICMPv6 Destination Unreachable when WAN lacks a route
     // (critical on routers without IPv6 WAN so Happy Eyeballs & QUIC fall back to IPv4 instantly).
@@ -534,6 +548,16 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
         match cfg.scope.as_str() {
             "all_lan" => {
                 if smart_mode {
+                    s += &format!("\t\tip daddr @split_nets4 meta mark set meta mark | {rules_mark:#x} return\n");
+                    s += &format!("\t\tip daddr @dns_rules4 meta mark set meta mark | {rules_mark:#x} return\n");
+                    s += &format!("\t\tip daddr @proxy_nets4 meta mark set meta mark | {tproxy_mark:#x} return\n");
+                    s += &format!("\t\tip daddr @dns_proxy4 meta mark set meta mark | {tproxy_mark:#x} return\n");
+                    if !cfg.ipv4_only {
+                        s += &format!("\t\tip6 daddr @split_nets6 meta mark set meta mark | {rules_mark:#x} return\n");
+                        s += &format!("\t\tip6 daddr @dns_rules6 meta mark set meta mark | {rules_mark:#x} return\n");
+                        s += &format!("\t\tip6 daddr @proxy_nets6 meta mark set meta mark | {tproxy_mark:#x} return\n");
+                        s += &format!("\t\tip6 daddr @dns_proxy6 meta mark set meta mark | {tproxy_mark:#x} return\n");
+                    }
                     if !smart_v4.is_empty() {
                         s += "\t\tip daddr @smart_direct4 return\n";
                     }
@@ -555,6 +579,14 @@ pub fn generate_nftables(cfg: &RuntimeConfig) -> String {
                 if !cfg.ipv4_only {
                     s += &format!("\t\tip6 daddr @proxy_nets6 meta mark set meta mark | {tproxy_mark:#x} return\n");
                     s += &format!("\t\tip6 daddr @dns_proxy6 meta mark set meta mark | {tproxy_mark:#x} return\n");
+                }
+                if selective_ru_bypass {
+                    if !smart_v4.is_empty() {
+                        s += "\t\tip daddr @smart_direct4 return\n";
+                    }
+                    if !smart_v6.is_empty() {
+                        s += "\t\tip6 daddr @smart_direct6 return\n";
+                    }
                 }
                 if cfg.sni_enabled {
                     s += &format!("\t\ttcp dport {{ {sni_ports_str} }} meta mark set meta mark | {rules_mark:#x} return\n");
@@ -727,5 +759,124 @@ mod tests {
         assert!(nft.find("ip daddr @split_nets4 jump to_rules").unwrap() < nft.find("ether saddr @dev_proxy_mac jump to_proxy").unwrap());
         let dm = generate_dnsmasq_nftset(&cfg);
         assert!(dm.contains("nftset=/openai.com/4#inet#rynet#dns_rules4"));
+    }
+
+    #[test]
+    fn selective_ru_bypass_is_off_by_default_and_preserves_user_priority() {
+        let dir = std::env::temp_dir().join(format!("rynet_sel_ru_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("geoip-ru.list"), "77.88.44.0/24\n2a02:6b8::/32\n").unwrap();
+
+        // Default OFF
+        let mut cfg = RuntimeConfig::default();
+        cfg.geo_dir = dir.to_string_lossy().into_owned();
+        cfg.proxy_subnets = vec!["91.108.56.0/22".into()];
+        let nft_off = generate_nftables(&cfg);
+        assert!(!nft_off.contains("smart_direct4"), "geoip:ru bypass must be OFF by default");
+
+        // IP-only policies keep the kernel fast path.
+        cfg.bypass_ru_direct = true;
+        let nft_on = generate_nftables(&cfg);
+        let p_split = nft_on.find("ip daddr @split_nets4 jump to_rules").unwrap();
+        let p_proxy = nft_on.find("ip daddr @proxy_nets4 jump to_proxy").unwrap();
+        let p_ru = nft_on.find("ip daddr @smart_direct4 return").unwrap();
+        let p_sni = nft_on.find("tcp dport { 80, 443 } jump to_rules").unwrap();
+        assert!(p_split < p_ru, "split/custom rules must precede geoip:ru bypass");
+        assert!(p_proxy < p_ru, "user proxy_nets must override geoip:ru bypass");
+        assert!(p_ru < p_sni, "geoip:ru bypass must short-circuit before SNI inspection");
+
+        // Regression: domain BLOCK/SPLIT rule WITHOUT dnsmasq_nftset must NOT be bypassed by geoip:ru!
+        let mut cfg_block = cfg.clone();
+        cfg_block.dnsmasq_nftset = false;
+        cfg_block.split_rules.push(crate::config::SplitRule {
+            id: "b1".into(),
+            name: "Block RU ads".into(),
+            enabled: true,
+            match_kind: "domain".into(),
+            entries: vec!["ads.yandex.ru".into()],
+            action: "block".into(),
+            ..Default::default()
+        });
+        let nft_block_no_dns = generate_nftables(&cfg_block);
+        assert!(
+            !nft_block_no_dns.contains("ip daddr @smart_direct4 return"),
+            "bypass_ru_direct must yield when domain BLOCK/SPLIT rules exist without dnsmasq_nftset"
+        );
+
+        // Even a configured DNS set can be empty (client DNS cache or DoH).
+        cfg_block.dnsmasq_nftset = true;
+        let nft_block_with_dns = generate_nftables(&cfg_block);
+        assert!(!nft_block_with_dns.contains("@smart_direct"));
+        assert!(nft_block_with_dns.contains("ip daddr @dns_rules4 jump to_rules"));
+        let dm = generate_dnsmasq_nftset(&cfg_block);
+        assert!(dm.contains("nftset=/ads.yandex.ru/4#inet#rynet#dns_rules4"));
+
+        // Regression: RU domain in proxy_domains WITHOUT dnsmasq_nftset must NOT be bypassed
+        let mut cfg_ru_proxy = cfg.clone();
+        cfg_ru_proxy.dnsmasq_nftset = false;
+        cfg_ru_proxy.proxy_domains.push("example.ru".into());
+        assert!(
+            !generate_nftables(&cfg_ru_proxy).contains("ip daddr @smart_direct4 return"),
+            "bypass_ru_direct must yield when RU domain is in proxy_domains without dnsmasq_nftset"
+        );
+
+        // Regression: custom_rules_file IP + DOMAIN REJECT/PROXY rules
+        let custom_path = dir.join("custom.rules");
+        std::fs::write(&custom_path, "IP-CIDR,77.88.44.5/32,REJECT\nDOMAIN,blocked.ru,REJECT\n").unwrap();
+        let mut cfg_custom = cfg.clone();
+        cfg_custom.custom_rules_file = custom_path.to_string_lossy().into_owned();
+        cfg_custom.dnsmasq_nftset = false;
+        let nft_custom_no_dns = generate_nftables(&cfg_custom);
+        assert!(nft_custom_no_dns.contains("77.88.44.5"), "custom REJECT IP must be in @split_nets4");
+        assert!(
+            !nft_custom_no_dns.contains("ip daddr @smart_direct4 return"),
+            "bypass_ru_direct must yield when custom domain rules exist without dnsmasq_nftset"
+        );
+
+        cfg_custom.dnsmasq_nftset = true;
+        let nft_custom_with_dns = generate_nftables(&cfg_custom);
+        assert!(!nft_custom_with_dns.contains("@smart_direct"));
+        assert!(nft_custom_with_dns.contains("ip daddr @dns_rules4 jump to_rules"));
+        let dm_custom = generate_dnsmasq_nftset(&cfg_custom);
+        assert!(dm_custom.contains("nftset=/blocked.ru/4#inet#rynet#dns_rules4"));
+
+        // Regression: DOMAIN-KEYWORD in custom_rules_file disables bypass_ru_direct even WITH dnsmasq_nftset
+        std::fs::write(&custom_path, "DOMAIN-KEYWORD,tracker,REJECT\n").unwrap();
+        assert!(
+            !generate_nftables(&cfg_custom).contains("ip daddr @smart_direct4 return"),
+            "non-plain keyword rule cannot be covered by dnsmasq nftset"
+        );
+
+        let mut cdn = cfg.clone();
+        cdn.include_router = true;
+        for (scope, mode) in [("selective", "direct"), ("devices_only", "direct"), ("all_lan", "smart")] {
+            cdn.scope = scope.into();
+            cdn.routing_mode = mode.into();
+            for nftset in [false, true] {
+                cdn.dnsmasq_nftset = nftset;
+                for dom in ["video.example.com", "geosite:example", "keyword:video"] {
+                    cdn.proxy_domains = vec![dom.into()];
+                    assert!(cdn.ru_bypass_conflict_reason().is_some());
+                    assert!(!generate_nftables(&cdn).contains("@smart_direct"));
+                }
+            }
+        }
+        let mut remote = cfg.clone();
+        remote.remote_domain_lists.push("https://example.org/list".into());
+        assert!(!generate_nftables(&remote).contains("@smart_direct"));
+
+        cfg_block.split_rules[0].entries = (1..=2049).map(|i| format!("block{i}.example.com")).collect();
+        let dm = generate_dnsmasq_nftset(&cfg_block);
+        assert!(dm.contains("/block2048.example.com/") && !dm.contains("/block2049.example.com/"));
+        assert!(cfg_block.build_user_rules().contains("block2049.example.com"));
+        assert!(!generate_nftables(&cfg_block).contains("@smart_direct"));
+        let mut many = cfg.clone();
+        many.dnsmasq_nftset = true;
+        many.proxy_domains = (1..=4097).map(|i| format!("proxy{i}.example.com")).collect();
+        let dm = generate_dnsmasq_nftset(&many);
+        assert!(dm.contains("/proxy4096.example.com/") && !dm.contains("/proxy4097.example.com/"));
+        assert!(!generate_nftables(&many).contains("@smart_direct"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

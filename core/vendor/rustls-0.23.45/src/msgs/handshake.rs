@@ -982,6 +982,10 @@ extension_struct! {
         #[allow(missing_docs)]
         ExtensionType::ApplicationSettings =>
             pub(crate) application_settings: Option<Vec<ProtocolName>>,
+
+        #[allow(missing_docs)]
+        ExtensionType::TrustAnchors =>
+            pub(crate) trust_anchors: Option<PayloadU16>,
     } + {
         /// Order randomization seed.
         pub(crate) order_seed: u16,
@@ -1024,6 +1028,7 @@ impl ClientExtensions<'_> {
             encrypted_client_hello,
             encrypted_client_hello_outer,
             application_settings,
+            trust_anchors,
             order_seed,
             contiguous_extensions,
             shuffle_all,
@@ -1056,6 +1061,7 @@ impl ClientExtensions<'_> {
             encrypted_client_hello,
             encrypted_client_hello_outer,
             application_settings,
+            trust_anchors,
             order_seed,
             contiguous_extensions,
             shuffle_all,

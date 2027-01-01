@@ -162,6 +162,7 @@ pub struct QuicParams {
     pub bbr_profile: Option<String>,
     pub brutal_up: Option<Value>,
     pub brutal_down: Option<Value>,
+    pub brutal_disable_loss_compensation: Option<bool>,
     pub udp_hop: Option<Value>,
     pub init_stream_receive_window: Option<u64>,
     pub max_stream_receive_window: Option<u64>,

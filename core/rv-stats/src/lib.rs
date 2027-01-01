@@ -5,7 +5,10 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicPtr, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 
 #[derive(Clone, Copy, Debug)]
 #[repr(usize)]
@@ -131,10 +134,21 @@ static KEEPALIVE_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 type Hook = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
 static KEEPALIVE_HOOK: std::sync::Mutex<Option<Hook>> = std::sync::Mutex::new(None);
 
+fn keepalive_tell(hook: &Hook, mut live: bool) {
+    loop {
+        hook(live);
+        let now = KEEPALIVE_LIVE.load(SeqCst) > 0;
+        if now == live {
+            return;
+        }
+        live = now;
+    }
+}
+
 fn keepalive_changed(live: bool) {
     let hook = KEEPALIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(f) = hook {
-        f(live);
+        keepalive_tell(&f, live);
     }
 }
 
@@ -142,7 +156,7 @@ impl KeepAlive {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         add(Slot::KeepAlive, 1);
-        if KEEPALIVE_LIVE.fetch_add(1, Relaxed) == 0 {
+        if KEEPALIVE_LIVE.fetch_add(1, SeqCst) == 0 {
             keepalive_changed(true);
         }
         KeepAlive(())
@@ -153,7 +167,7 @@ impl Drop for KeepAlive {
     fn drop(&mut self) {
         let s = slot(Slot::KeepAlive);
         let _ = s.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
-        if KEEPALIVE_LIVE.fetch_sub(1, Relaxed) == 1 {
+        if KEEPALIVE_LIVE.fetch_sub(1, SeqCst) == 1 {
             keepalive_changed(false);
         }
     }
@@ -172,8 +186,8 @@ static KEEPALIVE_OWNER: AtomicU64 = AtomicU64::new(0);
 pub fn own_keepalive(hook: Hook) -> u64 {
     let owner = KEEPALIVE_OWNER.fetch_add(1, Relaxed) + 1;
     *KEEPALIVE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook.clone());
-    if KEEPALIVE_LIVE.load(Relaxed) > 0 {
-        hook(true);
+    if KEEPALIVE_LIVE.load(SeqCst) > 0 {
+        keepalive_tell(&hook, true);
     }
     owner
 }
@@ -194,8 +208,11 @@ pub fn map(_path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn shared_file_layout() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("rv-stats-{}", std::process::id()));
         map(&path).unwrap();
         reset(1234);
@@ -245,5 +262,34 @@ mod tests {
         drop(a);
         assert_eq!(get(Slot::UdpActive), 0);
         assert_eq!(get(Slot::TunDropped), 0);
+    }
+
+    #[test]
+    fn restart_does_not_leave_a_stale_keepalive() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let old = KeepAlive::new();
+        let (entered, rx) = mpsc::channel();
+        let (release, go) = mpsc::channel();
+        let go = Mutex::new(go);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let restart = std::thread::spawn(move || {
+            own_keepalive(Arc::new(move |on| {
+                if on {
+                    entered.send(()).unwrap();
+                    let _ = go.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                }
+                log.lock().unwrap().push(on);
+            }))
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(old);
+        let _ = release.send(());
+        release_keepalive(restart.join().unwrap());
+        assert_eq!(keepalive_live(), 0);
+        let events = seen.lock().unwrap();
+        assert_eq!(events.last(), Some(&false), "{events:?}");
     }
 }

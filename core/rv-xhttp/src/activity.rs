@@ -124,13 +124,20 @@ pub struct FrameFlush<T> {
 #[derive(Default)]
 pub struct Preface {
     got: Cell<usize>,
+    closed: Cell<bool>,
     notify: tokio::sync::Notify,
 }
 impl Preface {
-    pub async fn wait(&self) {
-        while self.got.get() < 9 {
+    pub async fn wait(&self) -> bool {
+        while self.got.get() < 9 && !self.closed.get() {
             self.notify.notified().await;
         }
+        self.got.get() >= 9
+    }
+
+    fn close(&self) {
+        self.closed.set(true);
+        self.notify.notify_one();
     }
 }
 
@@ -235,20 +242,32 @@ impl<T> FrameFlush<T> {
     }
 }
 
+impl<T> Drop for FrameFlush<T> {
+    fn drop(&mut self) {
+        if let Some(p) = &self.server {
+            p.close();
+        }
+    }
+}
+
 impl<T: AsyncRead + Unpin> AsyncRead for FrameFlush<T> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
-        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        let room = buf.remaining() > 0;
+        let r = ready!(Pin::new(&mut this.inner).poll_read(cx, buf));
         if let Some(p) = &this.server
             && p.got.get() < 9
         {
-            p.got.set(p.got.get() + buf.filled().len() - before);
+            let n = buf.filled().len() - before;
+            p.got.set(p.got.get() + n);
             if p.got.get() >= 9 {
                 p.notify.notify_one();
+            } else if r.is_err() || room && n == 0 {
+                p.close();
             }
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(r)
     }
 }
 
@@ -500,5 +519,35 @@ mod tests {
         frames.observe(&[0, 0], &activity, Some(&bdp));
         assert_eq!(activity.last_read(), Instant::now());
         assert_eq!(bdp.finish(), 2, "padding must not enter the DATA sample");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_gone_before_its_preface_is_noticed_at_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let wait = |p: Rc<Preface>| async move { tokio::time::timeout(Duration::from_secs(1), p.wait()).await };
+        for sent in [0usize, 8] {
+            let (client, mut server) = tokio::io::duplex(64);
+            let mut io = FrameFlush::new(client, Records::GrpcGo);
+            let preface = io.server_preface();
+            server.write_all(&vec![0; sent]).await.unwrap();
+            drop(server);
+            let mut all = Vec::new();
+            io.read_to_end(&mut all).await.unwrap();
+            assert_eq!(wait(preface).await, Ok(false), "{sent}");
+        }
+        let (client, _server) = tokio::io::duplex(64);
+        let mut io = FrameFlush::new(client, Records::GrpcGo);
+        let preface = io.server_preface();
+        assert!(wait(preface.clone()).await.is_err());
+        drop(io);
+        assert_eq!(wait(preface).await, Ok(false));
+
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut io = FrameFlush::new(client, Records::GrpcGo);
+        let preface = io.server_preface();
+        server.write_all(&[0; 9]).await.unwrap();
+        io.read_exact(&mut [0; 9]).await.unwrap();
+        drop(io);
+        assert_eq!(wait(preface).await, Ok(true));
     }
 }

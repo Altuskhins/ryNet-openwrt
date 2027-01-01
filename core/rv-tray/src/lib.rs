@@ -6,9 +6,15 @@ mod imp;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod imp;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod imp;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[path = "none.rs"]
 mod imp;
+
+#[cfg(target_os = "macos")]
+pub use imp::{anchor, menu};
 
 #[derive(Clone, Default)]
 pub struct Icon {
@@ -27,6 +33,7 @@ pub struct Icons {
 pub struct Words {
     pub connect: String,
     pub disconnect: String,
+    pub unblock: String,
     pub servers: String,
     pub open: String,
     pub quit: String,
@@ -36,9 +43,10 @@ pub struct Words {
 pub struct State {
     pub on: bool,
     pub busy: bool,
+    pub blocked: bool,
     pub title: String,
     pub server: String,
-    pub servers: Vec<String>,
+    pub servers: Vec<(String, String)>,
     pub current: String,
 }
 
@@ -52,9 +60,12 @@ impl State {
 pub enum Event {
     Ready(bool),
     Open,
+    Peek(i32, i32),
     Toggle,
     Quit,
     Server(String),
+    Link(String),
+    File(String),
 }
 
 struct Shared {
@@ -69,7 +80,13 @@ impl Shared {
     }
 
     fn toggle(&self, s: &State) -> &str {
-        if s.on || s.busy { &self.words.disconnect } else { &self.words.connect }
+        if s.blocked {
+            &self.words.unblock
+        } else if s.on || s.busy {
+            &self.words.disconnect
+        } else {
+            &self.words.connect
+        }
     }
 }
 

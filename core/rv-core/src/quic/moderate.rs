@@ -28,6 +28,7 @@ enum Io {
 struct State {
     io: Io,
     sleep: Option<Pin<Box<Sleep>>>,
+    waiting: bool,
     got: usize,
     win_at: Instant,
     win_bytes: usize,
@@ -44,6 +45,7 @@ impl Rx {
             st: Mutex::new(State {
                 io: Io::Polled(tokio::net::UdpSocket::from_std(sock)?),
                 sleep: None,
+                waiting: false,
                 got: 0,
                 win_at: Instant::now(),
                 win_bytes: 0,
@@ -93,7 +95,11 @@ impl Rx {
                     }
                     st.win_bytes += bytes;
                     let el = now.duration_since(st.win_at);
-                    if cfg!(any(target_os = "linux", target_os = "android")) && el >= WINDOW / 2 && !rv_net::pace::active() {
+                    if !cfg!(feature = "router")
+                        && cfg!(any(target_os = "linux", target_os = "android"))
+                        && el >= WINDOW / 2
+                        && !rv_net::pace::active()
+                    {
                         let rate = st.win_bytes as f64 / el.as_secs_f64();
                         if (BULK_RATE..FAST_RATE).contains(&rate) {
                             st.enter_timed();
@@ -102,11 +108,11 @@ impl Rx {
                     return Poll::Ready(Ok(n));
                 }
                 Io::Timed(s) => {
-                    if let Some(sl) = st.sleep.as_mut() {
-                        if sl.as_mut().poll(cx).is_pending() {
+                    if st.waiting {
+                        if st.sleep.as_mut().is_some_and(|sl| sl.as_mut().poll(cx).is_pending()) {
                             return Poll::Pending;
                         }
-                        st.sleep = None;
+                        st.waiting = false;
                         st.got = 0;
                     }
                     match recv(SockRef::from(s)) {
@@ -119,8 +125,7 @@ impl Rx {
                                 st.enter_polled()?;
                                 continue;
                             }
-                            st.got = 0;
-                            st.sleep = Some(Box::pin(tokio::time::sleep(WAIT)));
+                            st.wait();
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e) => return Poll::Ready(Err(e)),
@@ -153,7 +158,16 @@ impl State {
                 Err(e) => tracing::debug!(target: "rv::quic", "udp moderate off: {e}"),
             }
         }
-        self.sleep = Some(Box::pin(tokio::time::sleep(WAIT)));
+        self.wait();
+    }
+
+    fn wait(&mut self) {
+        let at = Instant::now() + WAIT;
+        match &mut self.sleep {
+            Some(s) => s.as_mut().reset(at),
+            None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+        }
+        self.waiting = true;
         self.got = 0;
     }
 
@@ -161,7 +175,7 @@ impl State {
         if let Io::Timed(s) = std::mem::replace(&mut self.io, Io::Gone) {
             self.io = Io::Polled(tokio::net::UdpSocket::from_std(s)?);
         }
-        self.sleep = None;
+        self.waiting = false;
         self.win_at = Instant::now();
         self.win_bytes = 0;
         Ok(())

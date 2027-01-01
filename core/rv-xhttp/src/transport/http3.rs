@@ -169,7 +169,7 @@ impl Client {
             quinn::WriteError::Stopped(c) if c.into_inner() == REQUEST_REJECTED as u64 => unprocessed(write_error(e)),
             e => write_error(e),
         })?;
-        let mut send = SendBody { send, pending: Vec::new(), at: 0, accepted: 0, finished: false };
+        let mut send = SendBody { send, conn: self.conn.clone(), pending: Vec::new(), at: 0, finished: false };
         let sent = req.body.as_ref().filter(|b| !b.is_empty());
         if let Some(b) = sent {
             send.send_all(b.clone()).await.map_err(rejected)?;
@@ -302,9 +302,9 @@ fn request_headers(host: &str, req: &request::Request, streaming: bool) -> io::R
 
 pub(super) struct SendBody {
     send: quinn::SendStream,
+    conn: quinn::Connection,
     pending: Vec<u8>,
     at: usize,
-    accepted: usize,
     finished: bool,
 }
 impl SendBody {
@@ -333,10 +333,19 @@ impl SendBody {
         self.finished = true;
         Ok(())
     }
-    pub(super) fn acked(&self) -> impl Future<Output = ()> + 'static {
-        let stopped = self.send.stopped();
+    pub(super) fn acked(&self) -> impl Future<Output = bool> + 'static {
+        let (stopped, conn) = (self.send.stopped(), self.conn.clone());
         async move {
-            let _ = stopped.await;
+            let mut stopped = std::pin::pin!(stopped);
+            loop {
+                let heard = conn.stats().udp_rx.datagrams;
+                if tokio::time::timeout(UPLOAD_TIMEOUT, &mut stopped).await.is_ok() {
+                    return true;
+                }
+                if conn.stats().udp_rx.datagrams == heard {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -352,15 +361,14 @@ impl AsyncWrite for SendBody {
         if self.finished {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        if self.pending.is_empty() {
-            if b.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            self.accepted = b.len().min(8192);
-            self.pending = h3::frame(DATA, &b[..self.accepted]);
-        }
         ready!(self.drain(cx))?;
-        Poll::Ready(Ok(self.accepted))
+        if b.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let n = b.len().min(8192);
+        self.pending = h3::frame(DATA, &b[..n]);
+        let _ = self.drain(cx)?;
+        Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.drain(cx)

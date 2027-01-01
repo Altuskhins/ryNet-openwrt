@@ -1,5 +1,5 @@
 use super::{util, StreamDependency, StreamId};
-use crate::ext::Protocol;
+use crate::ext::{Protocol, PseudoHeaderOrder};
 use crate::frame::{Error, Frame, Head, Kind};
 use crate::hpack::{self, BytesStr};
 
@@ -81,7 +81,7 @@ pub struct Pseudo {
 pub struct Iter {
     /// Pseudo headers
     pseudo: Option<Pseudo>,
-    grpc: bool,
+    order: PseudoHeaderOrder,
 
     /// Header fields
     fields: header::IntoIter<HeaderValue>,
@@ -89,7 +89,7 @@ pub struct Iter {
 
 #[derive(Debug, PartialEq, Eq)]
 struct HeaderBlock {
-    grpc: bool,
+    order: PseudoHeaderOrder,
     /// The decoded header fields
     fields: HeaderMap,
 
@@ -118,8 +118,12 @@ const ALL: u8 = END_STREAM | END_HEADERS | PADDED | PRIORITY;
 // ===== impl Headers =====
 
 impl Headers {
-    pub(crate) fn set_grpc_order(&mut self, value: bool) {
-        self.header_block.grpc = value;
+    pub(crate) fn set_order(&mut self, order: PseudoHeaderOrder, alone: bool) {
+        self.header_block.order = order;
+        if let PseudoHeaderOrder::Chromium { weight } = order {
+            self.stream_dep = Some(StreamDependency::new(StreamId::ZERO, weight, alone));
+            self.flags.set_priority();
+        }
     }
     /// Create a new HEADERS frame
     pub fn new(stream_id: StreamId, pseudo: Pseudo, fields: HeaderMap) -> Self {
@@ -127,7 +131,7 @@ impl Headers {
             stream_id,
             stream_dep: None,
             header_block: HeaderBlock {
-                grpc: false,
+                order: PseudoHeaderOrder::GoHttp,
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
@@ -145,7 +149,7 @@ impl Headers {
             stream_id,
             stream_dep: None,
             header_block: HeaderBlock {
-                grpc: false,
+                order: PseudoHeaderOrder::GoHttp,
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
@@ -211,7 +215,7 @@ impl Headers {
             stream_id: head.stream_id(),
             stream_dep,
             header_block: HeaderBlock {
-                grpc: false,
+                order: PseudoHeaderOrder::GoHttp,
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
@@ -292,10 +296,15 @@ impl Headers {
 
         // Get the HEADERS frame head
         let head = self.head();
+        let stream_dep = self.stream_dep;
 
         self.header_block
             .into_encoding(encoder)
-            .encode(&head, dst, Some(encoder), |_| {})
+            .encode(&head, dst, Some(encoder), |dst| {
+                if let Some(dep) = stream_dep {
+                    dep.encode(dst);
+                }
+            })
     }
 
     fn head(&self) -> Head {
@@ -372,7 +381,7 @@ impl PushPromise {
         PushPromise {
             flags: PushPromiseFlag::default(),
             header_block: HeaderBlock {
-                grpc: false,
+                order: PseudoHeaderOrder::GoHttp,
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
@@ -464,7 +473,7 @@ impl PushPromise {
         let frame = PushPromise {
             flags,
             header_block: HeaderBlock {
-                grpc: false,
+                order: PseudoHeaderOrder::GoHttp,
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
@@ -727,18 +736,21 @@ impl Iterator for Iter {
         use crate::hpack::Header::*;
 
         if let Some(ref mut pseudo) = self.pseudo {
-            if !self.grpc {
+            if self.order == PseudoHeaderOrder::GoHttp {
                 if let Some(authority) = pseudo.authority.take() { return Some(Authority(authority)); }
             }
             if let Some(method) = pseudo.method.take() {
                 return Some(Method(method));
             }
 
-            if self.grpc {
+            if let PseudoHeaderOrder::Chromium { .. } = self.order {
+                if let Some(authority) = pseudo.authority.take() { return Some(Authority(authority)); }
+            }
+            if self.order != PseudoHeaderOrder::GoHttp {
                 if let Some(scheme) = pseudo.scheme.take() { return Some(Scheme(scheme)); }
             }
             if let Some(path) = pseudo.path.take() { return Some(Path(path)); }
-            if self.grpc {
+            if self.order == PseudoHeaderOrder::Grpc {
                 if let Some(authority) = pseudo.authority.take() { return Some(Authority(authority)); }
             }
             if let Some(scheme) = pseudo.scheme.take() { return Some(Scheme(scheme)); }
@@ -793,6 +805,10 @@ impl HeadersFlag {
 
     pub fn is_priority(&self) -> bool {
         self.0 & PRIORITY == PRIORITY
+    }
+
+    pub fn set_priority(&mut self) {
+        self.0 |= PRIORITY;
     }
 }
 
@@ -1004,7 +1020,7 @@ impl HeaderBlock {
         hpack.clear();
         let headers = Iter {
             pseudo: Some(self.pseudo),
-            grpc: self.grpc,
+            order: self.order,
             fields: self.fields.into_iter(),
         };
 

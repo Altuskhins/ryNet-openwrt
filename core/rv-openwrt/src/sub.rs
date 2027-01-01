@@ -591,6 +591,8 @@ async fn sync_geo_and_remote_lists(
     if cfg.routing_mode == "smart" {
         refs.push(("geosite".into(), "category-ru".into()));
         refs.push(("geoip".into(), "ru".into()));
+    } else if cfg.bypass_ru_direct && cfg.scope != "all_lan" {
+        refs.push(("geoip".into(), "ru".into()));
     }
     let mut push_ref = |k: &str, v: &str| {
         let k = k.trim().to_ascii_lowercase();

@@ -92,8 +92,15 @@ pub type LocalBoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 pub trait Handler: 'static {
     fn tcp(&self, local: TcpConn, src: SocketAddr, dst: SocketAddr) -> LocalBoxFuture<()>;
     fn dns_stream(&self, upstream: usize) -> LocalBoxFuture<io::Result<BoxStream>>;
+    fn system_epoch(&self) -> u64 {
+        0
+    }
+
     fn generation(&self) -> u64 {
         0
+    }
+    fn cuts(&self) -> u64 {
+        self.generation()
     }
     fn dns_cache(&self) -> bool {
         true
@@ -105,8 +112,18 @@ pub trait Handler: 'static {
     }
     fn dns_direct(&self, server: SocketAddr, msg: Vec<u8>) -> LocalBoxFuture<Option<Vec<u8>>>;
     fn forwarded(&self, _tcp: bool, _src: SocketAddr) {}
+    fn ping(&self, _dst: IpAddr, _name: Option<String>) -> LocalBoxFuture<Pong> {
+        Box::pin(async { Pong::Silent })
+    }
     fn udp_route(&self, src: SocketAddr, dst: SocketAddr) -> Option<u64>;
     fn udp(&self, rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>, reply: UdpReply) -> LocalBoxFuture<()>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pong {
+    Reply,
+    Unreachable,
+    Silent,
 }
 
 pub struct UdpReply {
@@ -120,7 +137,7 @@ impl UdpReply {
     }
 
     pub fn send(&self, from: SocketAddr, data: &[u8]) {
-        if from.is_ipv4() != self.app.is_ipv4() || data.len() > 65535 - 48 {
+        if from.is_ipv4() != self.app.is_ipv4() || data.len() > if from.is_ipv4() { 65507 } else { 65487 } {
             return;
         }
         let mut hdr = [0u8; 48];
@@ -141,7 +158,8 @@ const UDP_FAILED_MAX: usize = 1024;
 
 #[derive(Default)]
 struct UdpSessions {
-    generation: u64,
+    cuts: u64,
+    packed: bool,
     cancel: std::sync::Arc<tokio::sync::Notify>,
     live: HashMap<UdpKey, mpsc::Sender<(SocketAddr, Vec<u8>)>>,
     failed: HashMap<UdpKey, Instant>,
@@ -209,6 +227,9 @@ impl NoBufs {
     fn hit(&self, len: usize, now: Instant) -> usize {
         self.hits.set(self.hits.get() + 1);
         self.last.set(Some(now));
+        if len <= NOBUFS_CAPS[NOBUFS_CAPS.len() - 1] {
+            return self.cap();
+        }
         let mut l = self.level.get();
         while l < NOBUFS_CAPS.len() && Self::cap_at(l) >= len {
             l += 1;
@@ -353,6 +374,7 @@ pub struct Config {
     pub v6: Option<(Ipv6Addr, Ipv6Addr)>,
     pub network: watch::Receiver<u64>,
     pub stack: Stack,
+    pub tso: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -452,7 +474,7 @@ struct Tun {
 }
 
 #[cfg(target_os = "linux")]
-fn vnet(fd: RawFd, user: bool) -> bool {
+fn vnet(fd: RawFd, tso: bool) -> bool {
     const TUNGETIFF: libc::c_ulong = 0x8004_54d2;
     const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
     const CSUM_TSO4_TSO6: libc::c_ulong = 7;
@@ -460,7 +482,7 @@ fn vnet(fd: RawFd, user: bool) -> bool {
     let on = unsafe { libc::ioctl(fd, TUNGETIFF as _, ifr.as_mut_ptr()) } == 0
         && u16::from_ne_bytes([ifr[16], ifr[17]]) as i32 & libc::IFF_VNET_HDR != 0;
     if on {
-        unsafe { libc::ioctl(fd, TUNSETOFFLOAD as _, if user { CSUM_TSO4_TSO6 } else { 0 }) };
+        unsafe { libc::ioctl(fd, TUNSETOFFLOAD as _, if tso { CSUM_TSO4_TSO6 } else { 0 }) };
     }
     on
 }
@@ -822,7 +844,7 @@ async fn run_inner(
     let mut lport6 = l6.as_ref().map(|l| l.local_addr().map(|a| a.port())).transpose()?.unwrap_or(0);
     #[cfg(unix)]
     let tun = Rc::new(match AsyncFd::try_new(unsafe { OwnedFd::from_raw_fd(cfg.fd) }) {
-        Ok(fd) => Tun { vnet: vnet(cfg.fd, !system), fd, packets: Rc::new(Packets::default()) },
+        Ok(fd) => Tun { vnet: vnet(cfg.fd, !system && cfg.tso), fd, packets: Rc::new(Packets::default()) },
         Err(e) => {
             let (fd, e) = e.into_parts();
             let _ = fd.into_raw_fd();
@@ -913,7 +935,7 @@ async fn run_inner(
                 loop {
                     if tun.packets.full() { break; }
                     batch += 1;
-                    if batch > TUN_BATCH {
+                    if batch > TUN_BATCH || std::mem::take(&mut udp.packed) {
                         #[allow(clippy::drop_non_drop)]
                         drop(guard);
                         tokio::task::yield_now().await;
@@ -1147,9 +1169,41 @@ fn handle_packet(
                 }
             }
         }
+        _ if packet::is_echo(pkt, &p) => echo(&pkt[..p.total_len], p, handler, dns, tun),
         _ => {}
     }
     Ok(())
+}
+
+struct Echoing;
+
+impl Echoing {
+    fn new() -> Option<Self> {
+        ECHOES.with(|n| (n.get() < ECHOES_MAX).then(|| n.set(n.get() + 1))).map(|()| Echoing)
+    }
+}
+
+impl Drop for Echoing {
+    fn drop(&mut self) {
+        ECHOES.with(|n| n.set(n.get() - 1));
+    }
+}
+
+fn echo(pkt: &[u8], p: Parsed, handler: &Rc<dyn Handler>, dns: &dns::Client, tun: &Rc<Tun>) {
+    let Some(one) = Echoing::new() else { return };
+    let (asked, pong, tun) = (pkt.to_vec(), handler.ping(p.dst, dns.name_of(p.dst)), Rc::downgrade(tun));
+    tokio::task::spawn_local(async move {
+        let _one = one;
+        let mut out = Vec::new();
+        match pong.await {
+            Pong::Reply => packet::build_echo_reply(&asked, &p, &mut out),
+            Pong::Unreachable => packet::build_host_unreachable(&asked, &p, &mut out),
+            Pong::Silent => return,
+        }
+        if let Some(tun) = tun.upgrade() {
+            let _ = tun.write(&out);
+        }
+    });
 }
 
 fn refuse(tun: &Tun, pkt: &[u8], p: &packet::Parsed, scratch: &mut Vec<u8>) -> io::Result<()> {
@@ -1171,6 +1225,12 @@ fn local_only(dst: IpAddr, local: IpAddr, peer: IpAddr) -> bool {
     }
 }
 
+const ECHOES_MAX: usize = 64;
+
+thread_local! {
+    static ECHOES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 type UdpKey = (SocketAddr, u64);
 
 fn udp_packet(
@@ -1182,19 +1242,23 @@ fn udp_packet(
     ev: &mpsc::UnboundedSender<Event>,
     tun: &Rc<Tun>,
 ) -> bool {
-    let generation = handler.generation();
-    if generation != udp.generation {
-        udp.generation = generation;
+    let cuts = handler.cuts();
+    if cuts != udp.cuts {
+        udp.cuts = cuts;
         udp.reset();
     }
     if let Some(tx) = udp.live.get(&key) {
-        rv_stats::add(rv_stats::Slot::Up, data.len() as u64);
         let closed = match tx.try_reserve() {
             Ok(permit) => {
+                rv_stats::add(rv_stats::Slot::Up, data.len() as u64);
                 permit.send((dst, data.to_vec()));
+                udp.packed |= tx.capacity() == 0;
                 return true;
             }
-            Err(mpsc::error::TrySendError::Full(())) => return true,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                rv_stats::add(rv_stats::Slot::TunDropped, 1);
+                return true;
+            }
             Err(mpsc::error::TrySendError::Closed(())) => true,
         };
         if closed {
@@ -1460,6 +1524,15 @@ mod tests {
 
     #[cfg(not(target_vendor = "apple"))]
     #[tokio::test]
+    async fn enobufs_on_a_small_packet_does_not_shrink_the_big_ones() {
+        let (nb, now) = (NoBufs::default(), Instant::now());
+        assert_eq!(nb.hit(1400, now), usize::MAX);
+        assert_eq!((nb.level.get(), nb.hits.get()), (0, 1));
+        assert_eq!(nb.hit(60_000, now), NOBUFS_CAPS[0]);
+        assert_eq!(nb.hit(1400, now), NOBUFS_CAPS[0]);
+    }
+
+    #[tokio::test]
     async fn enobufs_writes_tcp_in_pieces_instead_of_dropping_it() {
         let (tun, peer) = socket_tun();
         NOBUFS_OVER.set(20_000);
@@ -1579,7 +1652,7 @@ mod tests {
         let (_net, network) = watch::channel(0);
         let v4 = Some(("172.19.0.1".parse().unwrap(), "172.19.0.2".parse().unwrap()));
         let v6 = Some(("fdfe:dcba:9876::1".parse().unwrap(), "fdfe:dcba:9876::2".parse().unwrap()));
-        let cfg = Config { fd, mtu: 1500, v4, v6, network, stack: Stack::User };
+        let cfg = Config { fd, mtu: 1500, v4, v6, network, stack: Stack::User, tso: true };
         let (stop, rx) = oneshot::channel();
         let count = || {
             let dev = std::fs::read_to_string("/proc/net/dev").unwrap();
@@ -1702,6 +1775,7 @@ mod tests {
             v6: None,
             network,
             stack: Stack::User,
+            tso: true,
         };
         let (started, mut sessions) = mpsc::unbounded_channel();
         let handler = Rc::new(LiveUdp { started: Some(started), fail });
@@ -1718,12 +1792,16 @@ mod tests {
         }
         net.send(1).unwrap();
         if !fail {
-            tokio::time::timeout(Duration::from_millis(500), first).await
-                .expect("pending setup must stop without another packet").unwrap_err();
+            tokio::time::timeout(Duration::from_millis(500), first)
+                .await
+                .expect("pending setup must stop without another packet")
+                .unwrap_err();
         }
         Tun::write_fd(&app, &pkt).unwrap();
-        let _second = tokio::time::timeout(Duration::from_millis(500), sessions.recv()).await
-            .expect("same flow must start immediately on the new network").unwrap();
+        let _second = tokio::time::timeout(Duration::from_millis(500), sessions.recv())
+            .await
+            .expect("same flow must start immediately on the new network")
+            .unwrap();
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
     }

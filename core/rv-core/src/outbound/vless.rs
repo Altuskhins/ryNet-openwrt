@@ -3,8 +3,6 @@ use std::net::SocketAddr;
 use rv_config::{Flow, Outbound, Profile};
 use rv_net::Protect;
 use rv_vless::{Address, Command, Request, VisionStream, VlessStream};
-use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
 
 use crate::transport::{Kind, Stream};
 use crate::{BoxStream, Error, UDP_IDLE};
@@ -66,7 +64,7 @@ impl VlessOutbound {
     pub(crate) async fn udp_session_id(
         &self,
         (first_dst, first): (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        rx: &mut crate::UdpIn<'_>,
         reply: &dyn Fn(SocketAddr, &[u8]),
         gid: Option<[u8; 8]>,
     ) -> Result<(), Error> {
@@ -78,7 +76,7 @@ impl VlessOutbound {
 pub(crate) async fn xudp_session(
     mut stream: BoxStream,
     (first_dst, first): (SocketAddr, Vec<u8>),
-    rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    rx: &mut crate::UdpIn<'_>,
     reply: &dyn Fn(SocketAddr, &[u8]),
     global_id: Option<[u8; 8]>,
 ) -> Result<(), Error> {
@@ -89,10 +87,10 @@ pub(crate) async fn xudp_session(
     }
 
     let mut last_dst = first_dst;
-    let mut wbuf = Vec::with_capacity(2048);
-    let mut opened = xudp::encode(&mut wbuf, true, &Address::from_ip(first_dst.ip()), first_dst.port(), &gid, &first);
+    let mut out = crate::UdpOut { buf: Vec::with_capacity(2048), ..Default::default() };
+    let mut opened = xudp::encode(&mut out.buf, true, &Address::from_ip(first_dst.ip()), first_dst.port(), &gid, &first);
     if opened {
-        crate::udp_write(&mut stream, &wbuf).await?;
+        crate::udp_write(&mut stream, &out.buf).await?;
         rv_stats::add(rv_stats::Slot::VpnUp, first.len() as u64);
     }
 
@@ -103,31 +101,36 @@ pub(crate) async fn xudp_session(
     let mut last = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            pkt = rx.recv() => {
+            pkt = rx.recv(), if !out.busy() => {
                 let Some((dst, data)) = pkt else { return Ok(()) };
                 last_dst = dst;
-                wbuf.clear();
-                let mut payload = 0;
-                if xudp::encode(&mut wbuf, !opened, &Address::from_ip(dst.ip()), dst.port(), &gid, &data) {
+                out.clear();
+                if xudp::encode(&mut out.buf, !opened, &Address::from_ip(dst.ip()), dst.port(), &gid, &data) {
                     opened = true;
-                    payload += data.len();
+                    out.payload += data.len() as u64;
                 }
                 if opened {
-                    crate::udp_drain(rx, &mut wbuf, |w, dst, data| {
+                    let payload = &mut out.payload;
+                    crate::udp_drain(rx, &mut out.buf, |w, dst, data| {
                         last_dst = dst;
                         if xudp::encode(w, false, &Address::from_ip(dst.ip()), dst.port(), &gid, data) {
-                            payload += data.len();
+                            *payload += data.len() as u64;
                         }
                     });
                 }
-                if !wbuf.is_empty() {
-                    crate::udp_write(&mut stream, &wbuf).await?;
-                    rv_stats::add(rv_stats::Slot::VpnUp, payload as u64);
+                if !out.buf.is_empty() {
+                    out.start();
                 }
                 crate::udp_touch(&mut last, idle.as_mut(), UDP_IDLE);
             }
-            n = stream.read(&mut rbuf) => {
-                let n = n?;
+            turn = out.turn(&mut stream, |s, cx| crate::poll_read(s, cx, &mut rbuf)) => {
+                let n = match turn? {
+                    crate::UdpTurn::Sent(payload) => {
+                        rv_stats::add(rv_stats::Slot::VpnUp, payload);
+                        continue;
+                    }
+                    crate::UdpTurn::Read(n) => n,
+                };
                 if n == 0 {
                     return Ok(());
                 }

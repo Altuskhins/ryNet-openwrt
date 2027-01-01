@@ -6,7 +6,6 @@ pub const PIPE: &str = r"\\.\pipe\ryNet.Core";
 pub const TASK: &str = r"\ryNet\Core";
 pub const CORE: &str = "rynet-core.exe";
 pub const DLL: &str = "wintun.dll";
-pub const BYE: &str = "{\"cmd\":\"bye\"}\n";
 pub const PIPE_ACCESS: u32 = 0x12_019b;
 pub const SERVICE_ACCESS: u32 = 0x14;
 pub const HELLO_MAX: usize = 128;

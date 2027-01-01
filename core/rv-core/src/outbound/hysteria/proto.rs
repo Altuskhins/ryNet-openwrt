@@ -128,11 +128,17 @@ pub fn udp_datagrams(session: u32, addr: &str, data: &[u8], max: usize) -> impl 
     })
 }
 
-#[derive(Default)]
-pub struct Defragger {
+const PARTIAL_MAX: usize = 4;
+
+struct Partial {
     packet: u16,
     frags: Vec<Option<Vec<u8>>>,
     got: usize,
+}
+
+#[derive(Default)]
+pub struct Defragger {
+    partial: std::collections::VecDeque<Partial>,
 }
 
 impl Defragger {
@@ -143,22 +149,29 @@ impl Defragger {
         if m.frag >= m.frags {
             return None;
         }
-        if m.packet != self.packet || m.frags as usize != self.frags.len() {
-            self.packet = m.packet;
-            self.frags = vec![None; m.frags as usize];
-            self.got = 0;
-        }
-        let slot = &mut self.frags[m.frag as usize];
+        let at = match self.partial.iter().position(|p| p.packet == m.packet) {
+            Some(i) if self.partial[i].frags.len() == m.frags as usize => i,
+            old => {
+                if let Some(i) = old {
+                    self.partial.remove(i);
+                } else if self.partial.len() == PARTIAL_MAX {
+                    self.partial.pop_front();
+                }
+                self.partial.push_back(Partial { packet: m.packet, frags: vec![None; m.frags as usize], got: 0 });
+                self.partial.len() - 1
+            }
+        };
+        let p = &mut self.partial[at];
+        let slot = &mut p.frags[m.frag as usize];
         if slot.is_none() {
             *slot = Some(m.data.to_vec());
-            self.got += 1;
+            p.got += 1;
         }
-        if self.got == self.frags.len() {
-            self.got = 0;
-            let parts = std::mem::take(&mut self.frags);
-            return Some(std::borrow::Cow::Owned(parts.into_iter().flatten().flatten().collect()));
+        if p.got < p.frags.len() {
+            return None;
         }
-        None
+        let done = self.partial.remove(at)?;
+        Some(std::borrow::Cow::Owned(done.frags.into_iter().flatten().flatten().collect()))
     }
 }
 
@@ -266,5 +279,23 @@ mod tests {
         let one = udp_datagrams(1, "[::1]:443", b"x", 1200).next().unwrap();
         let m = parse_udp(&one).unwrap();
         assert_eq!((m.addr, m.data, m.frags), ("[::1]:443", &b"x"[..], 1));
+    }
+
+    #[test]
+    fn fragments_of_neighbouring_packets_may_interleave() {
+        let mut d = Defragger::default();
+        let mut feed = |packet, frag, data: &[u8]| {
+            d.feed(&UdpMessage { session: 1, packet, frag, frags: 2, addr: "1.2.3.4:443", data }).map(|p| p.into_owned())
+        };
+        assert_eq!(feed(10, 0, b"AAA"), None);
+        assert_eq!(feed(11, 1, b"bbb"), None);
+        assert_eq!(feed(10, 1, b"aaa").unwrap(), b"AAAaaa");
+        assert_eq!(feed(11, 0, b"BBB").unwrap(), b"BBBbbb");
+        for packet in 20..20 + PARTIAL_MAX as u16 + 1 {
+            assert_eq!(feed(packet, 0, b"x"), None);
+        }
+        assert_eq!(feed(20, 1, b"y"), None);
+        assert_eq!(feed(22, 1, b"y").unwrap(), b"xy");
+        assert_eq!(d.partial.len(), PARTIAL_MAX - 1);
     }
 }

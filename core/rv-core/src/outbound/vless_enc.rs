@@ -529,6 +529,15 @@ impl EncStream {
         Poll::Ready(Ok(()))
     }
 
+    fn drop_ticket(&mut self) -> bool {
+        let Some(c) = self.client.take() else { return false };
+        let mut t = c.ticket.borrow_mut();
+        if t.as_ref().is_some_and(|t| self.united.starts_with(&t.pfs_key)) {
+            *t = None;
+        }
+        true
+    }
+
     fn parse(&mut self) -> io::Result<bool> {
         match self.read {
             Read::ServerRandom => {
@@ -561,25 +570,21 @@ impl EncStream {
                 }
                 let l = match decode_header(&self.inb.data()[..5]) {
                     Ok(l) => l,
-                    Err(_) => {
-                        if let Some(c) = self.client.take() {
-                            let mut t = c.ticket.borrow_mut();
-                            if t.as_ref().is_some_and(|t| self.united.starts_with(&t.pfs_key)) {
-                                *t = None;
-                            }
-                            return Err(bad("new handshake needed"));
-                        }
-                        return Err(bad("invalid record header"));
-                    }
+                    Err(_) if self.drop_ticket() => return Err(bad("new handshake needed")),
+                    Err(_) => return Err(bad("invalid record header")),
                 };
                 if self.inb.len() < 5 + l {
                     return Ok(false);
                 }
-                self.client = None;
                 let peer = self.peer.as_mut().expect("peer AEAD");
                 let rekey = (peer.nonce == MAX_NONCE).then(|| Aead::new(&self.inb.data()[..5 + l], &self.united));
                 let (h, rest) = self.inb.data_mut().split_at_mut(5);
-                let n = peer.open(&mut rest[..l], h, None)?;
+                let opened = peer.open(&mut rest[..l], h, None);
+                if opened.is_err() {
+                    self.drop_ticket();
+                }
+                let n = opened?;
+                self.client = None;
                 if let Some(a) = rekey {
                     self.peer = Some(a);
                 }
@@ -796,5 +801,28 @@ mod tests {
             inp.inp(c);
         }
         assert_eq!(wire, plain);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ticket_the_server_cannot_open_is_dropped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [9u8; 32]);
+        let c = Client::new(&VlessEncryption::parse(&format!("mlkem768x25519plus.native.0rtt.{key}")).unwrap()).unwrap();
+        *c.ticket.borrow_mut() = Some(Ticket::new(600, [1; 64], [2; 16]));
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut s = c.handshake(Box::new(a)).await.unwrap();
+        let mut answer = vec![0x11u8; 16];
+        answer.extend_from_slice(&encode_header(20));
+        answer.extend_from_slice(&[0x22u8; 20]);
+        b.write_all(&answer).await.unwrap();
+        assert!(s.read(&mut [0u8; 16]).await.is_err());
+        assert!(c.ticket.borrow().is_none());
+
+        *c.ticket.borrow_mut() = Some(Ticket::new(600, [1; 64], [2; 16]));
+        let (a, b) = tokio::io::duplex(4096);
+        let mut s = c.handshake(Box::new(a)).await.unwrap();
+        drop(b);
+        let _ = s.read(&mut [0u8; 16]).await;
+        assert!(c.ticket.borrow().is_some(), "a refused site must not cost a full handshake");
     }
 }

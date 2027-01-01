@@ -81,6 +81,7 @@ pub(crate) struct Conn<S> {
     pub tx: Option<Direction>,
     write_direct: bool,
     write_closed: bool,
+    pub close_notify: bool,
     app_records: usize,
     app_bytes: usize,
     open_limit: usize,
@@ -118,6 +119,7 @@ impl<S> Conn<S> {
             tx: None,
             write_direct: false,
             write_closed: false,
+            close_notify: false,
             app_records: 0,
             app_bytes: 0,
             open_limit: MAX_PT,
@@ -338,7 +340,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
             return Poll::Ready(Ok(()));
         }
         self.write_closed = true;
-        if !self.write_direct && !self.read_direct && self.tx.is_some() {
+        if self.close_notify && !self.write_direct && !self.read_direct && self.tx.is_some() {
             self.queue(CT_ALERT, 0x0303, &[1, 0]);
             self.tx = None;
         }
@@ -608,12 +610,13 @@ mod wire_tests {
     }
 
     #[tokio::test]
-    async fn no_close_notify_once_either_direction_is_direct() {
+    async fn close_notify_comes_only_from_go_and_never_once_a_direction_is_direct() {
         use tokio::io::AsyncReadExt;
-        for direct_read in [false, true] {
+        for (go, direct_read) in [(true, false), (true, true), (false, false)] {
             let suite = suite_by_id(0x1301).unwrap();
             let (io, mut peer) = tokio::io::duplex(64 * 1024);
             let mut c = Conn::new(io);
+            c.close_notify = go;
             c.rx = Some(Direction::new(suite, Secret::zeros(32)));
             c.tx = Some(Direction::new(suite, Secret::zeros(32)));
             if direct_read {
@@ -624,7 +627,7 @@ mod wire_tests {
             drop(c);
             let mut got = Vec::new();
             peer.read_to_end(&mut got).await.unwrap();
-            assert_eq!(got.is_empty(), direct_read, "{got:?}");
+            assert_eq!(got.is_empty(), direct_read || !go, "{got:?}");
         }
     }
 

@@ -50,7 +50,7 @@ pub fn active() -> bool {
 
 pub fn hold() {
     if attached() {
-        PACE.with_borrow_mut(|p| p.rest = Some(Instant::now() + REST));
+        PACE.with_borrow_mut(|p| p.rest = p.rest.max(Some(Instant::now() + REST)));
     }
 }
 
@@ -86,7 +86,17 @@ struct Pace {
 
 impl Pace {
     fn new(now: Instant) -> Self {
-        Pace { at: now, down: Meter::new(Slot::Down), up: Meter::new(Slot::Up), heat: 0, run: 0, low: 0, free: 0.0, probe: PROBE, rest: None }
+        Pace {
+            at: now,
+            down: Meter::new(Slot::Down),
+            up: Meter::new(Slot::Up),
+            heat: 0,
+            run: 0,
+            low: 0,
+            free: 0.0,
+            probe: PROBE,
+            rest: None,
+        }
     }
 
     fn before(&mut self) {

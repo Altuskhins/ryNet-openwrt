@@ -192,16 +192,6 @@ impl ConnRegistry {
     ///   new engine no longer routes them to proxy.
     /// - Split connections are cancelled only if their target server or split rules changed.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub fn invalidate_on_reload(
-        &self,
-        old_cfg: &RuntimeConfig,
-        new_cfg: &RuntimeConfig,
-        new_engine: &Engine,
-    ) -> ReloadInvalidation {
-        let neighbors = crate::mac::collect_lan_neighbors();
-        self.invalidate_on_reload_with_neighbors(old_cfg, new_cfg, new_engine, &neighbors)
-    }
-
     pub fn invalidate_on_reload_with_neighbors(
         &self,
         old_cfg: &RuntimeConfig,
@@ -248,9 +238,9 @@ impl ConnRegistry {
                             false
                         } else {
                             let ctx = RouteCtx {
+                                source: Some(conn.src),
                                 domain: conn.domain.as_deref(),
                                 ip: conn.dst.map(|d| d.ip()),
-                                source_ip: Some(src_ip),
                                 port: conn.dst.map_or(0, |d| d.port()),
                                 network: if conn.is_udp { Network::Udp } else { Network::Tcp },
                                 protocol: None,
@@ -265,9 +255,9 @@ impl ConnRegistry {
                             true
                         } else if routing_rules_changed {
                             let ctx = RouteCtx {
+                                source: Some(conn.src),
                                 domain: conn.domain.as_deref(),
                                 ip: conn.dst.map(|d| d.ip()),
-                                source_ip: Some(src_ip),
                                 port: conn.dst.map_or(0, |d| d.port()),
                                 network: if conn.is_udp { Network::Udp } else { Network::Tcp },
                                 protocol: None,

@@ -462,11 +462,22 @@ async fn stream(t: &Rc<Transport>, sid: Option<&str>, upload: bool, lease: Optio
 struct Split {
     down: Box<dyn Io>,
     up: tokio::io::WriteHalf<Box<dyn Io>>,
+    refused: Option<tokio::sync::oneshot::Receiver<io::Error>>,
     _reader: Task,
 }
 impl AsyncRead for Split {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.down).poll_read(cx, buf)
+        let r = Pin::new(&mut self.down).poll_read(cx, buf);
+        if r.is_pending()
+            && let Some(refused) = &mut self.refused
+            && let Poll::Ready(e) = Pin::new(refused).poll(cx)
+        {
+            self.refused = None;
+            if let Ok(e) = e {
+                return Poll::Ready(Err(e));
+            }
+        }
+        r
     }
 }
 impl AsyncWrite for Split {
@@ -477,6 +488,7 @@ impl AsyncWrite for Split {
         Pin::new(&mut self.up).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.refused = None;
         Pin::new(&mut self.up).poll_shutdown(cx)
     }
 }
@@ -492,10 +504,13 @@ pub(super) async fn open(t: &Rc<Transport>) -> io::Result<Box<dyn Io>> {
     if t.mode == Mode::StreamUp {
         let up = stream(t, Some(&sid), true, lease).await?;
         let (mut r, w) = tokio::io::split(up);
+        let (tx, refused) = tokio::sync::oneshot::channel();
         let reader = tokio::task::spawn_local(async move {
-            let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
+            if let Err(e) = tokio::io::copy(&mut r, &mut tokio::io::sink()).await {
+                let _ = tx.send(e);
+            }
         });
-        return Ok(Box::new(Split { down, up: w, _reader: Task::new(reader) }));
+        return Ok(Box::new(Split { down, up: w, refused: Some(refused), _reader: Task::new(reader) }));
     }
     let (tx, rx) = mpsc::channel(1);
     let task = if let Some(lease) = lease {

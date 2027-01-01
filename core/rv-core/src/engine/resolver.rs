@@ -61,7 +61,7 @@ impl Engine {
 
     fn dns_hop(&self, i: usize) -> DnsHop {
         match &self.dns[i].up {
-            Upstream::System => DnsHop::Direct(self.system_server()),
+            Upstream::System => DnsHop::Direct(self.system_server().unwrap_or_else(|| DEFAULT_DNS.parse().unwrap())),
             Upstream::Udp(a) if matches!(self.dns_out(i), Out::Direct) => DnsHop::Direct(*a),
             _ => DnsHop::Stream(i),
         }
@@ -111,15 +111,47 @@ impl Engine {
         if out.is_empty() {
             out.extend(self.dns.iter().position(ok).or(Some(self.dns.len() - 1)));
         }
-        out
+        match qname {
+            Some(name) if !fake => self.dns_guarded(name, out),
+            _ => out,
+        }
     }
 
-    pub(super) fn system_server(&self) -> SocketAddr {
-        self.system_dns
-            .lock()
-            .ok()
-            .and_then(|v| v.iter().copied().find(|a| !self.ipv4_only || a.is_ipv4()))
-            .unwrap_or_else(|| DEFAULT_DNS.parse().unwrap())
+    fn dns_guarded(&self, name: &str, mut order: Vec<usize>) -> Vec<usize> {
+        let system = |i: &usize| self.dns[*i].up == Upstream::System;
+        if order.iter().any(system) && !order.iter().all(system) && self.system_server().is_none() {
+            order.retain(|i| !system(i));
+        }
+        if !self.guard_dns || crate::dns::is_local_name(name) {
+            return order;
+        }
+        let ctx = RouteCtx::new(Some(name), None, 443, Network::Tcp);
+        let router = if self.auto_dns { &self.router } else { &self.user_router };
+        let tag = match router.route(&ctx) {
+            Decision::Outbound(t) | Decision::Balancer(t) => t,
+            Decision::Default if self.auto_dns => self.default_tag.clone(),
+            Decision::Default => return order,
+        };
+        let through = match self.outs.get(&tag) {
+            Some(Out::Direct) => return order,
+            Some(Out::Block) => None,
+            Some(Out::Proxy(_)) => self.dns_through.get(&tag).or_else(|| self.dns_through.get(&self.main_tag)),
+            None if self.strategies.contains_key(&tag) => self.dns_through.get(&tag).or_else(|| self.dns_through.get(&self.main_tag)),
+            None => return order,
+        };
+        let kept: Vec<usize> = order.iter().copied().filter(|&i| !matches!(self.dns_out(i), Out::Direct)).collect();
+        match through {
+            _ if !kept.is_empty() => kept,
+            Some(&i) => vec![i],
+            None => {
+                let common: Vec<usize> = order.iter().copied().filter(|&i| self.dns[i].domains.is_none()).collect();
+                if common.is_empty() { order } else { common }
+            }
+        }
+    }
+
+    pub(super) fn system_server(&self) -> Option<SocketAddr> {
+        self.system_dns.lock().ok()?.iter().copied().find(|a| !self.ipv4_only || a.is_ipv4())
     }
 
     pub(super) fn is_fake(&self, ip: IpAddr) -> bool {
@@ -136,6 +168,9 @@ impl Engine {
         }
         if self.dns[i].up == Upstream::Fake {
             return true;
+        }
+        if let Some(faked) = self.gateway_fakes(name) {
+            return faked;
         }
         if !self.fake_all {
             return false;
@@ -222,9 +257,8 @@ impl Engine {
             {
                 return Ok((ips.clone(), until.saturating_duration_since(Instant::now()).as_secs() as u32));
             }
-            let waiter = self.lookups.borrow_mut().get_mut(&key).map(|slot| {
-                slot.get_or_insert_with(|| broadcast::channel(1).0).subscribe()
-            });
+            let waiter =
+                self.lookups.borrow_mut().get_mut(&key).map(|slot| slot.get_or_insert_with(|| broadcast::channel(1).0).subscribe());
             if let Some(mut waiter) = waiter {
                 if let Ok(result) = waiter.recv().await
                     && epoch == self.network_epoch.get()
@@ -244,7 +278,8 @@ impl Engine {
             }
             drop(lookup);
             if let Answer::Addresses(ips, ttl) = &answer
-                && !self.no_cache && *ttl > 0
+                && !self.no_cache
+                && *ttl > 0
             {
                 self.cache_real(epoch, key, ips, *ttl);
             }
@@ -411,6 +446,10 @@ impl Engine {
         }
     }
 
+    pub fn ipv4_only(&self) -> bool {
+        self.ipv4_only
+    }
+
     pub fn dns_cache(&self) -> bool {
         !self.no_cache
     }
@@ -418,7 +457,13 @@ impl Engine {
     pub(super) fn dns_out(&self, i: usize) -> Out {
         let s = &self.dns[i];
         if let Some(tag) = &s.outbound {
-            return self.outs.get(tag).cloned().unwrap_or(Out::Block);
+            return match self.outs.get(tag) {
+                Some(out) => out.clone(),
+                None if self.strategies.contains_key(tag) => self
+                    .balance_choice(tag, &RouteCtx::new(None, None, 53, Network::Udp))
+                    .map_or_else(|| self.default.clone(), |(_, out)| out),
+                None => Out::Block,
+            };
         }
         if s.local {
             return Out::Direct;
@@ -448,16 +493,6 @@ impl Engine {
             Out::Proxy(p) => {
                 let dest = match host.parse::<IpAddr>() {
                     Ok(ip) => Address::from_ip(ip),
-                    Err(_) if self.ipv4_only => {
-                        let ips = rv_net::resolve_protected(&host, self.protect.as_ref()).await?;
-                        Address::from_ip(
-                            rv_net::Family::V4 { force: true }
-                                .pick(ips)?
-                                .into_iter()
-                                .next()
-                                .ok_or_else(|| io::Error::other("dns: no IPv4 address"))?,
-                        )
-                    }
                     Err(_) => Address::Domain(host.clone()),
                 };
                 self.dial(&p, dest, port, None).await.map_err(|e| match e {

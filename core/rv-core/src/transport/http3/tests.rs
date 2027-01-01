@@ -56,6 +56,9 @@ async fn peer(behaviour: u8) -> (quinn::Endpoint, Arc<AtomicUsize>) {
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
     let transport = Arc::get_mut(&mut cfg.transport).unwrap();
     transport.stream_receive_window((65536u32).into()).receive_window((131072u32).into());
+    if behaviour == 11 {
+        transport.stream_receive_window(2048u32.into()).receive_window(4096u32.into());
+    }
     if behaviour == 10 {
         transport.max_concurrent_bidi_streams(1u32.into());
     }
@@ -399,6 +402,93 @@ async fn idle_h3_connection_with_keepalive_closes_after_three_periods() {
             })
             .await;
             assert!(closed.is_ok(), "пустое h3-соединение с keepalive всё ещё открыто");
+            endpoint.close(0u32.into(), b"");
+        })
+        .await;
+}
+
+async fn cuttable(to: SocketAddr) -> (u16, Rc<std::cell::Cell<bool>>) {
+    let near = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    far.connect(to).await.unwrap();
+    let port = near.local_addr().unwrap().port();
+    let cut = Rc::new(std::cell::Cell::new(false));
+    let gone = cut.clone();
+    tokio::task::spawn_local(async move {
+        let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                Ok((n, from)) = near.recv_from(&mut up) => {
+                    client = Some(from);
+                    if !gone.get() { let _ = far.send(&up[..n]).await; }
+                }
+                Ok(n) = far.recv(&mut down) => {
+                    if let Some(at) = client.filter(|_| !gone.get()) { let _ = near.send_to(&down[..n], at).await; }
+                }
+            }
+        }
+    });
+    (port, cut)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_silent_server_ends_the_upload_long_before_the_quic_idle_timeout() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (endpoint, connections) = peer(0).await;
+            let (port, cut) = cuttable(endpoint.local_addr().unwrap()).await;
+            let t = client(port, "packet-up", Arc::new(AtomicUsize::new(0)));
+            let mut s = t.open().await.unwrap();
+            let mut b = [0; 5];
+            s.write_all(b"hello").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut b)).await.unwrap().unwrap();
+            cut.set(true);
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            s.write_all(b"lost").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(200), s.read(&mut b)).await.unwrap().unwrap_err();
+            let took = started.elapsed();
+            assert!((Duration::from_secs(25)..Duration::from_secs(75)).contains(&took), "{took:?}");
+            cut.set(false);
+            tokio::time::resume();
+            let mut s = t.open().await.unwrap();
+            s.write_all(b"again").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut b)).await.unwrap().unwrap();
+            assert_eq!((&b, connections.load(Ordering::Relaxed)), (b"again", 2));
+            endpoint.close(0u32.into(), b"");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flush_after_a_full_window_sends_nothing_twice() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (endpoint, _) = peer(11).await;
+            let t = client(endpoint.local_addr().unwrap().port(), "stream-one", Arc::new(AtomicUsize::new(0)));
+            let mut s = t.open().await.unwrap();
+            let data: Vec<u8> = (0..64 * 1024u32).map(|n| (n % 251) as u8).collect();
+            let (mut sent, mut stalls, mut got) = (0, 0, vec![0; data.len()]);
+            while sent < data.len() {
+                let end = data.len().min(sent + 4096);
+                let r =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *s).poll_write(cx, &data[sent..end]))).await;
+                match r {
+                    std::task::Poll::Ready(n) => sent += n.unwrap(),
+                    std::task::Poll::Pending => {
+                        stalls += 1;
+                        tokio::time::timeout(Duration::from_secs(5), s.flush()).await.unwrap().unwrap();
+                    }
+                }
+            }
+            s.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got)).await.unwrap().unwrap();
+            assert!(stalls > 0);
+            assert!(got == data);
             endpoint.close(0u32.into(), b"");
         })
         .await;

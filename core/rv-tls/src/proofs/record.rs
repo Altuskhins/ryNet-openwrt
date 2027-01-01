@@ -62,6 +62,7 @@ fn small_conn(io: Wire<'_>) -> Conn<Wire<'_>> {
         tx: None,
         write_direct: false,
         write_closed: false,
+        close_notify: false,
         app_records: 0,
         app_bytes: 0,
         open_limit: MAX_PT,

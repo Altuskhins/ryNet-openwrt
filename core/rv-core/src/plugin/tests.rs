@@ -120,7 +120,7 @@ fn rnp_files_install_and_foreign_or_newer_ones_are_refused() {
 
     let mut newer = rnp.clone();
     newer[7] = rv_plugin_abi::FILE_VERSION + 1;
-    assert!(inspect(&newer).unwrap_err().contains("update ryNet"));
+    assert!(inspect(&newer).unwrap_err().contains("обновите приложение"));
     assert!(inspect(b"PK\x03\x04 not a plugin").unwrap_err().contains(".rnp"));
     let mut torn = rnp.clone();
     torn.remove(4);
@@ -168,7 +168,7 @@ fn a_plugin_stuck_in_a_loop_runs_out_of_fuel_and_its_connections_fail() {
         let proxy = Proxy::build(&prof, "proxy", None).unwrap();
         proxy.connect(rv_vless::Address::Domain("example.com".into()), 80).await.err().unwrap().to_string()
     });
-    assert!(e.contains("crashed") && e.contains("fuel"), "{e}");
+    assert!(e.contains("завершился со сбоем") && e.contains("fuel"), "{e}");
     assert!(t0.elapsed() < Duration::from_secs(10), "fuel stops it quickly: {:?}", t0.elapsed());
     assert_eq!(p.diag.traps.load(Relaxed), 1);
 }
@@ -484,7 +484,7 @@ fn permissions_keep_plugins_off_the_local_network() {
         let prof = profile("rntest", json!({ "address": "localhost", "port": port }));
         let proxy = Proxy::build(&prof, "proxy", None).unwrap();
         let e = roundtrip(&proxy, port, b"x").await.unwrap_err();
-        assert!(e.contains("local address"), "{e}");
+        assert!(e.contains("local address") || e.contains("локальный адрес"), "{e}");
         let prof = profile("rntest", json!({ "address": "127.0.0.1", "port": port }));
         let proxy = Proxy::build(&prof, "proxy", None).unwrap();
         assert_eq!(roundtrip(&proxy, port, b"ok").await.unwrap(), b"ok");
@@ -506,6 +506,66 @@ fn plugin_links_become_servers() {
     let rv_config::OutboundKind::Plugin { protocol, settings } = &ob.kind else { panic!("{:?}", ob.kind) };
     assert_eq!((protocol.as_str(), settings["mode"].as_str()), ("rntest", Some("pump")));
     assert!(matches!(ps[1].main_outbound().unwrap().kind, rv_config::OutboundKind::Vless(_)));
+}
+
+#[test]
+fn a_plugin_changes_an_added_subscription() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_testplug(Vec::new()).is_none() {
+        return;
+    }
+    let id = "dev.rynet.test";
+    let ask = |hwid: Value, text: &str| {
+        let arg = json!({ "id": id, "hwid": hwid, "url": "https://user@Sub.example:8443/x?y", "title": "Panel", "text": text });
+        call("subscription", &arg, None)
+    };
+    let links = "rntest://a.example:1#A\nrntest://b.example:1#skip\nrntest://c.example:1#C";
+    let v = ask(json!("abc"), links).unwrap();
+    assert_eq!(v["links"], "rntest://a.example:1#A\nrntest://c.example:1#C\nrntest://abc:1#hwid");
+    assert_eq!(v["title"], "Panel +");
+    use base64::Engine;
+    let packed = base64::engine::general_purpose::STANDARD.encode(links);
+    assert_eq!(ask(json!("abc"), &packed).unwrap()["links"], v["links"], "a base64 list reaches the plugin as plain text");
+    assert_eq!(ask(Value::Null, "rntest://a.example:1#A").unwrap()["links"], "rntest://a.example:1#A");
+    set_global(id, &json!({ "hwid": "mine" })).unwrap();
+    assert_eq!(ask(json!("abc"), "").unwrap()["links"], "rntest://mine:1#hwid", "the plugin's own value wins");
+    let e = ask(Value::Null, "rntest://a.example:1#fail").unwrap_err();
+    assert!(e.contains("Test") && e.contains("refused on purpose"), "{e}");
+    let own = call("servers", &json!({ "id": id, "hwid": "abc" }), None).unwrap();
+    assert_eq!(own["title"], "Own");
+    set_enabled(id, false).unwrap();
+    assert!(ask(Value::Null, links).unwrap().is_null(), "a plugin that is off leaves the subscription alone");
+    remove(id).unwrap();
+    assert!(ask(Value::Null, links).unwrap().is_null(), "a removed plugin leaves the subscription alone");
+}
+
+#[test]
+fn hwid_goes_only_to_a_plugin_that_asks_for_it() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fill = |fields: Value, global: Value| {
+        let m: Manifest = serde_json::from_value(manifest(json!({ "global": fields }))).unwrap();
+        let mut g = global.as_object().unwrap().clone();
+        m.fill_hwid(&mut g, Some(" abc "));
+        Value::Object(g)
+    };
+    let field = |key: &str, ty: &str| json!([{ "key": key, "type": ty }]);
+    assert_eq!(fill(field("hwid", "text"), json!({})), json!({ "hwid": "abc" }));
+    assert_eq!(fill(field("hwid", "secret"), json!({ "hwid": " " })), json!({ "hwid": "abc" }));
+    assert_eq!(fill(field("hwid", "text"), json!({ "hwid": "own" })), json!({ "hwid": "own" }));
+    assert_eq!(fill(field("token", "text"), json!({})), json!({}));
+    assert_eq!(fill(field("hwid", "bool"), json!({})), json!({}));
+}
+
+#[test]
+fn a_subscription_plugin_needs_no_protocol_but_needs_the_export() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = r#"(memory (export "memory") 1) (func (export "rn_init") (result i32) i32.const 0) (func (export "rn_event") (param i32 i32 i32) (result i32) i32.const 0)"#;
+    let serve = r#"(func (export "rn_servers") (result i32) i32.const 0)"#;
+    let only = manifest(json!({ "protocols": [], "subscriptions": true }));
+    load(&module(&format!("{base} {serve}"), &only)).unwrap();
+    assert!(load(&module(base, &only)).unwrap_err().contains("rn_servers"));
+    let nothing = manifest(json!({ "protocols": [] }));
+    assert!(load(&module(base, &nothing)).unwrap_err().contains("at least one protocol"));
 }
 
 #[test]
@@ -963,7 +1023,7 @@ fn warp_registers_and_reaches_cloudflare() {
         }
     }
     set_global("dev.rynet.warp", &g).unwrap();
-    let v = provider::servers("dev.rynet.warp").unwrap_or_else(|e| panic!("{e}\n{}", logs("dev.rynet.warp")));
+    let v = provider::servers("dev.rynet.warp", &Value::Null).unwrap_or_else(|e| panic!("{e}\n{}", logs("dev.rynet.warp")));
     let link = v["links"].as_str().unwrap().lines().next().unwrap().to_string();
     let (_, ob) = outbound::parse_link(&link).expect("the warp link parses");
     let kv = std::fs::read(dir.join("dev.rynet.warp.kv.json")).unwrap();
@@ -979,7 +1039,11 @@ fn warp_registers_and_reaches_cloudflare() {
         let mut body = Vec::new();
         tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut body)).await.expect("trace in 20 s").unwrap();
         let text = String::from_utf8_lossy(&body);
-        eprintln!("warp: trace in {:?}\n{}", t0.elapsed(), text.lines().filter(|l| l.starts_with("warp=") || l.starts_with("colo=")).collect::<Vec<_>>().join(" "));
+        eprintln!(
+            "warp: trace in {:?}\n{}",
+            t0.elapsed(),
+            text.lines().filter(|l| l.starts_with("warp=") || l.starts_with("colo=")).collect::<Vec<_>>().join(" ")
+        );
         assert!(text.contains("warp=on") || text.contains("warp=plus"), "{text}");
     });
 }
@@ -995,14 +1059,14 @@ fn mullvad_signs_in_and_lists_servers_from_a_mock_api() {
     assert!(init(&dir).is_empty());
     install(&file, Vec::new()).unwrap();
     set_global("dev.rynet.mullvad", &json!({ "account": "1111 2222 3333 4444" })).unwrap();
-    let e = provider::servers("dev.rynet.mullvad").unwrap_err();
+    let e = provider::servers("dev.rynet.mullvad", &Value::Null).unwrap_err();
     assert!(e.contains("не нашёл такой номер"), "{e}");
     set_global("dev.rynet.mullvad", &json!({ "account": "1234 5678 9012 3456" })).unwrap();
     let listed = list();
     assert!(listed[0]["global"].get("account").is_none(), "the account number never goes back to the interface");
     assert_eq!(listed[0]["secrets"], json!(["account"]));
     set_global("dev.rynet.mullvad", &json!({ "per_city": "all" })).unwrap();
-    let v = provider::servers("dev.rynet.mullvad").unwrap_or_else(|e| panic!("{e}\n{}", logs("dev.rynet.mullvad")));
+    let v = provider::servers("dev.rynet.mullvad", &Value::Null).unwrap_or_else(|e| panic!("{e}\n{}", logs("dev.rynet.mullvad")));
     let links: Vec<&str> = v["links"].as_str().unwrap().lines().collect();
     assert_eq!(links.len(), 4, "{links:?}");
     assert!(v["expire"].as_u64().unwrap() > 1_800_000_000);
@@ -1010,13 +1074,13 @@ fn mullvad_signs_in_and_lists_servers_from_a_mock_api() {
     assert!(name.contains("Gothenburg"), "{name}");
     assert_eq!(ob["protocol"], "mullvad");
     assert_eq!(ob["settings"]["server"], "185.213.154.68");
-    let again = provider::servers("dev.rynet.mullvad").unwrap();
+    let again = provider::servers("dev.rynet.mullvad", &Value::Null).unwrap();
     assert_eq!(again["links"], v["links"], "a second refresh reuses the device");
     if let Ok(api) = std::env::var("RYNET_MULLVAD_MOCK_API") {
         let mut c = std::net::TcpStream::connect(api.trim_start_matches("http://")).unwrap();
         std::io::Write::write_all(&mut c, b"DELETE /accounts/v1/devices HTTP/1.0\r\n\r\n").unwrap();
         std::io::Read::read_to_end(&mut c, &mut Vec::new()).unwrap();
-        provider::servers("dev.rynet.mullvad").unwrap();
+        provider::servers("dev.rynet.mullvad", &Value::Null).unwrap();
         assert!(logs("dev.rynet.mullvad").to_string().contains("was removed from the account"), "{}", logs("dev.rynet.mullvad"));
     }
 }
@@ -1038,7 +1102,10 @@ fn stand_wireguard_directly_and_through_turn() {
         json!({ "server": server, "server_port": port, "private_key": cfg["private"], "peer_public_key": cfg["public"],
                 "local_address": [cfg["address"]], "dns": ["1.1.1.1"] })
     };
-    let mut ways = vec![("direct", json!({ "outbounds": [{ "tag": "proxy", "protocol": "wireguard", "settings": wg(&cfg["server"], &cfg["port"]) }] }))];
+    let mut ways = vec![(
+        "direct",
+        json!({ "outbounds": [{ "tag": "proxy", "protocol": "wireguard", "settings": wg(&cfg["server"], &cfg["port"]) }] }),
+    )];
     if let Some(t) = cfg.get("turn") {
         let ob = json!({ "tag": "proxy", "protocol": "wireguard", "settings": wg(&t["peer_host"], &t["peer_port"]),
             "streamSettings": { "network": "turn", "turnSettings": { "turn_host": t["host"], "turn_port": t["port"], "username": t["user"], "password": t["pass"], "dtls": true } } });

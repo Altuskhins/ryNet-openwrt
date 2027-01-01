@@ -118,7 +118,7 @@ fn framed(query: Query, driver: Option<Pin<Box<dyn Future<Output = ()>>>>) -> Bo
                     }
                     let (fut, tx) = (query(msg), tx.clone());
                     tasks.spawn_local(async move {
-                        let _ = tx.try_send(fut.await);
+                        let _ = tx.send(fut.await).await;
                     });
                 }
             };
@@ -163,10 +163,9 @@ pub async fn doh(io: BoxStream, host: &str, port: u16, path: &str) -> io::Result
         return Err(io::Error::other("doh: server did not select h2"));
     }
     let tls = FrameFlush::new(tls, Records::GoHttp2);
-    let (send, conn) = rv_tls::go_http2().handshake::<_, Bytes>(tls).await.map_err(io::Error::other)?;
+    let (send, conn) = rv_tls::http2::client(&Default::default()).handshake::<_, Bytes>(tls).await.map_err(io::Error::other)?;
     let authority = rv_net::authority(host, port, 443);
-    let uri: http::Uri = format!("https://{authority}{path}").parse().map_err(|_| io::Error::other("doh: bad url"))?;
-    let q: Query = Rc::new(move |msg| Box::pin(query(send.clone(), uri.clone(), msg)));
+    let q = asker(send, format!("https://{authority}{path}"));
     let driver = Box::pin(async move {
         if let Err(e) = conn.await {
             tracing::debug!(target: "rv::dns", "doh connection: {e}");
@@ -217,18 +216,29 @@ pub async fn doq(host: &str, port: u16, protect: Option<&Protect>, ipv4_only: bo
                 return Ok(Vec::new());
             }
             let id = [msg[0], msg[1]];
-            let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
-            let mut frame = Vec::with_capacity(msg.len() + 2);
-            frame.extend_from_slice(&(msg.len() as u16).to_be_bytes());
-            frame.extend_from_slice(&[0, 0]);
-            frame.extend_from_slice(&msg[2..]);
-            send.write_all(&frame).await.map_err(io::Error::other)?;
-            let _ = send.finish();
-            let data = recv.read_to_end(u16::MAX as usize + 2).await.map_err(io::Error::other)?;
-            let Some(len) = data.get(..2).map(|l| u16::from_be_bytes([l[0], l[1]]) as usize) else {
-                return Ok(Vec::new());
+            let exchange = async {
+                let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+                let mut frame = Vec::with_capacity(msg.len() + 2);
+                frame.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&[0, 0]);
+                frame.extend_from_slice(&msg[2..]);
+                send.write_all(&frame).await.map_err(io::Error::other)?;
+                let _ = send.finish();
+                recv.read_to_end(u16::MAX as usize + 2).await.map_err(io::Error::other)
             };
-            let mut reply = data.get(2..2 + len).map(<[u8]>::to_vec).unwrap_or_default();
+            let data = match exchange.await {
+                Ok(data) => data,
+                Err(e) if conn.close_reason().is_none() => {
+                    tracing::debug!(target: "rv::dns", "doq: {e}");
+                    return Ok(failed(&msg));
+                }
+                Err(e) => return Err(e),
+            };
+            let Some(mut reply) =
+                data.get(..2).and_then(|l| data.get(2..2 + u16::from_be_bytes([l[0], l[1]]) as usize)).map(<[u8]>::to_vec)
+            else {
+                return Ok(failed(&msg));
+            };
             if reply.len() >= 2 {
                 reply[..2].copy_from_slice(&id);
             }
@@ -238,29 +248,45 @@ pub async fn doq(host: &str, port: u16, protect: Option<&Protect>, ipv4_only: bo
     Ok(framed(q, None))
 }
 
-async fn query(send: h2::client::SendRequest<Bytes>, uri: http::Uri, msg: Vec<u8>) -> io::Result<Vec<u8>> {
+fn asker(send: h2::client::SendRequest<Bytes>, uri: String) -> Query {
+    Rc::new(move |msg| {
+        let (send, uri) = (send.clone(), uri.clone());
+        Box::pin(async move {
+            for _ in 0..2 {
+                match query(send.clone(), &uri, &msg).await {
+                    Err(e) if one_stream(&e) => tracing::debug!(target: "rv::dns", "doh: {e}"),
+                    r => return r,
+                }
+            }
+            Ok(failed(&msg))
+        })
+    })
+}
+
+fn one_stream(e: &io::Error) -> bool {
+    e.get_ref().and_then(|e| e.downcast_ref::<h2::Error>()).is_some_and(h2::Error::is_reset)
+}
+
+fn failed(msg: &[u8]) -> Vec<u8> {
+    question(msg).map(|q| rcode(msg, &q, 2)).unwrap_or_default()
+}
+
+async fn query(send: h2::client::SendRequest<Bytes>, uri: &str, msg: &[u8]) -> io::Result<Vec<u8>> {
     if msg.len() < 12 {
         return Ok(Vec::new());
     }
     let id = [msg[0], msg[1]];
-    let mut msg = pad_query(&msg, 100 + rand_below(200));
+    let asked = msg;
+    let mut msg = pad_query(asked, 100 + rand_below(200));
     msg[..2].copy_from_slice(&[0, 0]);
-    let mut headers: rv_xhttp::browser::Headers =
-        vec![("Accept".into(), "application/dns-message".into()), ("Content-Type".into(), "application/dns-message".into())];
-    rv_xhttp::browser::apply_defaults(&mut headers, rv_xhttp::browser::Variant::Fetch);
-    rv_xhttp::browser::set(&mut headers, "X-Padding", &h2_base62_pad(100 + rand_below(900)));
-    let mut req = http::Request::post(uri);
-    for i in rv_xhttp::transport::shuffled(headers.len()) {
-        req = req.header(headers[i].0.as_str(), headers[i].1.as_str());
-    }
-    let req = req.header("content-length", msg.len()).header("accept-encoding", "gzip").body(()).map_err(io::Error::other)?;
+    let req = rv_tls::http2::request("POST", uri, &rv_tls::browser::doh_headers(), Some(msg.len()), true).map_err(io::Error::other)?;
     let mut send = send.ready().await.map_err(io::Error::other)?;
     let (resp, mut body) = send.send_request(req, false).map_err(io::Error::other)?;
     body.send_data(Bytes::from(msg), true).map_err(io::Error::other)?;
     let resp = resp.await.map_err(io::Error::other)?;
     if resp.status() != http::StatusCode::OK {
         tracing::debug!(target: "rv::dns", "doh: http {}", resp.status());
-        return Ok(Vec::new());
+        return Ok(failed(asked));
     }
     let gzip = resp.headers().get(http::header::CONTENT_ENCODING).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
     let mut body = resp.into_body();
@@ -270,7 +296,7 @@ async fn query(send: h2::client::SendRequest<Bytes>, uri: http::Uri, msg: Vec<u8
         let _ = body.flow_control().release_capacity(chunk.len());
         out.extend_from_slice(&chunk);
         if out.len() > u16::MAX as usize {
-            return Ok(Vec::new());
+            return Ok(failed(asked));
         }
     }
     if gzip {
@@ -294,11 +320,6 @@ fn rand_below(n: usize) -> usize {
     let mut b = [0u8; 4];
     let _ = ring::rand::SystemRandom::new().fill(&mut b);
     u32::from_le_bytes(b) as usize % n
-}
-
-fn h2_base62_pad(n: usize) -> String {
-    let len = (n as f64 * 1.2493702770780857) as usize;
-    rv_xhttp::request::random_text(len, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 }
 
 fn pad_query(msg: &[u8], n: usize) -> Vec<u8> {
@@ -343,6 +364,10 @@ fn pad_query(msg: &[u8], n: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "router")]
+pub use crate::fake;
+
+#[cfg(not(feature = "router"))]
 pub mod fake {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
@@ -894,7 +919,7 @@ mod tests {
                         let pad = h["x-padding"].len();
                         assert!((124..=1249).contains(&pad), "{pad}");
                         let names: Vec<_> = h.keys().map(|k| k.as_str()).collect();
-                        assert_eq!(&names[names.len() - 2..], ["content-length", "accept-encoding"]);
+                        assert_eq!((names[0], names[names.len() - 1]), ("content-length", "priority"));
                         let mut body = req.into_body();
                         let mut msg = Vec::new();
                         while let Some(c) = body.data().await {
@@ -915,11 +940,53 @@ mod tests {
                 tokio::task::spawn_local(async move {
                     let _ = conn.await;
                 });
-                let uri: http::Uri = "https://dns.test/dns-query".parse().unwrap();
+                let uri = "https://dns.test/dns-query";
                 let q = query_for("fp.test", TYPE_A);
-                let r = query(send, uri, q.clone()).await.unwrap();
+                let r = query(send, uri, &q).await.unwrap();
                 assert_eq!(&r[..2], &q[..2]);
                 assert_eq!(r[2] & 0x80, 0x80);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn one_reset_query_leaves_the_others_alone() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                let bad = Rc::new(std::cell::Cell::new(0));
+                let seen = bad.clone();
+                tokio::task::spawn_local(async move {
+                    let mut h2 = h2::server::handshake(server).await.unwrap();
+                    while let Some(Ok((req, mut respond))) = h2.accept().await {
+                        let seen = seen.clone();
+                        tokio::task::spawn_local(async move {
+                            let mut body = req.into_body();
+                            let mut msg = Vec::new();
+                            while let Some(c) = body.data().await {
+                                msg.extend_from_slice(&c.unwrap());
+                            }
+                            if msg.windows(4).any(|w| w == b"\x03bad") {
+                                seen.set(seen.get() + 1);
+                                return respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                            }
+                            msg[2] |= 0x80;
+                            let mut s = respond.send_response(http::Response::new(()), false).unwrap();
+                            s.send_data(Bytes::from(msg), true).unwrap();
+                        });
+                    }
+                });
+                let (send, conn) = h2::client::handshake(client).await.unwrap();
+                tokio::task::spawn_local(async move {
+                    let _ = conn.await;
+                });
+                let ask = asker(send, "https://dns.test/dns-query".parse().unwrap());
+                let (good, lost) = (query_for("good.test", TYPE_A), query_for("bad.test", TYPE_A));
+                let (a, b, c) = tokio::join!(ask(good.clone()), ask(lost.clone()), ask(good.clone()));
+                assert_eq!((a.unwrap()[3] & 15, c.unwrap()[3] & 15), (0, 0));
+                let b = b.unwrap();
+                assert_eq!((&b[..2], b[2] & 0x80, b[3] & 15), (&lost[..2], 0x80, 2));
+                assert_eq!(bad.get(), 2);
             })
             .await;
     }

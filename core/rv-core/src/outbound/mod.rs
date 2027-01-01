@@ -117,6 +117,16 @@ impl Proxy {
         rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
         reply: &dyn Fn(SocketAddr, &[u8]),
     ) -> Result<(), Error> {
+        self.udp_relay(source, first, &mut crate::UdpIn::new(rx), reply).await
+    }
+
+    pub(crate) async fn udp_relay(
+        &self,
+        source: Option<SocketAddr>,
+        first: (SocketAddr, Vec<u8>),
+        rx: &mut crate::UdpIn<'_>,
+        reply: &dyn Fn(SocketAddr, &[u8]),
+    ) -> Result<(), Error> {
         let gid = source.map(xudp_id);
         let counted = |from: SocketAddr, data: &[u8]| {
             rv_stats::add(rv_stats::Slot::VpnDown, data.len() as u64);
@@ -145,6 +155,10 @@ fn xudp_id(source: SocketAddr) -> [u8; 8] {
         k
     });
     blake3::keyed_hash(key, format!("udp:{source}").as_bytes()).as_bytes()[..8].try_into().unwrap()
+}
+
+thread_local! {
+    static SPARE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 #[derive(Default)]
@@ -193,13 +207,19 @@ impl ReadBuffer {
             self.end -= self.at;
             self.at = 0;
         }
+        if self.buf.is_empty() {
+            self.buf = SPARE.take();
+        }
         if self.buf.len() - self.end < Self::READ / 4 {
             self.buf.resize(self.end + Self::READ, 0);
         }
         let mut rb = ReadBuf::new(&mut self.buf[self.end..]);
         let Poll::Ready(r) = Pin::new(io).poll_read(cx, &mut rb) else {
             if self.end == 0 {
-                self.buf = Vec::new();
+                let buf = std::mem::take(&mut self.buf);
+                if buf.len() <= 4 * Self::READ {
+                    SPARE.set(buf);
+                }
             }
             return Poll::Pending;
         };
@@ -209,6 +229,7 @@ impl ReadBuffer {
         Poll::Ready(Ok(n))
     }
 
+    #[cfg(test)]
     pub(crate) async fn fill<R: AsyncRead + Unpin + ?Sized>(&mut self, io: &mut R) -> io::Result<usize> {
         std::future::poll_fn(|cx| self.poll_fill(cx, io)).await
     }

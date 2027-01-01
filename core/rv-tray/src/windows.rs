@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -105,8 +105,8 @@ impl Own<'_> {
             add(m, MF_STRING, TOGGLE, &wide(self.shared.toggle(&s)));
             if !s.servers.is_empty() {
                 let sub = CreatePopupMenu();
-                for (i, name) in s.servers.iter().enumerate().take(200) {
-                    add(sub, MF_STRING | if *name == s.current { MF_CHECKED } else { 0 }, SERVER + i, &amp(name));
+                for (i, (key, name)) in s.servers.iter().enumerate().take(200) {
+                    add(sub, MF_STRING | if *key == s.current { MF_CHECKED } else { 0 }, SERVER + i, &amp(name));
                 }
                 add(m, MF_POPUP, sub as usize, &wide(&words.servers));
             }
@@ -123,7 +123,7 @@ impl Own<'_> {
                 OPEN => Event::Open,
                 QUIT => Event::Quit,
                 SERVER.. => match s.servers.get(cmd - SERVER) {
-                    Some(name) => Event::Server(name.clone()),
+                    Some((key, _)) => Event::Server(key.clone()),
                     None => return,
                 },
                 _ => return,
@@ -133,18 +133,26 @@ impl Own<'_> {
     }
 }
 
+fn place(wp: WPARAM) -> POINT {
+    let mut p = POINT { x: (wp & 0xffff) as i16 as i32, y: ((wp >> 16) & 0xffff) as i16 as i32 };
+    if (p.x, p.y) == (0, 0) {
+        unsafe { GetCursorPos(&mut p) };
+    }
+    p
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let own = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Own;
         let Some(own) = own.as_ref() else { return DefWindowProcW(hwnd, msg, wp, lp) };
         match msg {
             WM_TRAY => match (lp as u32) & 0xffff {
-                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => (own.shared.event)(Event::Open),
+                NIN_SELECT | NIN_KEYSELECT => {
+                    let p = place(wp);
+                    (own.shared.event)(Event::Peek(p.x, p.y));
+                }
                 WM_CONTEXTMENU | WM_RBUTTONUP => {
-                    let mut p = POINT { x: (wp & 0xffff) as i16 as i32, y: ((wp >> 16) & 0xffff) as i16 as i32 };
-                    if (p.x, p.y) == (0, 0) {
-                        GetCursorPos(&mut p);
-                    }
+                    let p = place(wp);
                     own.menu(hwnd, p.x, p.y);
                 }
                 _ => {}

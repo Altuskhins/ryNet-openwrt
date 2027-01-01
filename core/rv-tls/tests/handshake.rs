@@ -451,7 +451,7 @@ async fn reality_fallback_crawls_compressed_same_origin_pages_on_h1_and_h2() {
             if h2 {
                 let mut conn = h2::server::handshake(tls).await.unwrap();
                 while let Some(Ok((req, mut reply))) = conn.accept().await {
-                    assert!(req.headers()["user-agent"].to_str().unwrap().contains("Firefox/148.0"));
+                    assert!(req.headers()["user-agent"].to_str().unwrap().contains("Chrome/"));
                     if !requests.is_empty() {
                         assert_eq!(req.headers()["referer"], "https://test.example/start");
                     }
@@ -467,7 +467,7 @@ async fn reality_fallback_crawls_compressed_same_origin_pages_on_h1_and_h2() {
                         head.push(tls.read_u8().await.unwrap());
                     }
                     let head = String::from_utf8(head).unwrap();
-                    assert!(head.contains("Firefox/148.0"));
+                    assert!(head.contains("Chrome/") && head.contains("Sec-Fetch-Mode: navigate\r\n"));
                     assert!(head.contains(&format!("Cookie: padding={}\r\n", "0".repeat(50))));
                     if n > 0 {
                         assert!(head.contains("Referer: https://test.example/start\r\n"));

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rv_config::Profile;
 use rv_net::{DialOptions, Protect};
 use rv_vless::Address;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::{Error, Proxy};
 
@@ -232,7 +232,7 @@ fn refused_by_server(e: &Error) -> bool {
 }
 
 impl ProbeUrl {
-    fn https_fallback(&self) -> Option<ProbeUrl> {
+    pub(crate) fn https_fallback(&self) -> Option<ProbeUrl> {
         (*self == ProbeUrl::default()).then(|| ProbeUrl { https: true, port: 443, ..ProbeUrl::default() })
     }
 }
@@ -424,12 +424,38 @@ async fn probe_twice(out: &Proxy, url: &ProbeUrl) -> Result<std::time::Duration,
 }
 
 async fn warm(out: &Proxy, url: &ProbeUrl) -> Result<Option<std::time::Duration>, Error> {
-    let s = out.connect(Address::Domain(url.host.clone()), url.port).await?;
-    let req = format!("HEAD {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\n\r\n", url.path, url.authority());
-    let mut s = secured(s, url).await?;
-    head(&mut s, req.as_bytes(), url.strict).await?;
+    let mut s = held(out, url).await?;
+    beat(&mut s, url).await?;
     let start = Instant::now();
-    Ok(head(&mut s, req.as_bytes(), url.strict).await.ok().map(|_| start.elapsed()))
+    Ok(beat(&mut s, url).await.ok().map(|_| start.elapsed()))
+}
+
+pub(crate) async fn held(out: &Proxy, url: &ProbeUrl) -> Result<crate::BoxStream, Error> {
+    let s = Box::pin(out.connect(Address::Domain(url.host.clone()), url.port)).await?;
+    secured(s, url).await
+}
+
+async fn beat(s: &mut crate::BoxStream, url: &ProbeUrl) -> Result<(), Error> {
+    head(s, question(url).as_bytes(), url.strict).await
+}
+
+pub(crate) fn question(url: &ProbeUrl) -> String {
+    format!("HEAD {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\n\r\n", url.path, url.authority())
+}
+
+pub(crate) async fn next_head(s: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>, strict: bool) -> Result<(), Error> {
+    let mut chunk = [0u8; 512];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let rest = buf.split_off(end + 4);
+            return check(&std::mem::replace(buf, rest), strict, false);
+        }
+        let m = s.read(&mut chunk).await?;
+        if m == 0 || buf.len() > 16 * 1024 {
+            return Err(no_answer());
+        }
+        buf.extend_from_slice(&chunk[..m]);
+    }
 }
 
 async fn head(s: &mut crate::BoxStream, req: &[u8], strict: bool) -> Result<(), Error> {
@@ -699,7 +725,7 @@ fn country_code(resp: &[u8]) -> Option<String> {
     }
     let text = std::str::from_utf8(resp).ok()?;
     let body = &text[text.find("\r\n\r\n")? + 4..];
-    let json = &body[body.find('{')?..=body.rfind('}')?];
+    let json = body.get(body.find('{')?..=body.rfind('}')?)?;
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     if v.get("success").and_then(|s| s.as_bool()) == Some(false) {
         return None;
@@ -764,6 +790,7 @@ mod tests {
         assert_eq!(country_code(b"HTTP/1.1 200 OK\r\n\r\n{\"success\":false,\"message\":\"Reserved range\"}"), None);
         assert_eq!(country_code(b"HTTP/1.1 429 Too Many Requests\r\n\r\n{\"country_code\":\"DE\"}"), None);
         assert_eq!(country_code(b"HTTP/1.1 200 OK\r\n\r\n{\"success\":true,\"country_code\":\"\"}"), None);
+        assert_eq!(country_code(b"HTTP/1.1 200 OK\r\n\r\n} {"), None);
     }
 
     type Dial = std::pin::Pin<Box<dyn std::future::Future<Output = Result<crate::BoxStream, Error>>>>;

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rv-net = { path = "../rv-net" }
 rv-stats = { path = "../rv-stats" }
+rv-tls = { path = "../rv-tls" }
 base64 = "0.23.1"
 bytes = "1.12.1"
 async-compression = { version = "0.4", default-features = false, features = ["tokio", "gzip"] }

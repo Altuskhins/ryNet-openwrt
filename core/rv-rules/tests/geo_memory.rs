@@ -21,7 +21,16 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOC: Counting = Counting;
 
 fn ctx(domain: Option<&str>, ip: Ipv4Addr) -> RouteCtx<'_> {
-    RouteCtx { domain, ip: Some(IpAddr::V4(ip)), source_ip: None, port: 443, network: Network::Tcp, protocol: None, inbound_tag: None, process: None }
+    RouteCtx {
+        source: None,
+        domain,
+        ip: Some(IpAddr::V4(ip)),
+        port: 443,
+        network: Network::Tcp,
+        protocol: None,
+        inbound_tag: None,
+        process: None,
+    }
 }
 
 #[test]

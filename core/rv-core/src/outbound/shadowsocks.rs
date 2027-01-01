@@ -12,7 +12,6 @@ use rv_config::{Outbound, Profile};
 use rv_net::Protect;
 use rv_vless::Address;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
 
 use super::trojan::put_addr;
 use crate::transport::Stream;
@@ -263,10 +262,10 @@ impl ShadowsocksOutbound {
         }))
     }
 
-    pub async fn udp_session(
+    pub(crate) async fn udp_session(
         &self,
         (first_dst, first): (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        rx: &mut crate::UdpIn<'_>,
         reply: &dyn Fn(SocketAddr, &[u8]),
     ) -> Result<(), Error> {
         if self.udp_mask {
@@ -1089,7 +1088,7 @@ mod tests {
         let dst: SocketAddr = "1.2.3.4:53".parse().unwrap();
         let got = std::cell::RefCell::new(Vec::new());
         let reply = |from: SocketAddr, data: &[u8]| got.borrow_mut().push((from, data.to_vec()));
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let big: Vec<u8> = (0..40_000u32).map(|i| i as u8).collect();
         let peer = async {
             let mut b = vec![0u8; 2048];
@@ -1105,7 +1104,8 @@ mod tests {
             }
             drop(tx);
         };
-        let session = ss.udp_session((dst, b"query".to_vec()), &mut rx, &reply);
+        let mut inner = crate::UdpIn::new(&mut rx);
+        let session = ss.udp_session((dst, b"query".to_vec()), &mut inner, &reply);
         let (r, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(session, peer) }).await.unwrap();
         r.unwrap();
         assert_eq!(*got.borrow(), [(dst, big.clone()), (dst, b"tail".to_vec())]);

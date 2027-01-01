@@ -9,7 +9,6 @@ use rv_config::{Outbound, Profile};
 use rv_plugin_abi::{conn, ev};
 use rv_vless::Address;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use super::instance::{Instance, drive};
 use super::res::{AppConn, AppStream, AppUdp, Res, encode_target};
@@ -58,7 +57,11 @@ impl PluginOutbound {
             ))
         })?;
         if plugin.manifest.kind == Kind::Transport {
-            return Err(Error::Config(format!("{} is a transport, not a protocol", plugin.manifest.name)));
+            return Err(Error::Config(crate::tr!(
+                "«{}» — это транспорт, а не протокол",
+                "“{}” is a transport, not a protocol",
+                plugin.manifest.name
+            )));
         }
         let norm = plugin.manifest.normalize(&plugin.manifest.settings, settings).map_err(Error::Config)?;
         let server = ob.kind.server().map(|(h, p)| (h.to_string(), p));
@@ -120,10 +123,7 @@ impl PluginOutbound {
         protect: Option<rv_net::Protect>,
     ) -> Result<Self, Error> {
         let plugin = super::for_transport(name).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "network {name}: {}",
-                crate::lang::t("нужен плагин этого транспорта", "needs a plugin for this transport")
-            ))
+            Error::Unsupported(format!("{name}: {}", crate::lang::t("нужен плагин этого транспорта", "needs a plugin for this transport")))
         })?;
         let norm = plugin.manifest.normalize(&plugin.manifest.settings, &ob.stream.plugin_settings).map_err(Error::Config)?;
         let stream = plugin.manifest.carries == super::manifest::Carries::Stream;
@@ -264,7 +264,10 @@ impl PluginOutbound {
         match tokio::time::timeout(READY_TIMEOUT, c.wait_ready()).await {
             Ok(Ok(())) => Ok(Box::new(stream)),
             Ok(Err(e)) => Err(Error::Io(io::Error::other(e))),
-            Err(_) => Err(Error::Io(io::Error::new(io::ErrorKind::TimedOut, "plugin did not connect in 20 s"))),
+            Err(_) => Err(Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                crate::lang::t("плагин не подключился за 20 с", "the plugin didn't connect in 20 s"),
+            ))),
         }
     }
 
@@ -284,10 +287,10 @@ impl PluginOutbound {
         }
     }
 
-    pub async fn udp_session(
+    pub(crate) async fn udp_session(
         &self,
         first: (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        rx: &mut crate::UdpIn<'_>,
         reply: &dyn Fn(SocketAddr, &[u8]),
     ) -> Result<(), Error> {
         if self.ctx.plugin.manifest.kind == Kind::Tunnel {

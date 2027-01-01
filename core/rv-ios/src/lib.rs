@@ -129,7 +129,15 @@ fn start(
             }
         }),
     };
-    let tun = |network| rv_tun::Config { fd, mtu: mtu as usize, v4: Some(app::TUN_V4), v6: None, network, stack: rv_tun::Stack::System };
+    let tun = |network| rv_tun::Config {
+        fd,
+        mtu: mtu as usize,
+        v4: Some(app::TUN_V4),
+        v6: None,
+        network,
+        stack: rv_tun::Stack::System,
+        tso: false,
+    };
     Core::start(prepared, generation, 0, tun, platform).map(Box::new)
 }
 
@@ -230,7 +238,7 @@ pub extern "C" fn rv_ping(
 ) -> *mut c_char {
     init_log();
     let opts = rv_core::ping::Opts::for_batch(parallel.max(0) as usize, timeout_ms.max(0) as u64, &s(ping_url));
-    let r = app::ping(&s(config), &s(remarks), &s(tune), mode, opts, None, |name, ms, e| {
+    let r = app::ping(0, &s(config), &s(remarks), &s(tune), mode, opts, None, |name, ms, e| {
         let Some(cb) = cb else { return };
         let n = out(name);
         let e = e.map_or(std::ptr::null_mut(), out);

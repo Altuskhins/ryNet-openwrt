@@ -24,9 +24,10 @@ pub fn stop() {
 }
 
 pub fn start(host: &str) -> Result<String, String> {
-    let ip: Ipv4Addr = host.parse().map_err(|_| "no lan address".to_string())?;
+    let ip: Ipv4Addr =
+        host.parse().map_err(|_| rv_core::lang::t("Нет подключения к локальной сети", "Not connected to a local network").to_string())?;
     if !(ip.is_private() || ip.is_link_local()) {
-        return Err("no lan address".into());
+        return Err(rv_core::lang::t("Нет подключения к локальной сети", "Not connected to a local network").into());
     }
     let id = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
     let mut key = [0u8; 32];
@@ -141,6 +142,60 @@ fn serve(mut s: TcpStream, key: &[u8; 32]) -> Option<Value> {
     }
 }
 
+pub fn send(to: &Value) -> Result<(), String> {
+    let far = || {
+        rv_core::lang::t("Проверьте, что оба устройства в одной локальной сети", "Make sure both devices are on the same local network")
+            .to_string()
+    };
+    let s = |k: &str| to[k].as_str().unwrap_or_default();
+    let ip: Ipv4Addr = s("host").parse().map_err(|_| far())?;
+    let port = to["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
+    let key: Option<[u8; 32]> = URL_SAFE_NO_PAD.decode(s("key")).ok().and_then(|k| k.try_into().ok());
+    let (Some(port), Some(key)) = (port, key) else {
+        return Err(rv_core::lang::t("Код устарел", "The code has expired").into());
+    };
+    if !(ip.is_private() || ip.is_link_local()) {
+        return Err(far());
+    }
+    deliver(&format!("http://{ip}:{port}{PATH}"), &key, &to["payload"]).map_err(|e| if e.is_empty() { far() } else { e })
+}
+
+fn deliver(url: &str, key: &[u8; 32], payload: &Value) -> Result<(), String> {
+    let body = seal(key, &payload.to_string()).ok_or("random")?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(65)))
+        .build()
+        .into();
+    let mut resp = agent.post(url).header("Content-Type", "text/plain").send(&body).map_err(|e| {
+        tracing::info!("pair: {e}");
+        String::new()
+    })?;
+    let code = resp.status().as_u16();
+    if code == 200 {
+        return Ok(());
+    }
+    let mut said = String::new();
+    let _ = resp.body_mut().as_reader().take(2048).read_to_string(&mut said);
+    Err(match (code, said.trim()) {
+        (400, _) => rv_core::lang::t("Код устарел", "The code has expired").into(),
+        (_, said) if !said.is_empty() && said.chars().count() < 300 => said.into(),
+        _ => format!("HTTP {code}"),
+    })
+}
+
+fn seal(key: &[u8; 32], text: &str) -> Option<String> {
+    let mut nonce = [0u8; 12];
+    SystemRandom::new().fill(&mut nonce).ok()?;
+    let k = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).ok()?);
+    let mut data = text.as_bytes().to_vec();
+    k.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data).ok()?;
+    Some(URL_SAFE_NO_PAD.encode([nonce.to_vec(), data].concat()))
+}
+
 fn open(key: &[u8; 32], body: &[u8]) -> Option<Vec<u8>> {
     let mut raw = URL_SAFE_NO_PAD.decode(body.trim_ascii()).ok()?;
     if raw.len() < 12 + 16 {
@@ -173,14 +228,6 @@ fn payload(plain: &[u8]) -> Option<Value> {
 mod tests {
     use super::*;
 
-    fn seal(key: &[u8; 32], text: &str) -> String {
-        let nonce = [7u8; 12];
-        let k = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).unwrap());
-        let mut data = text.as_bytes().to_vec();
-        k.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data).unwrap();
-        URL_SAFE_NO_PAD.encode([nonce.to_vec(), data].concat())
-    }
-
     fn talk(key: &[u8; 32], request: String) -> (String, Option<Value>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
@@ -202,12 +249,33 @@ mod tests {
     #[test]
     fn phone_payload_is_accepted_only_with_the_key_from_the_code() {
         let key = [3u8; 32];
-        let body = seal(&key, r#"{"v":1,"subs":["https://a.example/s","ftp://no"],"hwid":"abc"}"#);
+        let body = seal(&key, r#"{"v":1,"subs":["https://a.example/s","ftp://no"],"hwid":"abc"}"#).unwrap();
         let (answer, got) = talk(&key, post(&body));
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         assert_eq!(got.unwrap(), json!({"ev":"paired","subs":["https://a.example/s"],"servers":null,"hwid":"abc"}));
         let (answer, got) = talk(&[4u8; 32], post(&body));
         assert!(answer.starts_with("HTTP/1.1 400") && got.is_none());
+    }
+
+    #[test]
+    fn a_sent_payload_reaches_the_other_device() {
+        let key = [5u8; 32];
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}{PATH}", l.local_addr().unwrap());
+        let payload = json!({"v": 1, "subs": ["https://a.example/s"], "servers": "vless://x"});
+        let there = std::thread::spawn(move || (serve(l.accept().unwrap().0, &key), serve(l.accept().unwrap().0, &[6u8; 32])));
+        assert_eq!(deliver(&url, &key, &payload), Ok(()));
+        assert!(deliver(&url, &key, &payload).is_err());
+        let (got, refused) = there.join().unwrap();
+        assert_eq!(got.unwrap()["servers"], "vless://x");
+        assert!(refused.is_none());
+    }
+
+    #[test]
+    fn sending_leaves_the_local_network_alone() {
+        let key = URL_SAFE_NO_PAD.encode([1u8; 32]);
+        assert!(send(&json!({"host": "8.8.8.8", "port": 80, "key": key, "payload": {}})).is_err());
+        assert!(send(&json!({"host": "192.168.0.2", "port": 80, "key": "short", "payload": {}})).is_err());
     }
 
     #[test]

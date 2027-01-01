@@ -274,7 +274,7 @@ mod tests {
             "vless://9205c503-358f-4d8d-a081-20c98eddf64a@h.example:443?encryption=none&type=xhttp&path=%2Fx&mode=auto&security=reality&sni=a.example&fp=chrome&pbk=D-nWk6c566_IKoExMW7koFwczBHF4nIaRGQo93HDNRE&sid=#x",
             "trojan://pa%24s@t.example:443?type=tcp&security=tls&sni=t.example#t",
             "hysteria2://auth@hy.example:443?sni=hy.example&obfs=salamander&obfs-password=pw#h",
-            "vless://9205c503-358f-4d8d-a081-20c98eddf64a@31.76.60.110:443?encryption=none&type=grpc&serviceName=g&security=tls&sni=lk.x5.ru&fp=chrome&pcs=1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988&vcn=lk.x5.ru#pinned",
+            "vless://9205c503-358f-4d8d-a081-20c98eddf64a@203.0.113.110:443?encryption=none&type=grpc&serviceName=g&security=tls&sni=h.example&fp=chrome&pcs=1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988&vcn=lk.x5.ru#pinned",
             "hysteria2://auth@hy.example:443?sni=hy.example&pinSHA256=1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988#hp",
         ] {
             assert_eq!(roundtrip(l), l, "{l}");

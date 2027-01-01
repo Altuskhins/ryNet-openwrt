@@ -143,13 +143,14 @@ fn filter_tls_long_server_hello() {
 
 #[kani::proof]
 #[kani::unwind(26)]
-fn complete_record_any_input() {
+fn record_end_any_input() {
     let buf: [u8; 24] = kani::any();
     let b = any_slice(&buf);
-    if is_complete_record(b) && !b.is_empty() {
-        assert!(b.len() >= 6);
-        assert!(b[..3] == TLS_APPLICATION_DATA_START);
-        let len = u16::from_be_bytes([b[3], b[4]]) as usize;
-        assert!(len >= 1 && 5 + len <= b.len());
-    }
+    let skip: usize = kani::any();
+    kani::assume(skip <= 0xffff + 5);
+    let (end, left, kind) = last_record_end(b, skip, kani::any());
+    assert!(end <= b.len());
+    assert!(left <= 0xffff + 5);
+    assert!(end == 0 || end >= skip);
+    assert!(left == 0 || end == 0 || kind != 0);
 }

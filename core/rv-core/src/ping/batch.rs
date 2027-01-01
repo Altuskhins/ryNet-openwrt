@@ -42,9 +42,9 @@ mod tests {
 
     #[test]
     fn indexed_batch_matches_first_profile_and_member_lookup() {
-        let mut all = rv_config::parse_subscription_dial(
-            "vless://9205c503-358f-4d8d-a081-20c98eddf64a@127.0.0.1:1?type=tcp&security=none#one",
-        ).unwrap();
+        let mut all =
+            rv_config::parse_subscription_dial("vless://9205c503-358f-4d8d-a081-20c98eddf64a@127.0.0.1:1?type=tcp&security=none#one")
+                .unwrap();
         let tag = all[0].outbounds[0].tag.clone();
         let member = format!("one{MEMBER_SEP}{tag}");
         let mut duplicate = all[0].clone();

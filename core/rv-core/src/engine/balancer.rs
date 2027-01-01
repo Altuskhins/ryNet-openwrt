@@ -30,7 +30,7 @@ impl Engine {
     async fn probe_candidates(&self) {
         let epoch = self.network_epoch.get();
         let mut probed = std::collections::HashSet::new();
-        for (tag, list) in &self.candidates {
+        for (tag, list) in self.candidates.iter().filter(|(tag, _)| self.probed.contains(*tag)) {
             let start = Instant::now();
             if !matches!(self.strategies.get(tag), Some(crate::balance::Strategy::LeastPing)) {
                 let mut probes: Vec<_> = list
@@ -67,7 +67,7 @@ impl Engine {
                 if self.strategies.get(tag).is_some_and(crate::balance::Strategy::measured) {
                     self.refresh_balance(tag);
                 }
-                self.udp_routes.borrow_mut().clear();
+                self.udp_recheck();
                 continue;
             }
             let probes = list.iter().map(|(t, p)| {
@@ -91,6 +91,10 @@ impl Engine {
         }
     }
 
+    pub(super) fn dead(&self, tag: &str) -> bool {
+        self.health.borrow().get(tag).is_some_and(|h| h.fresh() && !h.alive)
+    }
+
     fn usable<'a, T>(&self, tag: &str, all: &'a [(String, T)], dead: impl Fn(&str) -> bool) -> Option<Vec<&'a (String, T)>> {
         let mut list: Vec<_> = all.iter().filter(|(t, _)| !dead(t)).collect();
         if list.is_empty() {
@@ -102,7 +106,7 @@ impl Engine {
         (!list.is_empty()).then_some(list)
     }
 
-    pub(super) fn balance_choice(&self, tag: &str) -> Option<(String, Out)> {
+    pub(super) fn balance_choice(&self, tag: &str, ctx: &RouteCtx<'_>) -> Option<(String, Out)> {
         if !self.balancer_used.replace(true) {
             self.balancer_wake.notify_one();
         }
@@ -114,13 +118,23 @@ impl Engine {
         let h = self.health.borrow();
         let dead = |t: &str| h.get(t).is_some_and(|h| h.fresh() && !h.alive);
         if measured && choices.get(tag).is_none_or(Vec::is_empty) {
+            let judged = |t: &String| h.get(t).is_some_and(crate::balance::Health::fresh);
+            if self.fallbacks.contains_key(tag) && self.candidates.get(tag)?.iter().all(|(t, _)| judged(t)) {
+                return None;
+            }
             let list = self.usable(tag, self.candidates.get(tag)?, dead)?;
-            let pick = if matches!(self.strategies.get(tag), Some(crate::balance::Strategy::Fallback)) { 0 } else { crate::balance::random(list.len()) };
+            let pick = if matches!(self.strategies.get(tag), Some(crate::balance::Strategy::Fallback)) {
+                0
+            } else {
+                crate::balance::random(list.len())
+            };
             let (t, p) = list[pick];
             return Some((t.clone(), Out::Proxy(p.clone())));
         }
         let list = self.usable(tag, choices.get(tag)?, dead)?;
-        let index = if matches!(self.strategies.get(tag), Some(crate::balance::Strategy::RoundRobin)) {
+        let index = if let Some(crate::balance::Strategy::Managed { sticky }) = self.strategies.get(tag) {
+            if *sticky { gateway::sticky_index(ctx, list.len()) } else { 0 }
+        } else if matches!(self.strategies.get(tag), Some(crate::balance::Strategy::RoundRobin)) {
             let mut rr = self.round_robin.borrow_mut();
             let i = rr.entry(tag.to_string()).or_default();
             let n = *i % list.len();
@@ -148,6 +162,7 @@ impl Engine {
             return;
         }
         let Some((tag, _)) = self.outs.iter().find(|(_, out)| matches!(out, Out::Proxy(p) if Rc::ptr_eq(p, proxy))) else { return };
+        self.gateway_dialed(tag, rtt.is_some());
         self.health.borrow_mut().entry(tag.clone()).or_default().transport(rtt);
         for (b, list) in &self.candidates {
             if list.iter().any(|(t, _)| t == tag) && self.strategies.get(b).is_some_and(crate::balance::Strategy::measured) {
@@ -165,8 +180,8 @@ impl Engine {
         err: Error,
         pending: Option<&std::cell::Cell<Option<Rc<Proxy>>>>,
     ) -> Result<crate::BoxStream, Error> {
-        let Some(list) = self.candidates.get(tag) else { return Err(err) };
-        for (t, p) in list {
+        let measured = self.strategies.get(tag).is_some_and(crate::balance::Strategy::measured);
+        for (t, p) in &self.failover_order(tag) {
             if Rc::ptr_eq(p, failed) {
                 continue;
             }
@@ -183,7 +198,9 @@ impl Engine {
             if let Ok(s) = r {
                 if current.is_none() {
                     tracing::info!("balancer {tag}: {t} (previous failed: {err})");
-                    self.balancers.borrow_mut().insert(tag.to_string(), Out::Proxy(p.clone()));
+                    if measured {
+                        self.balancers.borrow_mut().insert(tag.to_string(), Out::Proxy(p.clone()));
+                    }
                     self.udp_routes.borrow_mut().clear();
                 }
                 return Ok(s);
@@ -196,6 +213,6 @@ impl Engine {
     }
 
     pub fn has_balancers(&self) -> bool {
-        self.candidates.values().any(|l| !l.is_empty())
+        !self.probed.is_empty()
     }
 }

@@ -42,10 +42,7 @@ pub fn server(data: &[u8]) {
         fed += m.data.len();
         if let Some(out) = d.feed(&m) {
             assert!(out.len() <= fed);
-            if m.frags > 1 {
-                fed = 0;
-            }
         }
-        assert!(d.got <= d.frags.len());
+        assert!(d.partial.len() <= PARTIAL_MAX && d.partial.iter().all(|p| p.got < p.frags.len()));
     }
 }

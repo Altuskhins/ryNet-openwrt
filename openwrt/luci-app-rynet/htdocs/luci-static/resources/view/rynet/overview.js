@@ -193,10 +193,16 @@ return view.extend({
 				: (srvLabelShort ? ('Выбран сервер: ' + srvLabelShort) : 'Выберите сервер во вкладке «Подписки и серверы»');
 
 			statTraffic.textContent = '↓ ' + api.fmtBytes(st.down_bytes) + '  ↑ ' + api.fmtBytes(st.up_bytes);
-			statSpeed.textContent = '↓ ' + api.fmtSpeed(st.down_bps) + ' · ↑ ' + api.fmtSpeed(st.up_bps);
+			var vpnTot = (st.vpn_down_bytes || 0) + (st.vpn_up_bytes || 0);
+			var dirTot = (st.direct_down_bytes || 0) + (st.direct_up_bytes || 0);
+			var splitTraffic = (vpnTot > 0 || dirTot > 0)
+				? (' · VPN: ' + api.fmtBytes(vpnTot) + ' / Прямо: ' + api.fmtBytes(dirTot))
+				: '';
+			statSpeed.textContent = '↓ ' + api.fmtSpeed(st.down_bps) + ' · ↑ ' + api.fmtSpeed(st.up_bps) + splitTraffic;
 
 			statFlows.textContent = (st.tcp_active || 0) + ' TCP / ' + (st.udp_active || 0) + ' UDP';
-			statFlowsSub.textContent = 'Всего TCP: ' + (st.tcp_total || 0) + ' · OK: ' + (st.proxy_ok || 0) + ' / Ошибок: ' + (st.proxy_fail || 0);
+			var udpDrop = (st.udp_dropped_rx || 0) + (st.udp_dropped_tx || 0);
+			statFlowsSub.textContent = 'Всего TCP: ' + (st.tcp_total || 0) + ' · OK: ' + (st.proxy_ok || 0) + ' / Ошибок: ' + (st.proxy_fail || 0) + (udpDrop > 0 ? (' · Потери UDP: ' + udpDrop) : '');
 
 			if (st.auto_mode) {
 				statSrv.textContent = st.resolved_server

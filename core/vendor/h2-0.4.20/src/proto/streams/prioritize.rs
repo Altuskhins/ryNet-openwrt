@@ -693,6 +693,10 @@ impl Prioritize {
         }
     }
 
+    pub fn has_pending_open(&self) -> bool {
+        !self.pending_open.is_empty()
+    }
+
     pub fn clear_pending_open(&mut self, store: &mut Store, counts: &mut Counts) {
         while let Some(stream) = self.pending_open.pop(store) {
             let is_pending_reset = stream.is_pending_reset_expiration();

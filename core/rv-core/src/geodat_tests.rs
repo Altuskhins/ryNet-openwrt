@@ -217,8 +217,10 @@ fn counts_and_names_see_own_lists() {
     let d = Dir::new("counts");
     d.put(A, &sites()).unwrap();
     std::fs::write(d.0.join("geosite-chatgpt.list"), "one.example\n# note\n").unwrap();
-    let items = json!([{ "kind": "geosite", "name": "ChatGPT", "user": true }, { "kind": "geosite", "name": "chatgpt" }, { "kind": "geoip", "name": "ru" }]);
-    assert_eq!(call(&d.0, "counts", &json!({ "geo": [A], "items": items })), Ok(json!([4, 1, -1])));
+    let items = json!([{ "kind": "geosite", "name": "ChatGPT", "user": true }, { "kind": "geosite", "name": "chatgpt" }, { "kind": "geoip", "name": "ru" }, { "kind": "geoip", "name": "private" }]);
+    assert_eq!(call(&d.0, "counts", &json!({ "geo": [A], "items": items })), Ok(json!([4, 1, -1, 18])));
+    let lan = json!({ "kind": "ip", "values": ["192.168.1.0/24", "8.8.8.8"], "sources": [{ "k": "geoip", "v": "private" }] });
+    assert_eq!(call(&d.0, "cover", &lan), Ok(json!([0, -1])));
     let req = json!({ "kind": "domain", "values": ["api.openai.com", "one.example"], "geo": [A],
         "sources": [{ "k": "geosite", "v": "chatgpt", "user": true }, { "k": "geosite", "v": "chatgpt" }] });
     assert_eq!(call(&d.0, "cover", &req), Ok(json!([0, 1])));
@@ -258,4 +260,28 @@ fn names_come_from_the_link() {
     assert_eq!(s["url"], "https://github.com/a/b/raw/main/geosite.dat");
     assert!(is_tag(s["id"].as_str().unwrap(), b"s"));
     assert!(is_source("geosite-s12345678-x") && !is_source("geosite-d12345678-x") && !is_source("geosite-s1234-x"));
+}
+
+#[test]
+fn linked_rule_lists_match_names_and_networks() {
+    let d = Dir::new("links");
+    let (mixed, nets) = ("https://lists.test/mixed.txt", "https://lists.test/nets.txt");
+    let save = |url: &str, text: &str| std::fs::write(d.0.join(format!("{}.list", rv_rules::mihomo::rule_set_key(url))), text).unwrap();
+    save(mixed, "telegram.org\n91.108.4.0/22\n");
+    save(nets, "198.51.100.0/24\n");
+    let user_rules = format!("RULE-SET,{mixed},PROXY\nRULE-SET,{nets},REJECT,ipcidr\nRULE-SET,https://lists.test/lost.txt,REJECT");
+    let mut opts = Options { user_rules, ..Default::default() };
+    let geo = apply(&mut opts, &json!([]), &d.0);
+    let to = rv_rules::mihomo::Targets { direct: "direct".into(), reject: "block".into(), proxy: "proxy".into(), known: Vec::new() };
+    let rules = json!({ "rules": rv_rules::mihomo::translate(&opts.user_rules, &to).rules });
+    let router = rv_rules::Router::new(&rules, &geo).unwrap();
+    let went = |name: Option<&str>, ip: Option<&str>| {
+        router.route(&rv_rules::RouteCtx::new(name, ip.map(|x| x.parse().unwrap()), 443, rv_rules::Network::Tcp))
+    };
+    let out = |t: &str| rv_rules::Decision::Outbound(t.into());
+    assert_eq!(went(Some("web.telegram.org"), None), out("proxy"));
+    assert_eq!(went(None, Some("91.108.5.1")), out("proxy"));
+    assert_eq!(went(None, Some("198.51.100.7")), out("block"));
+    assert_eq!(went(Some("example.com"), None), rv_rules::Decision::Default);
+    assert_eq!(went(None, Some("203.0.113.1")), rv_rules::Decision::Default);
 }

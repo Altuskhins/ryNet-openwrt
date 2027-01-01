@@ -5,14 +5,20 @@ pub mod fetch;
 pub mod logfile;
 #[cfg(target_os = "linux")]
 pub mod netlink;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub mod netpath;
 #[cfg(target_os = "linux")]
+pub mod netwatch;
+#[cfg(target_os = "macos")]
+#[path = "netwatch_macos.rs"]
 pub mod netwatch;
 #[cfg(windows)]
 #[path = "netwatch_windows.rs"]
 pub mod netwatch;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod owner;
+#[cfg(target_os = "macos")]
+#[path = "owner_macos.rs"]
 pub mod owner;
 #[cfg(windows)]
 #[path = "owner_windows.rs"]
@@ -35,6 +41,7 @@ pub mod tun;
 pub mod tun;
 #[cfg(any(windows, test))]
 pub mod tun_setup;
+pub mod usage;
 
 use std::sync::OnceLock;
 

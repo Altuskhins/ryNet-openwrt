@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,13 +39,16 @@ const GUID: u128 = 0x6d3c_f723_5e4d_4f5f_b44d_fb1f_5669_dc87;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FIREWALL_RULE: &str = "ryNet core";
 const IPV6_BLOCK: &str = "ryNet IPv4 only";
-static IPV4_ONLY: AtomicBool = AtomicBool::new(false);
 static IPV6_BLOCKED: Mutex<Option<FilterSession>> = Mutex::new(None);
 static DNS_GUARD: Mutex<Option<FilterSession>> = Mutex::new(None);
 
 #[path = "dns_windows.rs"]
 mod dns_guard;
 use dns_guard::FilterSession;
+
+#[path = "wall_windows.rs"]
+mod wall;
+static WALL: Mutex<Option<Vec<Net>>> = Mutex::new(None);
 
 #[path = "nrpt_windows.rs"]
 mod nrpt;
@@ -56,7 +59,22 @@ static PHYS_V4: AtomicU32 = AtomicU32::new(0);
 static PHYS_V6: AtomicU32 = AtomicU32::new(0);
 static OURS: AtomicU32 = AtomicU32::new(0);
 static CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
-static DIRECT: Mutex<Vec<(IpAddr, u8)>> = Mutex::new(Vec::new());
+type Net = (IpAddr, u8);
+
+#[derive(Default)]
+struct Direct {
+    rules: Vec<Net>,
+    detours: Vec<Net>,
+}
+
+impl Direct {
+    fn sync(&self) -> Vec<Net> {
+        sync_direct(&[&self.rules[..], &self.detours].concat())
+    }
+}
+
+static DIRECT: Mutex<Direct> = Mutex::new(Direct { rules: Vec::new(), detours: Vec::new() });
+const DETOURS_MAX: usize = 64;
 const DIRECT_METRIC: u32 = 7590;
 
 struct Up {
@@ -349,20 +367,54 @@ fn another_core() -> bool {
 }
 
 fn busy_elsewhere() -> bool {
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).is_none() && another_core() && tunnel_up()
+    if STATE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return false;
+    }
+    let others = cores();
+    !others.is_empty() && (tunnel_up() || wall::owner().is_some_and(|pid| others.contains(&pid)))
+}
+
+fn busy() -> String {
+    rv_core::lang::t(
+        "ryNet уже подключён в другом сеансе Windows или в терминале: сначала отключите его там",
+        "ryNet is already connected in another Windows session or in a terminal: disconnect it there first",
+    )
+    .into()
+}
+
+fn raise(direct: &[Net]) -> io::Result<()> {
+    let mut up = WALL.lock().unwrap_or_else(|e| e.into_inner());
+    if up.as_deref() != Some(direct) {
+        wall::raise(direct)?;
+        *up = Some(direct.to_vec());
+    }
+    Ok(())
+}
+
+pub fn lift() -> bool {
+    let mine = WALL.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+    if !mine && !(elevated() && wall::owner().is_some_and(|pid| !cores().contains(&pid))) {
+        return true;
+    }
+    if let Err(e) = wall::lower() {
+        tracing::error!("kill switch: {e}");
+        return false;
+    }
+    nrpt::reload(false);
+    true
 }
 
 #[allow(dead_code)]
 pub fn leftover() -> Option<bool> {
-    (!tunnel_up() && nrpt::present()).then_some(true)
+    if elevated() && wall::owner().is_some_and(|pid| pid != std::process::id() && !cores().contains(&pid)) {
+        return Some(true);
+    }
+    (!tunnel_up() && nrpt::present()).then_some(false)
 }
 
 #[allow(dead_code)]
 pub fn clear_leftover() -> bool {
-    if leftover().is_none() {
-        return false;
-    }
-    nrpt_remove()
+    leftover().is_some() && lift() & nrpt_remove()
 }
 
 fn oem_text(b: &[u8]) -> String {
@@ -483,8 +535,8 @@ fn refresh_physical(force: bool) {
     PHYS_V4.store(default_route(AF_INET).map_or(0, |r| r.0), Ordering::Relaxed);
     PHYS_V6.store(default_route(AF_INET6).map_or(0, |r| r.0), Ordering::Relaxed);
     let want = DIRECT.lock().unwrap_or_else(|e| e.into_inner());
-    if !want.is_empty() && OURS.load(Ordering::Relaxed) != 0 {
-        sync_direct(&want);
+    if !(want.rules.is_empty() && want.detours.is_empty()) && OURS.load(Ordering::Relaxed) != 0 {
+        want.sync();
     }
 }
 
@@ -564,14 +616,28 @@ fn add_route(net: (IpAddr, u8), index: u32, hop: IpAddr, metric: u32) -> io::Res
 }
 
 fn route_dns(index: u32, hop: Ipv4Addr, dns: &[IpAddr]) {
+    static ROUTED: Mutex<(u32, Vec<IpAddr>)> = Mutex::new((0, Vec::new()));
+    let mut routed = ROUTED.lock().unwrap_or_else(|e| e.into_inner());
+    if routed.0 != index {
+        *routed = (index, Vec::new());
+    }
     for &ns in dns.iter().filter(|ip| ip.is_ipv4()) {
-        if let Err(e) = add_route((ns, 32), index, hop.into(), 0) {
-            tracing::debug!("tun dns: {e}");
+        match add_route((ns, 32), index, hop.into(), 0) {
+            Ok(()) if !routed.1.contains(&ns) => routed.1.push(ns),
+            Ok(()) => {}
+            Err(e) => tracing::debug!("tun dns: {e}"),
         }
     }
+    routed.1.retain(|ns| {
+        dns.contains(ns) || {
+            let e = unsafe { DeleteIpForwardEntry2(&route_row((*ns, 32), index, hop.into(), 0)) };
+            tracing::debug!("tun dns: {ns} is gone from the network, route removed ({e})");
+            false
+        }
+    });
 }
 
-fn sync_direct(want: &[(IpAddr, u8)]) {
+fn sync_direct(want: &[(IpAddr, u8)]) -> Vec<(IpAddr, u8)> {
     let ours = OURS.load(Ordering::Relaxed);
     let rows = routes(AF_UNSPEC);
     let mut kept = Vec::new();
@@ -586,20 +652,54 @@ fn sync_direct(want: &[(IpAddr, u8)]) {
             tracing::warn!("tun direct: delete route {}/{}: error {e}", net.0, net.1);
         }
     }
-    for &net in want.iter().filter(|n| !kept.contains(n)) {
+    for &net in want {
+        if kept.contains(&net) {
+            continue;
+        }
         let Some((index, hop)) = direct_way(net, &rows, ours) else { continue };
         match add_route(net, index, hop, DIRECT_METRIC) {
-            Ok(()) => tracing::info!("tun direct {}/{} via {hop} (if {index})", net.0, net.1),
+            Ok(()) => {
+                tracing::info!("tun direct {}/{} via {hop} (if {index})", net.0, net.1);
+                kept.push(net);
+            }
             Err(e) => tracing::warn!("tun direct: {e}"),
         }
     }
+    kept
 }
 
-pub fn direct(nets: &[(IpAddr, u8)]) {
+pub fn detour(ip: IpAddr) -> bool {
+    let net = (ip, if ip.is_ipv4() { 32 } else { 128 });
     let mut want = DIRECT.lock().unwrap_or_else(|e| e.into_inner());
-    *want = nets.to_vec();
+    if want.rules.contains(&net) || want.detours.contains(&net) {
+        return true;
+    }
+    if OURS.load(Ordering::Relaxed) == 0 || want.detours.len() >= DETOURS_MAX {
+        return false;
+    }
+    want.detours.push(net);
+    let done = want.sync().contains(&net);
+    if done {
+        tracing::info!(target: "rv::core", "connections to the server came back into the tunnel, {ip} now has its own direct route");
+    } else {
+        want.detours.pop();
+    }
+    done
+}
+
+pub fn direct(nets: &[(IpAddr, u8)], keep_flows: bool) {
+    let mut want = DIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    want.rules = nets.to_vec();
+    if !keep_flows {
+        want.detours.clear();
+    }
     if OURS.load(Ordering::Relaxed) != 0 {
-        sync_direct(&want);
+        want.sync();
+    }
+    drop(want);
+    let walled = WALL.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if walled && let Err(e) = raise(nets) {
+        tracing::warn!("kill switch: {e}");
     }
 }
 
@@ -729,7 +829,7 @@ fn release_ipv6_block() {
 fn block_ipv6() -> io::Result<()> {
     let mut held = IPV6_BLOCKED.lock().unwrap_or_else(|e| e.into_inner());
     if held.is_none() {
-        let session = FilterSession::open()?;
+        let session = FilterSession::open(true)?;
         session.block(IPV6_BLOCK, FWPM_LAYER_OUTBOUND_IPPACKET_V6, &mut [])?;
         *held = Some(session);
     }
@@ -737,9 +837,7 @@ fn block_ipv6() -> io::Result<()> {
 }
 
 fn guard_dns(luid: u64) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let exe: Vec<u16> = std::env::current_exe()?.as_os_str().encode_wide().chain(Some(0)).collect();
-    let guard = dns_guard::install(&exe, luid)?;
+    let guard = dns_guard::install(luid)?;
     *DNS_GUARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
     Ok(())
 }
@@ -1032,24 +1130,24 @@ fn create_adapter(w: &wintun::Wintun) -> Result<(Arc<wintun::Adapter>, Arc<wintu
     let (kind, why) = last;
     let hint = match kind {
         AdapterError::Exists => rv_core::lang::t(
-            "адаптер ryNet уже существует и не удаляется: перезапустите приложение или удалите его в диспетчере устройств",
-            "the ryNet adapter already exists and can't be removed: restart the app or delete it in Device Manager",
+            "Адаптер ryNet уже существует и не удаляется: перезапустите приложение или удалите его в диспетчере устройств",
+            "The ryNet adapter already exists and can't be removed: restart the app or delete it in Device Manager",
         ),
         AdapterError::QueryTimeout => rv_core::lang::t(
-            "драйвер не ответил вовремя: подождите минуту и повторите, при повторе перезагрузите компьютер",
-            "the driver did not respond in time: wait a minute and retry, reboot if it repeats",
+            "Сетевой адаптер ryNet не ответил вовремя: повторите попытку, если не поможет — перезагрузите компьютер",
+            "The ryNet network adapter didn't respond in time: try again, reboot if that doesn't help",
         ),
         AdapterError::Setup => rv_core::lang::t(
-            "система не смогла установить адаптер: проверьте, что антивирус не блокирует wintun.dll, и перезагрузите компьютер",
+            "Система не смогла установить адаптер: проверьте, что антивирус не блокирует wintun.dll, и перезагрузите компьютер",
             "Windows could not set the adapter up: check that an antivirus isn't blocking wintun.dll, and reboot",
         ),
         AdapterError::Session => rv_core::lang::t(
-            "адаптер создан, но не открывается: подождите минуту и повторите, при повторе перезагрузите компьютер",
-            "the adapter was created but does not open: wait a minute and retry, reboot if it repeats",
+            "Сетевой адаптер ryNet не запустился: повторите попытку, если не поможет — перезагрузите компьютер",
+            "The ryNet network adapter didn't start: try again, reboot if that doesn't help",
         ),
-        AdapterError::Other => rv_core::lang::t("не удалось создать адаптер", "couldn't create the adapter"),
+        AdapterError::Other => rv_core::lang::t("Не удалось создать адаптер", "Couldn't create the adapter"),
     };
-    Err(format!("Wintun: {hint} ({why})"))
+    Err(format!("{hint} ({why})"))
 }
 
 fn online(ipv4_only: bool) -> bool {
@@ -1057,34 +1155,37 @@ fn online(ipv4_only: bool) -> bool {
     PHYS_V4.load(Ordering::Relaxed) != 0 || (!ipv4_only && PHYS_V6.load(Ordering::Relaxed) != 0)
 }
 
-fn bring_up(mtu: usize, block: bool, ipv4_only: bool) -> Result<Tunnel, String> {
+fn bring_up(mtu: usize, kill_switch: bool, ipv4_only: bool) -> Result<Tunnel, String> {
     if !elevated() {
         return Err(rv_core::lang::t(
             "Нет прав на режим «Весь трафик»: разрешите его в настройках",
-            "No permission for \"All traffic\" mode: allow it in settings",
+            "No permission for “All traffic” mode: allow it in settings",
         )
         .into());
     }
     let w = wintun()?;
     let changes = Changes::watch();
     if !changes.until(Duration::from_secs(3), || !busy_elsewhere()) {
-        return Err(rv_core::lang::t(
-            "ryNet уже подключён в другом сеансе Windows или в терминале: сначала отключите его там",
-            "ryNet is already connected in another Windows session or in a terminal: disconnect it there first",
-        )
-        .into());
+        return Err(busy());
+    }
+    if kill_switch {
+        raise(&[]).map_err(|e| format!("kill switch: {e}"))?;
+    } else {
+        lift();
     }
     reset();
     if ipv4_only {
         block_ipv6().map_err(|e| format!("IPv6 block: {e}"))?;
     }
-    if !changes.until(Duration::from_secs(5), || online(ipv4_only) || block) {
+    if !changes.until(Duration::from_secs(5), || online(ipv4_only)) {
         return Err(rv_core::lang::t("Нет подключения к сети", "No network connection").into());
     }
     let dns = system_dns();
     let firewall = (!crate::service::served()).then(|| std::thread::spawn(firewall));
     let (adapter, session) = open_adapter(w)?;
-    let index = adapter.get_adapter_index().map_err(|e| format!("Wintun: {e}"))?;
+    let index = adapter
+        .get_adapter_index()
+        .map_err(|e| format!("{}: {e}", rv_core::lang::t("Не удалось создать адаптер", "Couldn't create the adapter")))?;
     OURS.store(index, Ordering::Relaxed);
     let taken: Vec<_> = addresses(AF_INET)
         .iter()
@@ -1105,13 +1206,7 @@ fn bring_up(mtu: usize, block: bool, ipv4_only: bool) -> Result<Tunnel, String> 
             await_interface(&changes, AF_INET6, index, Duration::from_millis(if ipv6_off() { 500 } else { 8_000 }))
                 .inspect_err(|e| tracing::warn!("tun: IPv6 is off in Windows, IPv4 only: {e}"))
         };
-        let v6 = match crate::tun_setup::ipv6(ipv4_only, block_ipv6, ready, || setup_ipv6(index, mtu)) {
-            Err(e) if block && !ipv4_only => {
-                tracing::warn!("kill switch: {e}");
-                false
-            }
-            r => r?,
-        };
+        let v6 = crate::tun_setup::ipv6(ipv4_only, block_ipv6, ready, || setup_ipv6(index, mtu))?;
         if let Err(e) = set_dns(index, gw) {
             tracing::warn!("tun dns: {e}");
         }
@@ -1128,7 +1223,7 @@ fn bring_up(mtu: usize, block: bool, ipv4_only: bool) -> Result<Tunnel, String> 
         let mut last = None;
         let bound = changes.until(Duration::from_secs(8), || {
             last = std::net::TcpListener::bind((v4.0, 0))
-                .and_then(|_| if block || !v6 { Ok(()) } else { std::net::TcpListener::bind((V6.0, 0)).map(drop) })
+                .and_then(|_| if !v6 { Ok(()) } else { std::net::TcpListener::bind((V6.0, 0)).map(drop) })
                 .err();
             last.is_none()
         });
@@ -1147,14 +1242,13 @@ fn bring_up(mtu: usize, block: bool, ipv4_only: bool) -> Result<Tunnel, String> 
     if v6 {
         release_ipv6_block();
     }
-    if !block {
-        let mut rule = NRPT.lock().unwrap_or_else(|e| e.into_inner());
-        *rule = Some(v4.1);
-        match nrpt::add(v4.1) {
-            Ok(()) => tracing::info!("dns rule: all names go to {gw}"),
-            Err(e) => tracing::warn!("dns rule: {e}"),
-        }
+    let mut rule = NRPT.lock().unwrap_or_else(|e| e.into_inner());
+    *rule = Some(v4.1);
+    match nrpt::add(v4.1) {
+        Ok(()) => tracing::info!("dns rule: all names go to {gw}"),
+        Err(e) => tracing::warn!("dns rule: {e}"),
     }
+    drop(rule);
     tracing::info!(
         "tun {NAME} up (if {index}), {}, mtu {mtu}, dns {dns:?}, phys v4 {} v6 {}",
         v4.0,
@@ -1170,9 +1264,8 @@ pub async fn config(
     ipv4_only: bool,
     network: tokio::sync::watch::Receiver<u64>,
 ) -> Result<rv_tun::Config, String> {
-    IPV4_ONLY.store(ipv4_only, Ordering::Relaxed);
     let Tunnel { session, v4, v6 } =
-        match tokio::task::spawn_blocking(move || bring_up(mtu, false, ipv4_only)).await.map_err(|e| e.to_string()).and_then(|r| r) {
+        match tokio::task::spawn_blocking(move || bring_up(mtu, kill_switch, ipv4_only)).await.map_err(|e| e.to_string()).and_then(|r| r) {
             Ok(tunnel) => tunnel,
             Err(error) => {
                 reset();
@@ -1231,17 +1324,21 @@ pub async fn config(
         v6: v6.then_some(V6),
         network,
         stack: rv_tun::Stack::System,
+        tso: false,
     })
 }
 
 pub fn block() -> Result<(), String> {
-    let session = bring_up(1500, true, IPV4_ONLY.load(Ordering::Relaxed))?.session;
-    let s = session.clone();
-    let reader = std::thread::Builder::new()
-        .name("wintun-block".into())
-        .spawn(move || while s.receive_blocking().is_ok() {})
-        .map_err(|e| e.to_string())?;
-    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Up { session, reader: Some(reader), stop: Default::default() });
+    if busy_elsewhere() {
+        return Err(busy());
+    }
+    if let Err(e) = raise(&[]) {
+        if WALL.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return Err(e.to_string());
+        }
+        tracing::warn!("kill switch: {e}");
+    }
+    reset();
     Ok(())
 }
 
@@ -1249,6 +1346,7 @@ pub fn down() {
     reset();
     release_dns_guard();
     release_ipv6_block();
+    lift();
 }
 
 fn reset() {
@@ -1258,8 +1356,8 @@ fn reset() {
     nrpt_remove();
     capture(&[]);
     let mut want = DIRECT.lock().unwrap_or_else(|e| e.into_inner());
-    want.clear();
-    sync_direct(&want);
+    *want = Direct::default();
+    want.sync();
     drop(want);
     let up = STATE.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(mut up) = up {

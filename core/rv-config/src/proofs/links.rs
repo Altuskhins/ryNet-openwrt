@@ -8,10 +8,10 @@ fn utf8<const M: usize>(buf: &[u8; M]) -> &str {
 
 #[kani::proof]
 #[kani::unwind(6)]
-fn decode_body_any() {
+fn plain_text_any() {
     let buf: [u8; 4] = kani::any();
     let s = utf8(&buf);
-    let out = decode_body(s);
+    let out = plain_text(s);
     if out != s {
         assert!(!s.contains("://"));
         assert!(out.contains("://"));

@@ -212,9 +212,14 @@ impl Pool {
         }
         let (send, connection) = builder.handshake::<_, Bytes>(io).await.map_err(h2err)?;
         let c = self.connected(send.clone(), connection, activity, bdp);
-        if tokio::time::timeout(PREFACE_TIMEOUT, preface.wait()).await.is_err() {
+        let refused = match tokio::time::timeout(PREFACE_TIMEOUT, preface.wait()).await {
+            Ok(true) => None,
+            Ok(false) => Some(io::ErrorKind::UnexpectedEof),
+            Err(_) => Some(io::ErrorKind::TimedOut),
+        };
+        if let Some(kind) = refused {
             c.dead.set(true);
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "grpc: no server preface"));
+            return Err(io::Error::new(kind, "grpc: no server preface"));
         }
         let l = lease(&c);
         *self.conn.borrow_mut() = Some(c);
@@ -1073,5 +1078,33 @@ mod tests {
                 drop(s); pool.reset(); server.abort();
             }
         }).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_server_that_hangs_up_does_not_hold_the_pool() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = tokio::task::spawn_local(async move {
+                    while let Ok((io, _)) = listener.accept().await {
+                        drop(io);
+                    }
+                });
+                let config = serde_json::json!({"outbounds": [{
+                    "protocol": "trojan",
+                    "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": "pw"}]},
+                    "streamSettings": {"network": "grpc"}
+                }]});
+                let p = rv_config::parse_subscription(&config.to_string()).unwrap().remove(0);
+                let out = p.outbounds.iter().find(|o| o.kind.is_proxy()).unwrap();
+                let rv_config::Network::Grpc(g) = &out.stream.network else { panic!() };
+                let pool = Pool::new(g, Dialer::new(&p, &out.stream, "127.0.0.1", port, None).unwrap(), "test.local".into());
+                let r = tokio::time::timeout(Duration::from_secs(2), pool.open()).await;
+                server.abort();
+                let Err(e) = r.expect("the pool waited for a preface that cannot come") else { panic!() };
+                assert_ne!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+            })
+            .await;
     }
 }

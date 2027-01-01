@@ -59,7 +59,7 @@ pub fn canonical(k: &str) -> String {
         .collect()
 }
 
-fn rand_bytes<const N: usize>() -> [u8; N] {
+pub(super) fn rand_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     let _ = SystemRandom::new().fill(&mut b);
     b
@@ -543,6 +543,9 @@ impl AsyncRead for WsStream {
             let Phase::Open(io) = &mut me.phase else { unreachable!("open") };
             if ready!(me.rbuf.poll_fill(cx, io))? == 0 {
                 me.read_closed = true;
+                if me.data_left > 0 || !me.rbuf.is_empty() {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "websocket: closed inside a frame")));
+                }
                 return Poll::Ready(Ok(()));
             }
         }
@@ -626,10 +629,8 @@ mod wire_tests {
             head.lines().find_map(|l| l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string())).unwrap()
         };
         assert_eq!(header("sec-websocket-protocol"), "ZWFybHk");
-        let hash = ring::digest::digest(
-            &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
-            format!("{}{GUID}", header("sec-websocket-key")).as_bytes(),
-        );
+        let hash =
+            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{}{GUID}", header("sec-websocket-key")).as_bytes());
         let accept = base64::engine::general_purpose::STANDARD.encode(hash);
         server.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
         let mut b = [0u8; 16];

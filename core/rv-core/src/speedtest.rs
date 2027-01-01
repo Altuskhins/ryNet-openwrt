@@ -10,6 +10,7 @@ use rv_vless::Address;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::lang::t;
 use crate::{BoxStream, Error, Proxy};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +69,7 @@ const CONNS: usize = 6;
 const UA: &str = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36";
 const PING_PHASE: Duration = Duration::from_secs(15);
 const STUCK: Duration = Duration::from_secs(3);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 fn cancelled() -> Error {
     Error::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"))
@@ -88,7 +90,19 @@ pub async fn run(
     on: impl FnMut(Phase, f64, f64),
     chosen: impl FnMut(&Server, &str),
 ) -> Result<Report, Error> {
-    tokio::task::LocalSet::new().run_until(run_local(profile, protect, cancel, on, chosen)).await
+    let stopped = async {
+        while !cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(CANCEL_POLL).await;
+        }
+    };
+    let test = Box::pin(run_local(profile, protect, cancel, on, chosen));
+    let all = async {
+        tokio::select! {
+            r = test => r,
+            () = stopped => Err(cancelled()),
+        }
+    };
+    tokio::task::LocalSet::new().run_until(all).await
 }
 
 async fn run_local(
@@ -125,7 +139,7 @@ async fn run_local(
         .zip(lat)
         .filter_map(|(s, l)| l.ok().map(|l| (s, l)))
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .ok_or_else(|| other("speedtest servers do not answer"))?;
+        .ok_or_else(|| other(t("серверы Speedtest не отвечают", "Speedtest servers don't respond")))?;
     chosen(&server, &via);
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled());
@@ -168,18 +182,19 @@ async fn ping_phase(
 async fn pick_outbound(profile: &Profile, protect: Option<Protect>) -> Result<(String, Proxy), Error> {
     let members = crate::tune::members(profile);
     if members.len() < 2 {
-        let main = profile.main_outbound().ok_or_else(|| Error::Config("profile has no proxy outbound".into()))?;
+        let main =
+            profile.main_outbound().ok_or_else(|| Error::Config(t("в профиле нет VPN-сервера", "the profile has no VPN server").into()))?;
         return Ok((main.tag.clone(), Proxy::build(profile, &main.tag, protect)?));
     }
     let runs = members.iter().map(|ob| {
         let protect = protect.clone();
         async move {
             let p = Proxy::build(profile, &ob.tag, protect)?;
-            crate::ping::probe(&p).await.ok_or_else(|| other("no answer"))?;
+            crate::ping::probe(&p).await.ok_or_else(|| other(t("VPN-сервер не ответил", "the VPN server didn't respond")))?;
             Ok::<_, Error>((ob.tag.clone(), p))
         }
     });
-    crate::engine::first_ok(runs).await.unwrap_or_else(|| Err(other("no servers")))
+    crate::engine::first_ok(runs).await.unwrap_or_else(|| Err(other(t("нет подходящего сервера", "no suitable server"))))
 }
 
 async fn servers(proxy: &Proxy) -> Result<Vec<Server>, Error> {
@@ -210,7 +225,7 @@ async fn servers(proxy: &Proxy) -> Result<Vec<Server>, Error> {
         })
         .collect();
     if list.is_empty() {
-        return Err(other("speedtest.net: no servers"));
+        return Err(other(t("Speedtest не прислал список серверов", "Speedtest returned no servers")));
     }
     Ok(list)
 }
@@ -229,7 +244,7 @@ async fn https_get(proxy: &Proxy, host: &str, path: &str) -> Result<Vec<u8>, Err
     let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
     let code = crate::ping::status_code(head.as_bytes());
     if !(200..300).contains(&code) {
-        return Err(other(format!("{host}: http {code}")));
+        return Err(other(crate::tr!("{host} ответил кодом {code}", "{host} returned code {code}")));
     }
     let body = &buf[end + 4..];
     Ok(if head.contains("transfer-encoding: chunked") { dechunk(body) } else { body.to_vec() })
@@ -291,11 +306,11 @@ impl Conn {
                 break i;
             }
             if self.buf.len() > 32 * 1024 {
-                return Err(other("bad http response"));
+                return Err(other(t("сервер Speedtest ответил не по HTTP", "the Speedtest server didn't answer with HTTP")));
             }
             let n = self.s.read(&mut chunk).await?;
             if n == 0 {
-                return Err(other("connection closed"));
+                return Err(other(t("сервер Speedtest закрыл соединение", "the Speedtest server closed the connection")));
             }
             self.buf.extend_from_slice(&chunk[..n]);
         };
@@ -316,7 +331,7 @@ impl Conn {
             let want = n.min(chunk.len() as u64) as usize;
             let m = self.s.read(&mut chunk[..want]).await?;
             if m == 0 {
-                return Err(other("connection closed"));
+                return Err(other(t("сервер Speedtest закрыл соединение", "the Speedtest server closed the connection")));
             }
             count(m as u64);
             n -= m as u64;
@@ -329,7 +344,7 @@ impl Conn {
         self.request("GET", &format!("/speedtest/latency.txt?r={}", nonce()), 0).await?;
         let (code, len) = self.response().await?;
         if code != 200 {
-            return Err(other(format!("latency: http {code}")));
+            return Err(other(crate::tr!("сервер Speedtest ответил кодом {code}", "the Speedtest server returned code {code}")));
         }
         self.skip(len.unwrap_or(0), &|_| {}).await?;
         Ok(start.elapsed().as_secs_f64() * 1000.0)
@@ -394,7 +409,7 @@ async fn transfer(proxy: &Proxy, host: &str, upload: bool, cancel: &AtomicBool, 
     let end = Instant::now();
     let total = bytes.get();
     if total == 0 {
-        return Err(other(last_error.take().unwrap_or_else(|| "no data".into())));
+        return Err(other(last_error.take().unwrap_or_else(|| t("данные не пришли", "no data arrived").into())));
     }
     let (t0, b0) = at_warmup.unwrap_or((start, 0));
     let dt = (end - t0).as_secs_f64().max(0.001);
@@ -414,7 +429,7 @@ async fn down_worker(proxy: &Proxy, host: &str, stop: &dyn Fn() -> bool, count: 
         let (code, len) = c.response().await?;
         if code != 200 {
             if legacy {
-                return Err(other(format!("download: http {code}")));
+                return Err(other(crate::tr!("сервер Speedtest ответил кодом {code}", "the Speedtest server returned code {code}")));
             }
             legacy = true;
             c = Conn::open(proxy, host).await?;
@@ -465,7 +480,7 @@ async fn up_worker(proxy: &Proxy, host: &str, stop: &dyn Fn() -> bool, count: &d
         };
         if !(200..300).contains(&code) {
             if legacy {
-                return Err(other(format!("upload: http {code}")));
+                return Err(other(crate::tr!("сервер Speedtest ответил кодом {code}", "the Speedtest server returned code {code}")));
             }
             legacy = true;
             c = Conn::open(proxy, host).await?;
@@ -532,6 +547,25 @@ mod tests {
         let seen = std::cell::Cell::new(0u64);
         assert!(c.skip(1 << 32, &|n| seen.set(seen.get() + n)).await.is_err());
         assert_eq!(seen.get(), 10);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_ends_a_test_that_waits_for_a_silent_server() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = json!({"outbounds": [{"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{
+            "address": "127.0.0.1", "port": l.local_addr().unwrap().port(),
+            "users": [{"id": "9205c503-358f-4d8d-a081-20c98eddf64a", "encryption": "none"}]
+        }]}}]});
+        let profile = rv_config::parse_subscription(&config.to_string()).unwrap().remove(0);
+        let cancel = AtomicBool::new(false);
+        let press = async {
+            let held = l.accept().await.unwrap();
+            cancel.store(true, Ordering::Relaxed);
+            (held, Instant::now())
+        };
+        let (r, (_held, pressed)) = tokio::join!(run(&profile, None, &cancel, |_, _, _| {}, |_, _| {}), press);
+        assert!(matches!(r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted));
+        assert!(pressed.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

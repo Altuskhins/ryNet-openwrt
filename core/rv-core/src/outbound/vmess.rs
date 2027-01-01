@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::{Shake128, Shake128Reader};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
 
 use crate::transport::Stream;
 use crate::{BoxStream, Error};
@@ -56,7 +55,7 @@ impl VmessOutbound {
     pub(crate) async fn udp_session_id(
         &self,
         first: (SocketAddr, Vec<u8>),
-        rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        rx: &mut crate::UdpIn<'_>,
         reply: &dyn Fn(SocketAddr, &[u8]),
         gid: Option<[u8; 8]>,
     ) -> Result<(), Error> {

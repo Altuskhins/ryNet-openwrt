@@ -758,6 +758,7 @@ const methods = {
 			sni_override_dest: '',
 			sniff_bypass_delay_ms: '',
 			dnsmasq_nftset: '',
+			bypass_ru_direct: '',
 			proxy_domains: [],
 			proxy_subnets: [],
 			direct_domains: [],
@@ -785,6 +786,7 @@ const methods = {
 				uci.set('rynet', 'main', 'sniff_bypass_delay_ms', '' + d);
 			}
 			if (exists(a, 'dnsmasq_nftset') && a.dnsmasq_nftset != null) uci.set('rynet', 'main', 'dnsmasq_nftset', a.dnsmasq_nftset === '1' ? '1' : '0');
+			if (exists(a, 'bypass_ru_direct') && a.bypass_ru_direct != null) uci.set('rynet', 'main', 'bypass_ru_direct', a.bypass_ru_direct === '1' ? '1' : '0');
 
 			if (!uci.get('rynet', 'rules')) uci.set('rynet', 'rules', 'routing');
 			function setList(opt, key) {

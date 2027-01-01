@@ -96,7 +96,7 @@ pub(super) fn hkdf(alg: u32, salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8
             out[at..at + n].copy_from_slice(&block[..n]);
             at += n;
             t = block.to_vec();
-            i += 1;
+            i = i.wrapping_add(1);
         }
         return Ok(out.len());
     }
@@ -350,5 +350,11 @@ mod tests {
         x25519(&a, Some(&bp), &mut shared).unwrap();
         assert_eq!(shared.to_vec(), hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"));
         assert_eq!(x25519(&a, Some(&[0u8; 32]), &mut shared), Err(err::AUTH));
+    }
+
+    #[test]
+    fn the_longest_blake2s_key_fits() {
+        let mut out = vec![0u8; 255 * 32];
+        assert_eq!(hkdf(hash::BLAKE2S256, b"salt", b"ikm", b"info", &mut out), Ok(255 * 32));
     }
 }

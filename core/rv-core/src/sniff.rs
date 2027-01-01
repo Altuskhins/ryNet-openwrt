@@ -17,13 +17,14 @@ pub fn sniff(b: &[u8]) -> Sniffed {
     Sniffed::default()
 }
 
+const METHODS: [&[u8]; 9] = [b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE "];
+
 pub fn need_more(b: &[u8]) -> bool {
     if b.len() >= 5 && b[0] == 0x16 && b[1] == 3 {
         let rec = u16::from_be_bytes([b[3], b[4]]) as usize;
         return rec <= 16384 && b.len() < 5 + rec;
     }
-    const METHODS: [&[u8]; 4] = [b"GET ", b"POST ", b"HEAD ", b"PUT "];
-    METHODS.iter().any(|m| b.starts_with(m)) && b.len() < 4096 && !b.windows(4).any(|w| w == b"\r\n\r\n")
+    METHODS.iter().any(|m| b.starts_with(m) || m.starts_with(b)) && b.len() < 4096 && !b.windows(4).any(|w| w == b"\r\n\r\n")
 }
 
 fn tls_sni(b: &[u8]) -> Option<Option<String>> {
@@ -307,7 +308,6 @@ pub fn sniff_quic(packet: &[u8]) -> Option<String> {
 }
 
 fn http_host(b: &[u8]) -> Option<Option<String>> {
-    const METHODS: [&[u8]; 9] = [b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE "];
     if !METHODS.iter().any(|m| b.starts_with(m)) {
         return None;
     }

@@ -1,4 +1,5 @@
-use crate::{ClientConfig, Fingerprint, TlsStream};
+use crate::browser::{self, Headers};
+use crate::{ClientConfig, TlsStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{io, time::Duration};
@@ -79,34 +80,14 @@ impl Options {
         o
     }
 }
-fn user_agent(fp: Fingerprint) -> &'static str {
-    match fp {
-        Fingerprint::Chrome | Fingerprint::Chrome120 | Fingerprint::Chrome131 => {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
-        }
-        Fingerprint::Firefox
-        | Fingerprint::Firefox120
-        | Fingerprint::Firefox55
-        | Fingerprint::Firefox56
-        | Fingerprint::Firefox63
-        | Fingerprint::Firefox65
-        | Fingerprint::Firefox99
-        | Fingerprint::Firefox102
-        | Fingerprint::Firefox105 => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0",
-        Fingerprint::Safari | Fingerprint::Safari16 => {
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.3 Safari/605.1.15"
-        }
-        Fingerprint::Ios | Fingerprint::Ios13 | Fingerprint::Ios11 | Fingerprint::Ios12 => {
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Mobile/15E148 Safari/604.1"
-        }
-        Fingerprint::Edge | Fingerprint::Edge106 => {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/85.0.4183.121 Safari/537.36 Edg/85.0.564.63"
-        }
-        Fingerprint::Qq | Fingerprint::Qihoo11 => {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/70.0.3538.25 Safari/537.36 QQBrowser/11.1"
-        }
-        _ => user_agent(Fingerprint::Chrome),
+fn headers(referer: Option<&str>, padding: usize) -> Headers {
+    let mut h = Headers::new();
+    browser::apply_defaults(&mut h, browser::Variant::Nav);
+    browser::set(&mut h, "Cookie", &format!("padding={}", "0".repeat(padding)));
+    if let Some(r) = referer {
+        browser::set(&mut h, "Referer", r);
     }
+    h
 }
 fn same_origin_path(link: &str, host: &str, current: &str) -> Option<String> {
     let link = link.split('#').next()?.trim().replace("&amp;", "&");
@@ -160,7 +141,7 @@ fn discover(body: &[u8], host: &str, current: &str, paths: &mut Vec<String>) {
         }
     }
 }
-fn decode_body(encoding: &str, raw: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
+pub fn decode_body(encoding: &str, raw: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let reader: Box<dyn Read + '_> = match encoding.trim() {
         "" | "identity" => return Ok(raw),
@@ -185,17 +166,9 @@ async fn h2_fetch(
     limit: usize,
 ) -> io::Result<Vec<u8>> {
     let mut send = send.ready().await.map_err(io::Error::other)?;
-    let mut req = http::Request::builder()
-        .uri(format!("https://{}{path}", cfg.server_name))
-        .header("user-agent", user_agent(cfg.fingerprint))
-        .header("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("accept-encoding", "gzip, deflate, br")
-        .header("accept-language", "en-US,en;q=0.9")
-        .header("cookie", format!("padding={}", "0".repeat(padding)));
-    if let Some(r) = referer {
-        req = req.header("referer", r);
-    }
-    let (response, _) = send.send_request(req.body(()).map_err(io::Error::other)?, true).map_err(io::Error::other)?;
+    let uri = format!("https://{}{path}", cfg.server_name);
+    let req = crate::http2::request("GET", &uri, &headers(referer, padding), None, true).map_err(io::Error::other)?;
+    let (response, _) = send.send_request(req, true).map_err(io::Error::other)?;
     let response = response.await.map_err(io::Error::other)?;
     let encoding = response.headers().get("content-encoding").and_then(|h| h.to_str().ok()).unwrap_or("").to_owned();
     let mut recv = response.into_body();
@@ -226,17 +199,10 @@ async fn h1_fetch<S: AsyncRead + AsyncWrite + Unpin>(
     padding: usize,
     limit: usize,
 ) -> io::Result<Vec<u8>> {
-    let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Encoding: gzip, deflate, br\r\nAccept-Language: en-US,en;q=0.9\r\nCookie: padding={}\r\n",
-        cfg.server_name,
-        user_agent(cfg.fingerprint),
-        "0".repeat(padding)
-    );
-    if let Some(r) = referer {
-        req.push_str(&format!("Referer: {r}\r\n"));
-    }
-    req.push_str("\r\n");
-    io.write_all(req.as_bytes()).await?;
+    let mut h = headers(referer, padding);
+    browser::set(&mut h, "Accept-Encoding", "gzip");
+    let req = browser::http1_request("GET", path, &cfg.server_name, &h);
+    io.write_all(&req).await?;
     io.flush().await?;
     let status = line(io).await?;
     if !status.starts_with(b"HTTP/1.") {
@@ -341,7 +307,8 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin>(tls: TlsStream<S>, cfg: &ClientC
         let mut paths = vec![o.path.clone()];
         let mut budget = LIMIT;
         if tls.alpn() == Some(b"h2") {
-            let (send, conn) = crate::go_http2().handshake::<_, bytes::Bytes>(tls).await.map_err(io::Error::other)?;
+            let (send, conn) =
+                crate::http2::client(&Default::default()).handshake::<_, bytes::Bytes>(tls).await.map_err(io::Error::other)?;
             let crawl = async {
                 for n in 0..o.requests {
                     let path = pick_path(&paths, n);

@@ -298,7 +298,7 @@ mod linux {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let local = tokio::task::LocalSet::new();
             let (_net_tx, net_rx) = watch::channel(0u64);
-            let cfg = rv_tun::Config { fd, mtu, v4: Some((LOCAL, PEER)), v6: None, network: net_rx, stack: kind };
+            let cfg = rv_tun::Config { fd, mtu, v4: Some((LOCAL, PEER)), v6: None, network: net_rx, stack: kind, tso: true };
             local.block_on(&rt, async move {
                 tokio::task::spawn_local(async move {
                     while let Some(Cmd::Usage(tx)) = cmd_rx.recv().await {

@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use crate::engine::{Options, RoutingMode, covers, smart_rules_json};
 use crate::geo::{self, GeoData};
 use crate::lang::t;
-use rv_rules::SiteBuilder;
+pub use rv_rules::mihomo::rule_sets;
+use rv_rules::{PRIVATE_NETS, SiteBuilder, mihomo::parse_rule_set};
 
 pub const MAX_DAT: u64 = 256 << 20;
 const KINDS: [(&str, &str); 2] = [("geosite", "geositeurl"), ("geoip", "geoipurl")];
@@ -345,7 +346,28 @@ pub fn apply(opts: &mut Options, sources: &Value, dir: &Path) -> GeoData {
         own.load(&mut geo, &smart_rules_json().to_string());
     }
     opts.sub_routing = opts.sub_routing.take().map(|r| localize_json(&r, dir));
+    load_rule_sets(&mut geo, &opts.user_rules, dir);
     geo
+}
+
+fn load_rule_sets(geo: &mut GeoData, rules: &str, dir: &Path) {
+    for set in rule_sets(rules) {
+        let text = match std::fs::read_to_string(dir.join(format!("{}.list", set.key))) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::warn!("rule list {}: {e}", set.url);
+                continue;
+            }
+        };
+        let (names, nets) = parse_rule_set(&text, set.behavior.as_deref());
+        let mut site = SiteBuilder::new(&set.key);
+        names.iter().for_each(|n| site.push(n, geo));
+        match geo.add_site(&set.key, site) {
+            Ok(()) => tracing::info!("rule list {}: {} names, {} networks", set.url, names.len(), nets.len()),
+            Err(e) => tracing::warn!("rule list {}: {e}", set.url),
+        }
+        geo.geoip.insert(set.key, nets);
+    }
 }
 
 fn index(dir: &Path, tag: &str) -> Option<(&'static str, Vec<Entry>)> {
@@ -463,7 +485,6 @@ impl Own {
     }
 
     pub fn has(&self, kind: &str, name: &str, values: &[&str], user: bool) -> Vec<bool> {
-        let Some(path) = self.list(kind, name, user) else { return Vec::new() };
         let mut hit = vec![false; values.len()];
         let nets: Vec<_> = values.iter().map(|v| geo::net(v)).collect();
         let mut tails: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -472,7 +493,7 @@ impl Own {
                 tails.entry(&v[at..]).or_default().push(i);
             }
         }
-        let read = rows(&path, |l| {
+        let read = self.each_row(kind, name, user, |l| {
             if kind == "geoip" {
                 if let Some(o) = geo::net(l) {
                     hit.iter_mut().zip(&nets).for_each(|(h, n)| *h |= n.is_some_and(|n| covers(o, n)));
@@ -487,13 +508,20 @@ impl Own {
                 _ => {}
             }
         });
-        if read.is_err() { Vec::new() } else { hit }
+        if read { hit } else { Vec::new() }
     }
 
     pub fn count(&self, kind: &str, name: &str, user: bool) -> i64 {
         let mut n = 0;
-        let read = self.list(kind, &name.to_ascii_lowercase(), user).map(|p| rows(&p, |_| n += 1));
-        if matches!(read, Some(Ok(()))) { n } else { -1 }
+        if self.each_row(kind, &name.to_ascii_lowercase(), user, |_| n += 1) { n } else { -1 }
+    }
+
+    fn each_row(&self, kind: &str, name: &str, user: bool, f: impl FnMut(&str)) -> bool {
+        if (kind, name) == PRIVATE {
+            PRIVATE_NETS.into_iter().for_each(f);
+            return true;
+        }
+        self.list(kind, name, user).is_some_and(|p| rows(&p, f).is_ok())
     }
 
     pub fn names(&self, kind: &str) -> Vec<(&str, u64)> {
@@ -541,7 +569,7 @@ fn each(text: &str, mut f: impl FnMut(&'static str, Range<usize>)) {
         at = i + 3;
         let Some((kind, _)) = KINDS.into_iter().find(|(k, _)| low[i..].starts_with(k)) else { continue };
         let j = i + kind.len();
-        let json = b.get(j) == Some(&b':') && i > 0 && b[i - 1] == b'"';
+        let json = b.get(j) == Some(&b':') && low[..i].trim_end_matches('!').ends_with('"');
         let mut from = j + 1;
         if !json {
             let line = &low[low[..i].rfind('\n').map_or(0, |n| n + 1)..i];

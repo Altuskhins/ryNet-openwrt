@@ -1,5 +1,5 @@
 pub mod activity;
-pub mod browser;
+pub use rv_tls::browser;
 pub mod h3;
 pub mod hpack;
 pub mod request;

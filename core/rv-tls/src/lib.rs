@@ -1,7 +1,9 @@
+pub mod browser;
 mod camouflage;
 mod der;
 mod handshake;
 mod hello;
+pub mod http2;
 mod keysched;
 pub mod p521;
 mod record;
@@ -73,20 +75,7 @@ pub enum Fingerprint {
 }
 
 impl Fingerprint {
-    const ALL: [Fingerprint; 12] = [
-        Self::Firefox120,
-        Self::Chrome120,
-        Self::Chrome131,
-        Self::Chrome,
-        Self::Chrome155,
-        Self::Firefox,
-        Self::Safari,
-        Self::Ios,
-        Self::Ios13,
-        Self::Edge106,
-        Self::Qihoo11,
-        Self::Qq,
-    ];
+    const ALL: [Fingerprint; 5] = [Self::Firefox, Self::Chrome131, Self::Chrome, Self::Chrome155, Self::Safari];
 
     pub fn from_xray(name: &str) -> Option<Self> {
         let n = name.to_ascii_lowercase();
@@ -222,6 +211,7 @@ impl Pins {
 }
 
 pub use handshake::verify_pinned;
+pub use hello::chrome_trust_anchors;
 
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -268,18 +258,6 @@ pub enum Error {
     RealityAuth,
     #[error("REALITY ML-DSA-65 verification failed: {0}")]
     RealityMldsa65(&'static str),
-}
-
-pub fn go_http2() -> h2::client::Builder {
-    let mut builder = h2::client::Builder::new();
-    builder
-        .enable_push(false)
-        .initial_window_size(4 << 20)
-        .initial_connection_window_size((1 << 30) + 65535)
-        .max_frame_size(1 << 20)
-        .max_header_list_size(10 << 20)
-        .window_refresh(h2::WindowRefresh::GoMin);
-    builder
 }
 
 pub type Background = fn(Pin<Box<dyn std::future::Future<Output = ()>>>);
@@ -360,6 +338,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + 'static,
 {
     let mut conn = record::Conn::new(io);
+    conn.close_notify = config.fingerprint == Fingerprint::Golang;
     let outcome = match handshake::run(&mut conn, &config, roots).await {
         Ok(outcome) => outcome,
         Err(error) => {

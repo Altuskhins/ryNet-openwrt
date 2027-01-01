@@ -16,7 +16,6 @@ use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
 
 use super::Ctx;
 use super::instance::Instance;
@@ -316,6 +315,14 @@ fn arg_err(m: impl Into<String>) -> (i32, String) {
     (err::INVALID, m.into())
 }
 
+fn cidr(a: &str) -> Result<IpCidr, (i32, String)> {
+    let (ip, len) = a.split_once('/').map_or((a, None), |(ip, len)| (ip, Some(len)));
+    let ip = ip.parse::<IpAddr>().map_err(|_| arg_err(format!("bad address {a}")))?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let len = len.map_or(Some(max), |l| l.parse().ok().filter(|l| *l <= max));
+    Ok(IpCidr::new(IpAddress::from(ip), len.ok_or_else(|| arg_err(format!("bad prefix in {a}")))?))
+}
+
 pub(super) fn open(ctx: &Rc<Ctx>, shared: &Rc<Shared>, v: &Value) -> Result<u32, (i32, String)> {
     if ctx.plugin.manifest.kind != super::Kind::Tunnel {
         return Err((err::DENIED, "only tunnel plugins can open a TUN".into()));
@@ -334,20 +341,7 @@ pub(super) fn open(ctx: &Rc<Ctx>, shared: &Rc<Shared>, v: &Value) -> Result<u32,
             _ => Vec::new(),
         }
     };
-    let mut addrs = Vec::new();
-    for a in list("address") {
-        let (ip, len) = match a.split_once('/') {
-            Some((ip, l)) => (
-                ip.parse::<IpAddr>().map_err(|_| arg_err(format!("bad address {a}")))?,
-                l.parse::<u8>().map_err(|_| arg_err(format!("bad prefix in {a}")))?,
-            ),
-            None => {
-                let ip = a.parse::<IpAddr>().map_err(|_| arg_err(format!("bad address {a}")))?;
-                (ip, if ip.is_ipv4() { 32 } else { 128 })
-            }
-        };
-        addrs.push(IpCidr::new(IpAddress::from(ip), len));
-    }
+    let addrs = list("address").iter().map(|a| cidr(a)).collect::<Result<Vec<_>, _>>()?;
     if addrs.is_empty() || addrs.len() > 4 {
         return Err(arg_err("1..4 tunnel addresses are needed"));
     }
@@ -624,19 +618,20 @@ impl UdpSock {
         Ok(Self { s: s.clone(), h })
     }
 
-    fn send(&self, to: SocketAddr, data: &[u8]) -> Result<(), Error> {
+    fn send(&self, to: SocketAddr, data: &[u8]) -> Result<bool, Error> {
         self.s.family_ok(to.ip())?;
         if self.s.closed.get() {
             return Err(Error::Io(io::Error::new(io::ErrorKind::NotConnected, "tunnel is down")));
         }
-        let _ = self
+        let sent = self
             .s
             .sockets
             .borrow_mut()
             .get_mut::<udp::Socket>(self.h)
-            .send_slice(data, IpEndpoint::new(IpAddress::from(to.ip()), to.port()));
+            .send_slice(data, IpEndpoint::new(IpAddress::from(to.ip()), to.port()))
+            .is_ok();
         self.s.poke.notify_one();
-        Ok(())
+        Ok(sent)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<io::Result<(SocketAddr, Vec<u8>)>> {
@@ -669,14 +664,21 @@ impl Drop for UdpSock {
 pub(super) async fn udp_session(
     inst: Rc<Instance>,
     first: (SocketAddr, Vec<u8>),
-    rx: &mut mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    rx: &mut crate::UdpIn<'_>,
     reply: &dyn Fn(SocketAddr, &[u8]),
 ) -> Result<(), Error> {
     let s = stack(&inst).await?;
     let _app = AppGuard::new(&inst.shared);
     drop(inst);
     let u = UdpSock::new(&s)?;
-    u.send(first.0, &first.1)?;
+    let send = |to: SocketAddr, data: &[u8]| {
+        u.send(to, data).inspect(|&sent| {
+            if sent {
+                rv_stats::add(rv_stats::Slot::VpnUp, data.len() as u64);
+            }
+        })
+    };
+    send(first.0, &first.1)?;
     let idle = tokio::time::sleep(crate::UDP_IDLE);
     tokio::pin!(idle);
     let mut last = tokio::time::Instant::now();
@@ -684,7 +686,7 @@ pub(super) async fn udp_session(
         tokio::select! {
             p = rx.recv() => {
                 let Some((dst, data)) = p else { return Ok(()) };
-                u.send(dst, &data)?;
+                send(dst, &data)?;
                 crate::udp_touch(&mut last, idle.as_mut(), crate::UDP_IDLE);
             }
             r = poll_fn(|cx| u.poll_recv(cx)) => {
@@ -704,6 +706,16 @@ pub(super) async fn udp_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_address_with_a_wrong_prefix_is_refused() {
+        for a in ["10.0.0.1/33", "10.0.0.1/", "10.0.0.1/-1", "fd00::1/129", "fd00::1/300", "x/8"] {
+            assert!(cidr(a).is_err(), "{a}");
+        }
+        for (a, len) in [("10.0.0.1", 32), ("10.0.0.1/0", 0), ("10.0.0.1/24", 24), ("fd00::1", 128), ("fd00::1/64", 64)] {
+            assert_eq!(cidr(a).unwrap().prefix_len(), len, "{a}");
+        }
+    }
 
     #[test]
     fn stack_speaks_tcp_and_dns_through_packets() {

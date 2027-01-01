@@ -176,6 +176,7 @@ impl DaemonState {
     pub fn status_json(&mut self) -> Value {
         self.sample_rates();
         let rss_kb = read_rss_kb();
+        let udp_st = crate::tproxy::udp_stats();
         json!({
             "running": true,
             "pid": std::process::id(),
@@ -199,6 +200,7 @@ impl DaemonState {
             "include_router": self.cfg.include_router,
             "sni_enabled": self.cfg.sni_enabled,
             "quic_mode": self.cfg.quic_mode,
+            "bypass_ru_direct": self.cfg.bypass_ru_direct,
             "socks_enabled": self.cfg.socks_enabled,
             "socks_port": self.cfg.socks_port,
             "chain_server": self.cfg.chain_server,
@@ -209,11 +211,20 @@ impl DaemonState {
             "plugins_count": rv_core::plugin::list().as_array().map_or(0, |a| a.iter().filter(|p| p["enabled"] == true).count()),
             "up_bytes": rv_stats::get(rv_stats::Slot::Up),
             "down_bytes": rv_stats::get(rv_stats::Slot::Down),
+            "vpn_up_bytes": rv_stats::get(rv_stats::Slot::VpnUp),
+            "vpn_down_bytes": rv_stats::get(rv_stats::Slot::VpnDown),
+            "direct_up_bytes": rv_stats::get(rv_stats::Slot::DirectUp),
+            "direct_down_bytes": rv_stats::get(rv_stats::Slot::DirectDown),
             "up_bps": self.up_bps,
             "down_bps": self.down_bps,
             "tcp_active": rv_stats::get(rv_stats::Slot::TcpActive),
             "udp_active": rv_stats::get(rv_stats::Slot::UdpActive),
             "tcp_total": rv_stats::get(rv_stats::Slot::TcpTotal),
+            "udp_dropped_rx": udp_st.dropped_rx,
+            "udp_dropped_tx": udp_st.dropped_tx,
+            "udp_reply_cache_sockets": udp_st.cache_sockets,
+            "udp_reply_cache_hits": udp_st.cache_hits,
+            "udp_reply_cache_misses": udp_st.cache_misses,
             "proxy_ok": rv_stats::get(rv_stats::Slot::ProxyOk),
             "proxy_fail": rv_stats::get(rv_stats::Slot::ProxyFail),
             "err_tls": rv_stats::get(rv_stats::Slot::ErrTls),
@@ -354,6 +365,12 @@ async fn handle_command(
             }
         }
         "reload" => {
+            // Complete blocking Netlink and ip(8) work before reading the
+            // config. Keep the actual engine swap and invalidation atomic.
+            let neighbors = match tokio::task::spawn_blocking(crate::mac::collect_lan_neighbors).await {
+                Ok(map) => map,
+                Err(e) => return json!({ "error": format!("neighbor refresh failed: {e}") }),
+            };
             let path = req["config"].as_str().map(str::to_string).unwrap_or_else(|| state.borrow().cfg_path.clone());
             let text = match std::fs::read_to_string(&path) {
                 Ok(t) => t,
@@ -367,13 +384,17 @@ async fn handle_command(
                 Ok((new_engine, protocol)) => {
                     let old_cfg = state.borrow().cfg.clone();
                     let summary = new_engine.routing_summary.clone();
-                    let warnings = new_engine.warnings.clone();
+                    let mut warnings = new_engine.warnings.clone();
+                    if let Some(reason) = new_cfg.ru_bypass_conflict_reason() {
+                        tracing::warn!("{reason}");
+                        warnings.push(reason);
+                    }
                     if new_engine.has_balancers() {
                         let e = new_engine.clone();
                         tokio::task::spawn_local(e.watch_balancers());
                     }
                     *engine.borrow_mut() = new_engine.clone();
-                    let inv = conns.invalidate_on_reload(&old_cfg, &new_cfg, &new_engine);
+                    let inv = conns.invalidate_on_reload_with_neighbors(&old_cfg, &new_cfg, &new_engine, &neighbors);
                     let is_auto = new_cfg.is_auto();
                     let mut extra_cancelled = 0usize;
                     {

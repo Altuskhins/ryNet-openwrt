@@ -1,6 +1,8 @@
 use rv_config::links::{b64_text, percent_decode};
 use serde_json::{Value, json};
 
+use crate::lang::t;
+
 pub struct Tags<'a> {
     pub direct: &'a str,
     pub proxy: &'a str,
@@ -61,18 +63,24 @@ pub fn rules(p: &Value, t: &Tags) -> Vec<Value> {
     out
 }
 
+fn foreign() -> String {
+    t("Это не профиль маршрутов Happ или v2RayTun", "Not a Happ or v2RayTun routing profile").into()
+}
+
 pub fn parse_profile(input: &str) -> Result<Value, String> {
     let text = input.trim();
     let mut data = text;
-    if let Some(at) = text.to_ascii_lowercase().find("://") {
+    if !text.starts_with('{')
+        && let Some(at) = text.to_ascii_lowercase().find("://")
+    {
         let rest = &text[at + 3..];
         let rest = rest.strip_prefix("routing/").or_else(|| rest.strip_prefix("import-routing/")).unwrap_or(rest);
         let rest = rest.strip_prefix("add/").or_else(|| rest.strip_prefix("onadd/")).unwrap_or(rest);
         data = rest.split_once("?data=").map_or(rest, |(_, d)| d);
     }
     let data = data.trim().trim_start_matches("base64:");
-    let json = if data.starts_with('{') { data.to_string() } else { b64_text(&percent_decode(data)).ok_or("not a routing profile")? };
-    serde_json::from_str::<Value>(&json).ok().filter(Value::is_object).ok_or_else(|| "not a routing profile".to_string())
+    let json = if data.starts_with('{') { data.to_string() } else { b64_text(&percent_decode(data)).ok_or_else(foreign)? };
+    serde_json::from_str::<Value>(&json).ok().filter(Value::is_object).ok_or_else(foreign)
 }
 
 fn domain_rule(d: &str, target: &str) -> Option<String> {
@@ -133,7 +141,7 @@ pub fn import_rules(input: &str) -> Result<(String, Vec<String>), String> {
     let p = parse_profile(input)?;
     let (text, skipped) = to_rules_text(&p);
     if text.lines().count() <= 1 {
-        return Err("routing profile has no rules".into());
+        return Err(t("В профиле маршрутов нет правил", "The routing profile has no rules").into());
     }
     Ok((text, skipped))
 }

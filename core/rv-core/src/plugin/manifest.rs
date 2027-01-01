@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::lang::t;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(from = "TextRaw")]
 pub struct Text {
@@ -112,6 +114,12 @@ pub struct Field {
     pub show_if: Option<ShowIf>,
 }
 
+impl Field {
+    fn name(&self) -> &str {
+        Some(self.label.get()).filter(|s| !s.is_empty()).unwrap_or(&self.key)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Permissions {
     #[serde(default)]
@@ -136,7 +144,15 @@ fn default_memory() -> u32 {
 
 impl Default for Permissions {
     fn default() -> Self {
-        Self { hosts: Vec::new(), net_any: false, net_lan: false, storage: false, memory_mb: default_memory(), keepalive: false, routes: false }
+        Self {
+            hosts: Vec::new(),
+            net_any: false,
+            net_lan: false,
+            storage: false,
+            memory_mb: default_memory(),
+            keepalive: false,
+            routes: false,
+        }
     }
 }
 
@@ -193,12 +209,15 @@ pub struct Manifest {
     #[serde(default)]
     pub servers: bool,
     #[serde(default)]
+    pub subscriptions: bool,
+    #[serde(default)]
     pub permissions: Permissions,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon: String,
 }
 
 const ICON_MAX: usize = 16 << 10;
+const HWID: &str = "hwid";
 
 const BUILTIN: [&str; 15] = [
     "vless",
@@ -244,7 +263,10 @@ impl Manifest {
         }
         if !self.icon.is_empty() {
             let low = self.icon.to_ascii_lowercase();
-            if self.icon.len() > ICON_MAX || !low.trim_start().starts_with("<svg") || ["<script", "href", "<image", "<foreignobject", "url(", "@import"].iter().any(|b| low.contains(b)) {
+            if self.icon.len() > ICON_MAX
+                || !low.trim_start().starts_with("<svg")
+                || ["<script", "href", "<image", "<foreignobject", "url(", "@import"].iter().any(|b| low.contains(b))
+            {
                 return Err("manifest: icon must be a plain svg of paths, up to 16 KB".into());
             }
         }
@@ -264,7 +286,7 @@ impl Manifest {
                 return Err(format!("manifest: scheme `{s}`"));
             }
         }
-        if self.kind != Kind::Transport && self.protocols.is_empty() {
+        if self.kind != Kind::Transport && self.protocols.is_empty() && !self.subscriptions {
             return Err("manifest: an outbound or tunnel plugin names at least one protocol".into());
         }
         if self.settings.len() > 64 || self.global.len() > 64 {
@@ -334,7 +356,10 @@ impl Manifest {
             for k in self.secret_keys() {
                 let blank = o.get(k).is_none_or(|v| v.is_null() || v.as_str() == Some(""));
                 let cleared = o.get(k).is_some_and(|v| v.is_null());
-                if blank && !cleared && let Some(v) = old.get(k) {
+                if blank
+                    && !cleared
+                    && let Some(v) = old.get(k)
+                {
                     o.insert(k.to_string(), v.clone());
                 }
                 if cleared {
@@ -345,17 +370,26 @@ impl Manifest {
         out
     }
 
+    pub fn fill_hwid(&self, global: &mut serde_json::Map<String, Value>, hwid: Option<&str>) {
+        let Some(hwid) = hwid.map(str::trim).filter(|h| !h.is_empty()) else { return };
+        let asks = |f: &Field| f.key == HWID && matches!(f.ty, FieldType::Text | FieldType::Secret);
+        let own = global.get(HWID).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty());
+        if !own && self.global.iter().any(asks) {
+            global.insert(HWID.into(), hwid.into());
+        }
+    }
+
     pub fn normalize(&self, fields: &[Field], v: &Value) -> Result<serde_json::Map<String, Value>, String> {
         let mut out = match v {
             Value::Object(o) => o.clone(),
             Value::Null => serde_json::Map::new(),
-            _ => return Err("settings: not an object".into()),
+            _ => return Err(t("Настройки плагина повреждены", "The plugin settings are corrupted").into()),
         };
         for f in fields.iter().filter(|f| f.ty != FieldType::Section) {
             let got = out.get(&f.key).cloned().filter(|v| !v.is_null());
             let val = match got {
                 None if !f.default.is_null() => f.default.clone(),
-                None if f.required => return Err(format!("settings: `{}` is required", f.key)),
+                None if f.required => return Err(crate::tr!("Поле «{}» обязательно", "“{}” is required", f.name())),
                 None => continue,
                 Some(v) => v,
             };
@@ -366,14 +400,18 @@ impl Manifest {
                         Value::String(s) => s.trim().parse::<i64>().ok(),
                         _ => None,
                     }
-                    .ok_or_else(|| format!("settings: `{}` is not a number", f.key))?;
+                    .ok_or_else(|| crate::tr!("Поле «{}»: нужно число", "“{}” must be a number", f.name()))?;
                     let (lo, hi) = if f.ty == FieldType::Port {
                         (f.min.unwrap_or(1), f.max.unwrap_or(65535))
                     } else {
                         (f.min.unwrap_or(i64::MIN), f.max.unwrap_or(i64::MAX))
                     };
                     if n < lo || n > hi {
-                        return Err(format!("settings: `{}` out of {lo}..={hi}", f.key));
+                        return Err(match (lo, hi) {
+                            (i64::MIN, hi) => crate::tr!("Поле «{}»: не больше {hi}", "“{}” must be {hi} or less", f.name()),
+                            (lo, i64::MAX) => crate::tr!("Поле «{}»: не меньше {lo}", "“{}” must be {lo} or more", f.name()),
+                            _ => crate::tr!("Поле «{}»: от {lo} до {hi}", "“{}” must be from {lo} to {hi}", f.name()),
+                        });
                     }
                     Value::from(n)
                 }
@@ -381,7 +419,7 @@ impl Manifest {
                     Value::Bool(b) => Value::Bool(*b),
                     Value::String(s) => Value::Bool(matches!(s.as_str(), "1" | "true" | "yes" | "on")),
                     Value::Number(n) => Value::Bool(n.as_i64().unwrap_or(0) != 0),
-                    _ => return Err(format!("settings: `{}` is not a switch", f.key)),
+                    _ => return Err(crate::tr!("Поле «{}»: нужно вкл или выкл", "“{}” must be on or off", f.name())),
                 },
                 FieldType::List => match val {
                     Value::Array(a) => Value::Array(
@@ -395,7 +433,7 @@ impl Manifest {
                     Value::String(s) => Value::Array(
                         s.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(|s| Value::String(s.into())).collect(),
                     ),
-                    _ => return Err(format!("settings: `{}` is not a list", f.key)),
+                    _ => return Err(crate::tr!("Поле «{}»: нужен список", "“{}” must be a list", f.name())),
                 },
                 FieldType::Choice | FieldType::Chips => {
                     let s = match &val {
@@ -403,20 +441,20 @@ impl Manifest {
                         v => v.to_string(),
                     };
                     if !f.choices.iter().any(|c| c.value == s) {
-                        return Err(format!("settings: `{}` = `{s}` is not one of the choices", f.key));
+                        return Err(crate::tr!("Поле «{}»: варианта «{s}» нет", "“{}” has no option “{s}”", f.name()));
                     }
                     Value::String(s)
                 }
                 _ => match val {
                     Value::String(s) => {
                         if s.len() > 64 * 1024 {
-                            return Err(format!("settings: `{}` is too long", f.key));
+                            return Err(crate::tr!("Поле «{}»: слишком длинный текст", "“{}” is too long", f.name()));
                         }
                         Value::String(s)
                     }
                     Value::Number(n) => Value::String(n.to_string()),
                     Value::Bool(b) => Value::String(b.to_string()),
-                    _ => return Err(format!("settings: `{}` is not text", f.key)),
+                    _ => return Err(crate::tr!("Поле «{}»: нужен текст", "“{}” must be text", f.name())),
                 },
             };
             out.insert(f.key.clone(), val);
@@ -485,7 +523,9 @@ mod tests {
 
     #[test]
     fn icons_are_plain_svg() {
-        let base = |icon: &str| serde_json::json!({ "id": "dev.a.b", "name": "B", "version": "1", "api": rv_plugin_abi::API_VERSION, "kind": "outbound", "protocols": ["bproto"], "icon": icon }).to_string();
+        let base = |icon: &str| {
+            serde_json::json!({ "id": "dev.a.b", "name": "B", "version": "1", "api": rv_plugin_abi::API_VERSION, "kind": "outbound", "protocols": ["bproto"], "icon": icon }).to_string()
+        };
         assert!(Manifest::parse(base(r#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#).as_bytes()).is_ok());
         for bad in [r#"<svg><script>x</script></svg>"#, r#"<svg><image href="http://x/y.png"/></svg>"#, "not svg", &"<svg>".repeat(5000)] {
             assert!(Manifest::parse(base(bad).as_bytes()).is_err(), "{}", &bad[..bad.len().min(40)]);

@@ -3,10 +3,11 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
+use base64::Engine;
 use rv_xhttp::browser::{self, Headers, Variant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 
-use super::ws::normalized_path;
+use super::ws::{normalized_path, rand_bytes};
 use crate::BoxStream;
 
 pub struct Settings {
@@ -37,7 +38,15 @@ pub struct Upgraded {
 }
 
 pub async fn open(s: Rc<Settings>, mut io: BoxStream) -> io::Result<Upgraded> {
-    io.write_all(&browser::http1_request("GET", &s.path, &s.host, &s.headers)).await?;
+    let mut headers = s.headers.clone();
+    if browser::get(&headers, "Sec-WebSocket-Key").is_none() {
+        let key = base64::engine::general_purpose::STANDARD.encode(rand_bytes::<16>());
+        headers.push(("Sec-Websocket-Key".into(), key));
+    }
+    if browser::get(&headers, "Sec-WebSocket-Version").is_none() {
+        headers.push(("Sec-Websocket-Version".into(), "13".into()));
+    }
+    io.write_all(&browser::http1_request("GET", &s.path, &s.host, &headers)).await?;
     io.flush().await?;
     let (rd, wr) = tokio::io::split(io);
     let mut up = Upgraded { rd, wr, head: Some(Vec::new()), leftover: Vec::new() };
@@ -131,6 +140,9 @@ mod tests {
             while !head.ends_with(b"\r\n\r\n") {
                 head.push(server.read_u8().await.unwrap());
             }
+            let head = String::from_utf8(head).unwrap();
+            assert!(head.contains("\r\nSec-Websocket-Version: 13\r\n"), "{head}");
+            assert_eq!(head.split("Sec-Websocket-Key: ").nth(1).unwrap().find("\r\n"), Some(24));
             let mut b = [0; 4];
             assert!(tokio::time::timeout(std::time::Duration::from_millis(30), server.read_exact(&mut b)).await.is_err());
             server.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nready").await.unwrap();

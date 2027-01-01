@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::lang::t;
+
 pub use manifest::{Kind, Manifest, Permissions};
 pub use rv_plugin_abi::{FILE_EXTENSION, FILE_MIME};
 
@@ -259,12 +261,12 @@ impl Plugin {
                     m.remove(key);
                 }
             }
-            let t = serde_json::to_vec(m).unwrap_or_default();
-            if t.len() > KV_MAX {
+            let bytes = serde_json::to_vec(m).unwrap_or_default();
+            if bytes.len() > KV_MAX {
                 m.remove(key);
-                return Err("storage is full (1 MB)".to_string());
+                return Err(t("Хранилище плагина заполнено (1 МБ)", "The plugin storage is full (1 MB)").to_string());
             }
-            Ok(t)
+            Ok(bytes)
         })?;
         if let Some(p) = self.kv_path() {
             write_private(&p, &seal::seal(&text)).map_err(|e| e.to_string())?;
@@ -310,7 +312,7 @@ fn sha256_hex(b: &[u8]) -> String {
 
 fn load(bytes: &[u8]) -> Result<(Manifest, wasmi::Module), String> {
     if bytes.len() > MAX_MODULE {
-        return Err(format!("plugin is over {} MB", MAX_MODULE >> 20));
+        return Err(crate::tr!("Файл плагина больше {} МБ", "The plugin file is over {} MB", MAX_MODULE >> 20));
     }
     let m = Manifest::parse(&manifest::extract(bytes)?)?;
     let module = wasmi::Module::new(engine(), bytes).map_err(|e| format!("bad module: {e}"))?;
@@ -328,7 +330,7 @@ fn load(bytes: &[u8]) -> Result<(Manifest, wasmi::Module), String> {
             return Err(format!("no `{need}` export"));
         }
     }
-    if m.servers && !exports.contains(&"rn_servers") {
+    if (m.servers || m.subscriptions) && !exports.contains(&"rn_servers") {
         return Err("declares a server list but has no `rn_servers`".into());
     }
     if !m.schemes.is_empty() && !exports.contains(&"rn_parse_link") {
@@ -355,7 +357,8 @@ fn stamps(dir: &Path) -> Vec<(String, u64, u128)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let ours = name.ends_with(".wasm") || (name.ends_with(".json") && !name.ends_with(".kv.json") && !name.ends_with(".stats.json"));
+            let ours =
+                name.ends_with(".wasm") || (name.ends_with(".json") && !name.ends_with(".kv.json") && !name.ends_with(".stats.json"));
             if !ours {
                 return None;
             }
@@ -550,13 +553,22 @@ pub(crate) fn for_scheme(scheme: &str) -> Option<Arc<Plugin>> {
     registry().plugins.iter().find(|p| p.enabled() && p.manifest.schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme))).cloned()
 }
 
+pub(crate) fn missing(id: &str) -> String {
+    crate::tr!("Плагин {id} не установлен", "The plugin {id} isn't installed")
+}
+
+fn wrong(e: String) -> String {
+    format!("{}: {e}", t("Плагин собран с ошибкой", "The plugin was built incorrectly"))
+}
+
 fn module_of(file: &[u8]) -> Result<&[u8], String> {
     match rv_plugin_abi::open_file(file) {
         rv_plugin_abi::File::Module(m) => Ok(m),
-        rv_plugin_abi::File::Newer(v) => {
-            Err(format!("the plugin file is format {v}, this app reads up to {}: update ryNet", rv_plugin_abi::FILE_VERSION))
-        }
-        rv_plugin_abi::File::Unknown => Err("not a ryNet plugin file (.rnp)".into()),
+        rv_plugin_abi::File::Newer(v) => Err(crate::tr!(
+            "Плагин для более новой версии ryNet (формат {v}) — обновите приложение",
+            "The plugin is for a newer ryNet (format {v}) — update the app"
+        )),
+        rv_plugin_abi::File::Unknown => Err(t("Это не файл плагина ryNet (.rnp)", "Not a ryNet plugin file (.rnp)").into()),
     }
 }
 
@@ -572,7 +584,7 @@ pub fn pack(module: &[u8]) -> Result<(Manifest, Vec<u8>), String> {
 
 pub fn inspect(file: &[u8]) -> Result<Value, String> {
     let bytes = module_of(file)?;
-    let (m, _) = load(bytes)?;
+    let (m, _) = load(bytes).map_err(wrong)?;
     let old = by_id(&m.id);
     let dangerous = m.permissions.dangerous();
     let new_dangerous: Vec<&str> = match &old {
@@ -601,8 +613,8 @@ pub fn inspect(file: &[u8]) -> Result<Value, String> {
 
 pub fn install(file: &[u8], denied: Vec<String>) -> Result<Value, String> {
     let bytes = module_of(file)?;
-    let (m, module) = load(bytes)?;
-    let dir = registry().dir.clone().ok_or("plugins are not set up")?;
+    let (m, module) = load(bytes).map_err(wrong)?;
+    let dir = registry().dir.clone().ok_or_else(|| t("Плагины недоступны", "Plugins are unavailable").to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let clash = registry()
         .plugins
@@ -629,12 +641,12 @@ pub fn install(file: &[u8], denied: Vec<String>) -> Result<Value, String> {
 }
 
 pub fn remove(id: &str) -> Result<(), String> {
-    let dir = registry().dir.clone().ok_or("plugins are not set up")?;
+    let dir = registry().dir.clone().ok_or_else(|| t("Плагины недоступны", "Plugins are unavailable").to_string())?;
     let mut r = registry_mut();
     let before = r.plugins.len();
     r.plugins.retain(|p| p.manifest.id != id);
     if r.plugins.len() == before {
-        return Err(format!("no plugin {id}"));
+        return Err(missing(id));
     }
     drop(r);
     for ext in ["wasm", "json", "kv.json", "stats.json", "log"] {
@@ -645,8 +657,8 @@ pub fn remove(id: &str) -> Result<(), String> {
 }
 
 fn update(id: &str, f: impl FnOnce(&Plugin, &mut Grants) -> Result<(), String>) -> Result<Value, String> {
-    let p = by_id(id).ok_or_else(|| format!("no plugin {id}"))?;
-    let dir = registry().dir.clone().ok_or("plugins are not set up")?;
+    let p = by_id(id).ok_or_else(|| missing(id))?;
+    let dir = registry().dir.clone().ok_or_else(|| t("Плагины недоступны", "Plugins are unavailable").to_string())?;
     let g = {
         let mut g = p.grants.write().unwrap_or_else(|e| e.into_inner());
         f(&p, &mut g)?;
@@ -659,13 +671,13 @@ fn update(id: &str, f: impl FnOnce(&Plugin, &mut Grants) -> Result<(), String>) 
 
 pub fn set_enabled(id: &str, on: bool) -> Result<Value, String> {
     if on {
-        let me = by_id(id).ok_or_else(|| format!("no plugin {id}"))?;
+        let me = by_id(id).ok_or_else(|| missing(id))?;
         if let Some(o) = registry()
             .plugins
             .iter()
             .find(|p| p.manifest.id != id && p.enabled() && p.manifest.protocols.iter().any(|x| me.manifest.protocols.contains(x)))
         {
-            return Err(format!("{} already handles the same protocol", o.manifest.name));
+            return Err(crate::tr!("Этот протокол уже обрабатывает «{}»", "“{}” already handles this protocol", o.manifest.name));
         }
     }
     update(id, |_, g| {
@@ -735,14 +747,17 @@ pub fn call(op: &str, arg: &Value, bytes: Option<&[u8]>) -> Result<Value, String
             Ok(json!({ "errors": init(Path::new(dir)) }))
         }
         "list" => Ok(list()),
-        "inspect" => inspect(bytes.ok_or("no plugin file")?),
-        "install" => install(bytes.ok_or("no plugin file")?, strings(&arg["denied"])),
+        "inspect" => inspect(bytes.ok_or_else(|| t("Файл плагина не выбран", "No plugin file selected").to_string())?),
+        "install" => {
+            install(bytes.ok_or_else(|| t("Файл плагина не выбран", "No plugin file selected").to_string())?, strings(&arg["denied"]))
+        }
         "remove" => remove(id()?).map(|()| Value::Null),
         "enable" => set_enabled(id()?, arg["on"].as_bool().unwrap_or(true)),
         "deny" => set_denied(id()?, strings(&arg["denied"])),
         "global" => set_global(id()?, &arg["values"]),
         "logs" => Ok(logs(id()?)),
-        "servers" => provider::servers(id()?),
+        "servers" => provider::servers(id()?, arg),
+        "subscription" => provider::subscription(id()?, arg),
         "clear_logs" => {
             clear_logs(id()?);
             Ok(Value::Null)

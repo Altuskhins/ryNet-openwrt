@@ -3,9 +3,13 @@
 <style>body{font-family:sans-serif;background:#101410;color:#e0e4dd;display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center;text-align:center}
 main{padding:24px;max-width:420px}a{display:block;margin:24px 0 12px;padding:16px;border-radius:100px;background:#8ad5b5;color:#003827;text-decoration:none;font-weight:600}
 p{color:#bfc9c2;line-height:1.4}</style></head><body><main>
-<h1>Передать подписку на компьютер</h1><p>Откройте ryNet на этом телефоне, чтобы выбрать подписку.</p>
-<a id="open" href="#">Открыть в ryNet</a><p>Если кнопка не открывает приложение, установите ryNet и отсканируйте QR-код из него.</p>
+<h1 id="title">Передать подписку на компьютер</h1><p id="text">Откройте ryNet на этом телефоне, чтобы выбрать подписку.</p>
+<a id="open" href="#">Открыть в ryNet</a><p id="hint">Если приложение не открылось, откройте ryNet вручную и отсканируйте QR-код внутри него.</p>
 </main><script>
+if(!/^(ru|be|kk|uk)/i.test(navigator.language||'')){
+var en={title:'Send a subscription to the computer',text:'Open ryNet on this phone to choose a subscription.',open:'Open in ryNet',hint:"If ryNet didn't open, launch it manually and scan the QR code inside the app."};
+document.documentElement.lang='en';for(var i in en)document.getElementById(i).textContent=en[i];
+}
 var k=location.hash.slice(1),h=location.hostname,p=location.port;
 var link='rynet://tv?h='+h+'&p='+p+'&k='+k;
 document.getElementById('open').href='intent://tv?h='+h+'&p='+p+'&k='+k+'#Intent;scheme=rynet;package=dev.yzewe.rynet;end';
